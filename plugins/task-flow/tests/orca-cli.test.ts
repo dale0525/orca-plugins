@@ -7,7 +7,9 @@ import { test } from 'node:test'
 import {
   chatIdOf,
   ConcurrencyLimiter,
+  containsSensitiveText,
   createOrcaCli,
+  redactSensitiveText,
   CLOSE_CHATS_BATCH_SIZE,
   DEFAULT_MAX_CONCURRENT_CLI,
   describeCliFailure,
@@ -2730,4 +2732,40 @@ test('worker abandon is `orchestration worker-abandon --dispatch <id> --json` an
 
   const { execFile: failExec } = fakeExec(() => fail('fence refused'))
   assert.equal(await createOrcaCli({ execFile: failExec }).abandonWorker('ctx_x'), false)
+})
+
+
+test('#70 sensitive helper redacts = fields, Chinese punctuation, paths and plain tokens while keeping prose', () => {
+  assert.equal(containsSensitiveText('普通中文说明，没有凭据'), false)
+  assert.equal(containsSensitiveText('token=PLAIN_SECRET'), true)
+  assert.equal(containsSensitiveText('密码：PUNCT_SECRET'), true)
+  assert.equal(containsSensitiveText('路径为/Users/alice/private'), true)
+  assert.equal(containsSensitiveText(['ghp', 'synthetic123456'].join('_')), true)
+  assert.equal(containsSensitiveText('Bearer ' + 'syntheticToken'), true)
+  assert.equal(containsSensitiveText('决策已作废/由 owner 新消息替代'), false, 'prose slash is not a path')
+
+  const redacted = redactSensitiveText(
+    '说明：token=PLAIN_SECRET，密码：PUNCT_SECRET，路径：/Users/alice/private，Token：X',
+  )
+  assert.equal(redacted.includes('PLAIN_SECRET'), false)
+  assert.equal(redacted.includes('PUNCT_SECRET'), false)
+  assert.equal(redacted.includes('/Users/alice/private'), false)
+  assert.equal(redacted.includes('Token：X'), false)
+  assert.match(redacted, /说明：token=\[已脱敏\]，密码：\[已脱敏\]，路径：\[已脱敏\]/)
+  assert.equal(redactSensitiveText('决策已作废/由 owner 新消息替代'), '决策已作废/由 owner 新消息替代')
+})
+
+test('#70 botChatsChecked distinguishes a failed query from a genuinely empty chat list', async () => {
+  const failed = createOrcaCli({
+    execFile: fakeExec(() => fail('boom')).execFile,
+    orcaCli: '/opt/orca',
+  })
+  const empty = createOrcaCli({
+    execFile: fakeExec(() => ok(JSON.stringify({ ok: true, result: { chats: [] } }))).execFile,
+    orcaCli: '/opt/orca',
+  })
+  assert.equal((await failed.botChatsChecked?.('b1'))?.ok, false)
+  const emptyResult = await empty.botChatsChecked?.('b1')
+  assert.equal(emptyResult?.ok, true)
+  assert.deepEqual(emptyResult?.ok ? emptyResult.chats : null, [])
 })

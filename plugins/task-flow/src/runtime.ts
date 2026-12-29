@@ -107,10 +107,12 @@ import {
   type MobileWebServer,
 } from './web-server.ts'
 import {
+  containsSensitiveText,
   createExecFile,
   createOrcaCli,
   leaksInternalPathOrCommand,
   pathPresenceOf,
+  redactSensitiveText,
   type ActiveTerminalIdentity,
   type DispatchShowResult,
   type ExecFileFn,
@@ -236,6 +238,8 @@ const DATA_SHARDS: readonly StorageShard[] = ['cards', 'bindings', 'edges', 'wat
 const ALL_SHARDS: readonly StorageShard[] = ['cards', 'bindings', 'edges', 'watchdog', 'decisions', 'meta']
 /** dispose() waits this long for any in-flight shard write before returning. */
 export const DISPOSE_PERSIST_TIMEOUT_MS = 2_000
+/** Automatic retry cadence for a failed storage read attempt. */
+const LOAD_RETRY_MS = 100
 const PERSIST_WARNING_PREFIX = '部分状态暂未写入本地存储（已保留内存状态，正在自动重试）'
 /** Beyond this a snapshot post is trimmed before it risks the 256 KiB host cap. */
 const SNAPSHOT_SAFE_BYTES = 200 * 1024
@@ -719,12 +723,7 @@ export function sanitizeDismissReasonText(raw: string): string {
     .trim()
     .slice(0, 500)
   if (!text) return ''
-  if (
-    leaksInternalPathOrCommand(text) ||
-    /(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|passwd|bearer)\s*[:=]?\s*\S+/i.test(text)
-  ) {
-    return '原因含敏感信息，已脱敏'
-  }
+  if (containsSensitiveText(text)) return '原因含敏感信息，已脱敏'
   return text
 }
 
@@ -1118,11 +1117,34 @@ export function observeDiscoveredEdges(
     if (!endpointAllowed(parent) || !endpointAllowed(child)) continue
     if (!bindingParentOf.has(child)) bindingParentOf.set(child, parent)
   }
+  const bindingAncestorsOf = (chatId: string): Set<string> => {
+    const seen = new Set<string>()
+    let cursor = bindingParentOf.get(chatId)
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor)
+      cursor = bindingParentOf.get(cursor)
+    }
+    return seen
+  }
+  const isBindingAncestor = (ancestor: string, chatId: string): boolean =>
+    ancestor !== chatId && bindingAncestorsOf(chatId).has(ancestor)
+  /**
+   * An edge is compatible with authoritative bindings when its parent is an ancestor of its child
+   * (including the direct parent). A parent that is a descendant of the child points upward, and an
+   * unrelated parent on an already-authoritatively-parented child contradicts the table.
+   */
+  const conflictsWithBindings = (parent: string, child: string): boolean => {
+    if (parent === child) return true
+    if (bindingAncestorsOf(child).has(parent)) return false
+    if (isBindingAncestor(child, parent)) return true
+    if (bindingParentOf.has(child)) return true
+    return false
+  }
 
   const byKey = new Map<string, StoredEdge>()
-  let changed = false
+  const keyOf = (edge: { parent: string; child: string }): string => `${edge.parent}\u0000${edge.child}`
   const upsertSeed = (edge: StoredEdge): void => {
-    const key = `${edge.parent}\u0000${edge.child}`
+    const key = keyOf(edge)
     const existing = byKey.get(key)
     if (!existing) {
       byKey.set(key, edge)
@@ -1133,27 +1155,18 @@ export function observeDiscoveredEdges(
     }
   }
   for (const edge of edges) {
-    if (isPseudoChatHandle(edge.parent) || isPseudoChatHandle(edge.child)) {
-      changed = true
-      continue
-    }
-    const reverseOfBinding = bindingParentOf.get(edge.parent) === edge.child
-    if (reverseOfBinding) {
-      changed = true
-      upsertSeed({
-        parent: edge.child,
-        child: edge.parent,
-        updatedAt: edge.updatedAt,
-        source: edge.source,
-      })
-      continue
-    }
-    const authoritativeParent = bindingParentOf.get(edge.child)
-    if (authoritativeParent && authoritativeParent !== edge.parent) {
-      changed = true
-      continue
-    }
-    upsertSeed(edge)
+    if (isPseudoChatHandle(edge.parent) || isPseudoChatHandle(edge.child)) continue
+    const directReverse = bindingParentOf.get(edge.parent) === edge.child
+    const candidate: StoredEdge = directReverse
+      ? {
+          parent: edge.child,
+          child: edge.parent,
+          updatedAt: edge.updatedAt,
+          source: edge.source,
+        }
+      : edge
+    if (conflictsWithBindings(candidate.parent, candidate.child)) continue
+    upsertSeed(candidate)
   }
   // A live parent map pre-filled from authoritative bindings, then persisted edges: a return message
   // (`to` is an ancestor of `from`) is dropped rather than persisted as a reverse edge.
@@ -1184,23 +1197,53 @@ export function observeDiscoveredEdges(
     if (from === to) continue
     if (!endpointAllowed(from) || !endpointAllowed(to)) continue
     if (ancestorsOf(from).has(to)) continue
+    if (conflictsWithBindings(from, to)) continue
     if (isReplyMail(message)) continue
     const stamp = messageTime(message)
     const key = `${from}\u0000${to}`
     const existing = byKey.get(key)
     if (!existing) {
       byKey.set(key, { parent: from, child: to, updatedAt: stamp, source: 'inbox' })
-      changed = true
     } else if (
       stamp > existing.updatedAt ||
       (stamp === existing.updatedAt && existing.source !== 'inbox')
     ) {
       byKey.set(key, { parent: from, child: to, updatedAt: stamp, source: 'inbox' })
-      changed = true
     }
     if (!parentOf.has(to)) parentOf.set(to, from)
   }
-  return { edges: [...byKey.values()], changed }
+  const finalEdges = [...byKey.values()]
+  // `changed` is the NET difference between the input and final set, never an intermediate cleanup
+  // flag: a conflict dropped during seeding and then replayed identically by inbox must stay quiet.
+  const originalByKey = new Map<string, StoredEdge>()
+  for (const edge of edges) {
+    const key = keyOf(edge)
+    const previous = originalByKey.get(key)
+    if (
+      !previous ||
+      edge.updatedAt > previous.updatedAt ||
+      (edge.updatedAt === previous.updatedAt && edge.source !== previous.source)
+    ) {
+      originalByKey.set(key, edge)
+    }
+  }
+  let changed = finalEdges.length !== edges.length || finalEdges.length !== originalByKey.size
+  if (!changed) {
+    for (const edge of finalEdges) {
+      const previous = originalByKey.get(keyOf(edge))
+      if (
+        !previous ||
+        previous.parent !== edge.parent ||
+        previous.child !== edge.child ||
+        previous.updatedAt !== edge.updatedAt ||
+        previous.source !== edge.source
+      ) {
+        changed = true
+        break
+      }
+    }
+  }
+  return { edges: finalEdges, changed }
 }
 
 /**
@@ -4530,7 +4573,7 @@ export function sanitizeWorkerRouteHealth(value: unknown): WorkerRouteHealth | n
 /**
  * LAN 手机响应：**只做定向脱敏**，保留现有看板诊断 API 与安全状态。
  * - `warnings` / `cliError` 只剔除会泄露本机路径、原始 CLI 错误文本的项，普通中文诊断原样保留；
- * - 路由探针本已有封闭错误码，不会落入原始诊断，��因此无需清空全部告警；
+ * - 路由探针本已有封闭错误码，不会落入原始诊断，因此无需清空全部告警；
  * - `workerRouteHealth` 严格三字段（防路由泄露），其余既有 `settings` 字段不改。
  */
 function isSensitiveCliDiagnostic(text: string): boolean {
@@ -4545,7 +4588,15 @@ function isSensitiveCliDiagnostic(text: string): boolean {
 export function sanitizeSnapshotForLan(snapshot: Snapshot, health?: WorkerRouteHealth | null): Snapshot {
   const safeHealth = sanitizeWorkerRouteHealth(health) ?? EMPTY_WORKER_ROUTE_HEALTH
   // Keep normal board diagnostics; only drop entries carrying a raw CLI error / internal path.
-  const warnings = snapshot.warnings.filter((warning) => !isSensitiveCliDiagnostic(warning))
+  // A persistence warning is never dropped entirely: if it carries diagnostic detail (e.g. raw
+  // ETIMEDOUT), replace it with the fixed, detail-free warning so the phone still shows it.
+  const warnings = snapshot.warnings.flatMap((warning) => {
+    if (!isSensitiveCliDiagnostic(warning)) return [warning]
+    if (warning.includes('本地存储')) {
+      return [`${PERSIST_WARNING_PREFIX}：分片读写未完成（storage_error）`]
+    }
+    return []
+  })
   // Redact a raw CLI error detail to a safe status instead of blanking the whole field.
   const cliError =
     snapshot.cliError !== null && isSensitiveCliDiagnostic(snapshot.cliError)
@@ -4902,9 +4953,25 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let metaWritten = false
   let migratedFromLegacyAt: number | undefined
   let legacyMigrationPending = false
+  let pendingLegacyDelete = false
   const migrationPendingShards = new Set<StorageShard>()
   const pendingRetryShards = new Set<StorageShard>()
   let lastPersistError: string | null = null
+  /**
+   * Storage reads must finish successfully before any write is allowed. `loadPromise` is the one
+   * initialization promise shared by panel writes, event refreshes and persist; `storageReadyGate`
+   * stays pending on a failed read until an automatic retry succeeds.
+   */
+  let storageReady = false
+  let loadAttempt: Promise<boolean> | null = null
+  let loadRetryTimer: ReturnType<typeof setTimeout> | null = null
+  let loadPromise: Promise<void> = Promise.resolve()
+  let loadPromiseResolved = false
+  let startupFinished = false
+  let resolveStorageReady: (() => void) | null = null
+  const storageReadyGate = new Promise<void>((resolve) => {
+    resolveStorageReady = resolve
+  })
   /** Serialized MCP write tools, so concurrent calls cannot duplicate handoffs or overwrite state. */
   let mcpWriteChain: Promise<void> = Promise.resolve()
   /**
@@ -5030,8 +5097,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         onLog: (message) => orca.log(`task-flow: ${message}`),
       })
     }
-    return cli
+    return cli!
   }
+  /** Notification subject/body redaction shared by every decision handoff (ask/answer/reason). */
+  const redactHandoffNotification = <T extends { subject: string; body: string }>(input: T): T => ({
+    ...input,
+    subject: redactSensitiveText(input.subject),
+    body: redactSensitiveText(input.body),
+  })
 
   const noteWarning = (message: string): void => {
     if (!warnings.includes(message)) warnings.push(message)
@@ -5134,17 +5207,38 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   const boardActive = (): boolean => now() - lastBoardRequestAt < BOARD_ACTIVE_MS
 
-  const redactPersistError = (error: unknown): string => {
-    const raw = error instanceof Error ? error.message : String(error ?? '')
-    const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160)
-    if (!cleaned) return '分片写入未成功'
-    if (
-      leaksInternalPathOrCommand(cleaned) ||
-      /(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|passwd|bearer|ENOENT|EACCES|EPERM)/i.test(cleaned)
-    ) {
-      return '分片写入未成功（已脱敏）'
-    }
-    return cleaned
+  /** Whitelisted, non-diagnostic error categories used in user-visible storage warnings. */
+  const storageErrorCategory = (error: unknown): string => {
+    const code =
+      error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code ?? '')
+        : ''
+    const name = error instanceof Error ? error.name : ''
+    const message = error instanceof Error ? error.message : String(error ?? '')
+    const combined = `${code} ${name} ${message}`
+    if (/ETIMEDOUT|TIMEOUT|timed?\s*out/i.test(combined)) return 'timeout'
+    if (/ENOSPC|QUOTA|quota/i.test(combined)) return 'quota'
+    if (/EACCES|EPERM|EBUSY|ENOTFOUND|ECONN|unavailable|locked|busy/i.test(combined)) return 'unavailable'
+    return 'storage_error'
+  }
+
+  const recordPersistFailure = (shard: StorageShard, error: unknown): void => {
+    pendingRetryShards.add(shard)
+    const category = storageErrorCategory(error)
+    lastPersistError = `${shard} 分片保存未完成（${category}）`
+    orca.log(`task-flow: 状态分片 ${shard} 保存未完成（${category}），将自动重试`)
+  }
+
+  const recordLegacyDeleteFailure = (error: unknown): void => {
+    const category = storageErrorCategory(error)
+    lastPersistError = `legacy 分片删除未完成（${category}）`
+    orca.log(`task-flow: 旧版单一存储键删除未完成（${category}），将自动重试`)
+  }
+
+  const recordLoadFailure = (shard: StorageShard | 'legacy', error: unknown): void => {
+    const category = storageErrorCategory(error)
+    lastPersistError = `${shard} 分片读取未完成（${category}）`
+    orca.log(`task-flow: 状态分片 ${shard} 读取未完成（${category}），将自动重试`)
   }
 
   const shardPayload = (snapshot: StoredState, shard: StorageShard): unknown => {
@@ -5168,13 +5262,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
   }
 
-  const recordPersistFailure = (shard: StorageShard, error: unknown): void => {
-    pendingRetryShards.add(shard)
-    const detail = redactPersistError(error)
-    lastPersistError = `${shard} 分片保存未完成：${detail}`
-    orca.log(`task-flow: 状态分片 ${shard} 保存未完成，将自动重试`)
-  }
-
   const writeShard = async (snapshot: StoredState, shard: StorageShard): Promise<void> => {
     const result = (await orca.storage.set(
       STORAGE_SHARD_KEYS[shard],
@@ -5185,12 +5272,55 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
   }
 
+  const readStorageValue = async (
+    key: string,
+  ): Promise<{ ok: true; value: unknown } | { ok: false; error: unknown }> => {
+    try {
+      const value = await orca.storage.get(key)
+      if (
+        value &&
+        typeof value === 'object' &&
+        !Array.isArray(value) &&
+        (value as { ok?: unknown }).ok === false
+      ) {
+        return { ok: false, error: value }
+      }
+      return { ok: true, value }
+    } catch (error) {
+      return { ok: false, error }
+    }
+  }
+
+  const deleteLegacyStorageKey = async (): Promise<boolean> => {
+    try {
+      if (typeof orca.storage.delete === 'function') {
+        const result = (await orca.storage.delete(LEGACY_STORAGE_KEY)) as unknown
+        if (result && typeof result === 'object' && (result as { ok?: unknown }).ok === false) {
+          throw new Error('storage rejected delete with ok:false')
+        }
+      }
+      pendingLegacyDelete = false
+      return true
+    } catch (error) {
+      pendingLegacyDelete = true
+      recordLegacyDeleteFailure(error)
+      return false
+    }
+  }
+
   /**
    * Writes ONLY the dirty / previously failed shards (plus uncommitted migration shards), serialized
    * on `persistChain`. Any thrown error or `{ ok: false }` keeps the legacy key and meta unwritten,
-   * records a redacted failure, and retries on later persists / snapshot rounds.
+   * records a closed redacted warning, and retries on later persists / snapshot rounds.
    */
-  const persist = async (dirtyKeys?: readonly StorageShard[]): Promise<void> => {
+  const persist = async (
+    dirtyKeys?: readonly StorageShard[],
+    options?: { bypassLoadGate?: boolean },
+  ): Promise<void> => {
+    // The initial load (including migration) writes through the explicit bypass; every external
+    // caller waits for the same load promise and refuses to write until reads succeeded.
+    if (!options?.bypassLoadGate && !loadPromiseResolved) await loadPromise
+    if (!storageReady) return
     const snapshot = stored
     const explicit = new Set<StorageShard>(dirtyKeys ?? ALL_SHARDS)
     const watchdogJson = JSON.stringify(snapshot.watchdog)
@@ -5228,6 +5358,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             failedInRun = true
             recordPersistFailure('meta', error)
           }
+        } else if (wantMeta) {
+          // A deferred explicit meta request (e.g. cards failed in the same batch) must stay marked
+          // dirty until a later round actually writes it.
+          pendingRetryShards.add('meta')
         }
         if (
           legacyMigrationPending &&
@@ -5235,16 +5369,19 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           metaWritten &&
           !pendingRetryShards.has('meta')
         ) {
-          try {
-            if (typeof orca.storage.delete === 'function') {
-              await orca.storage.delete(LEGACY_STORAGE_KEY)
-            }
-          } catch (error) {
-            orca.log('task-flow: 删除旧版单一存储键未完成')
-          }
           legacyMigrationPending = false
+          pendingLegacyDelete = true
         }
-        if (!failedInRun && pendingRetryShards.size === 0 && !legacyMigrationPending) {
+        if (pendingLegacyDelete) {
+          const deleted = await deleteLegacyStorageKey()
+          if (!deleted) failedInRun = true
+        }
+        if (
+          !failedInRun &&
+          pendingRetryShards.size === 0 &&
+          !legacyMigrationPending &&
+          !pendingLegacyDelete
+        ) {
           lastPersistError = null
         }
       } catch (error) {
@@ -6166,7 +6303,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     warnings.length = 0
     // Every snapshot round retries failed shards / unfinished migration before reporting warnings,
     // so recovery automatically clears the persisted warning once all shards succeed.
-    if (pendingRetryShards.size > 0 || legacyMigrationPending) {
+    if (
+      storageReady &&
+      (pendingRetryShards.size > 0 || legacyMigrationPending || pendingLegacyDelete)
+    ) {
       await persist([])
     }
     const [{ input, chatsByBot, itemsUnknownBots, fullScan, activeOrchestratorTerminals }, projects] =
@@ -7431,6 +7571,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     fresh = false,
     options?: { bypassGap?: boolean; watchdogScan?: boolean },
   ): Promise<Snapshot | null> => {
+    // Event-triggered refreshes share the same initialization gate as panel writes and persist:
+    // they can never publish an empty board before storage has been read (or migrated). Once the
+    // initial load has settled, keep refresh synchronous up to `inFlight` assignment so a queued fresh
+    // run starts in the same turn (the existing queue contract relies on that).
+    if (!loadPromiseResolved) await loadPromise
     if (disposed) return lastSnapshot
     const watchdogScan = options?.watchdogScan === true
     // A manual/fresh refresh (and an explicit user write / watchdog scan) must never wait on the
@@ -7560,93 +7705,195 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     settings = next
   }
 
-  const loadStored = async (): Promise<void> => {
-    metaWritten = false
-    migratedFromLegacyAt = undefined
-    legacyMigrationPending = false
-    migrationPendingShards.clear()
-    pendingRetryShards.clear()
-    lastPersistError = null
+  const readDataShard = async (
+    shard: StorageShard,
+  ): Promise<
+    | { shard: StorageShard; ok: true; value: unknown }
+    | { shard: StorageShard; ok: false; error: unknown }
+  > => {
+    const result = await readStorageValue(STORAGE_SHARD_KEYS[shard])
+    return result.ok
+      ? { shard, ok: true, value: result.value }
+      : { shard, ok: false, error: result.error }
+  }
 
-    const rawMeta = await orca.storage.get(STORAGE_SHARD_KEYS.meta).catch(() => null)
-    const metaRecord =
-      rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta)
-        ? (rawMeta as Record<string, unknown>)
-        : null
-    if (metaRecord && metaRecord.schemaVersion === 2) {
-      const [cardsRaw, bindingsRaw, edgesRaw, watchdogRaw, decisionsRaw] = await Promise.all([
-        orca.storage.get(STORAGE_SHARD_KEYS.cards).catch(() => null),
-        orca.storage.get(STORAGE_SHARD_KEYS.bindings).catch(() => null),
-        orca.storage.get(STORAGE_SHARD_KEYS.edges).catch(() => null),
-        orca.storage.get(STORAGE_SHARD_KEYS.watchdog).catch(() => null),
-        orca.storage.get(STORAGE_SHARD_KEYS.decisions).catch(() => null),
-      ])
-      let cardsValue: unknown = cardsRaw
-      let todosValue: unknown
-      if (
-        cardsRaw &&
-        typeof cardsRaw === 'object' &&
-        !Array.isArray(cardsRaw) &&
-        'cards' in (cardsRaw as Record<string, unknown>)
-      ) {
-        const envelope = cardsRaw as Record<string, unknown>
-        cardsValue = envelope.cards
-        todosValue = envelope.todos
+  /**
+   * One complete read attempt. Any throw/rejected probe (including `{ ok: false }`) aborts before
+   * touching in-memory state, opening writes or committing meta; a successful read applies all
+   * shards atomically. Missing keys (`undefined` / `null`) are a real empty answer, never an error.
+   */
+  const loadStoredAttempt = async (): Promise<boolean> => {
+    if (loadAttempt) return loadAttempt
+    const promise = (async (): Promise<boolean> => {
+      const metaRead = await readStorageValue(STORAGE_SHARD_KEYS.meta)
+      if (!metaRead.ok) {
+        recordLoadFailure('meta', metaRead.error)
+        return false
       }
-      stored = {
-        cards: sanitizeCardStates(cardsValue),
-        watchdog:
-          watchdogRaw && typeof watchdogRaw === 'object' && !Array.isArray(watchdogRaw)
-            ? (watchdogRaw as WatchdogState)
-            : {},
-        todos: sanitizeTodos(todosValue),
-        bindings: trimBindings(sanitizeBindings(bindingsRaw)),
-        decisions: trimDecisions(sanitizeDecisions(decisionsRaw), now()),
-        discoveredEdges: trimDiscoveredEdges(sanitizeDiscoveredEdges(edgesRaw), now()),
-        ...(metaRecord.onboardingOpened === true ? { onboardingOpened: true } : {}),
+      const metaRecord =
+        metaRead.value && typeof metaRead.value === 'object' && !Array.isArray(metaRead.value)
+          ? (metaRead.value as Record<string, unknown>)
+          : null
+      if (metaRecord && metaRecord.schemaVersion === 2) {
+        const shardResults = await Promise.all(DATA_SHARDS.map((shard) => readDataShard(shard)))
+        const failed = shardResults.find(
+          (row): row is Extract<(typeof shardResults)[number], { ok: false }> => !row.ok,
+        )
+        if (failed) {
+          recordLoadFailure(failed.shard, failed.error)
+          return false
+        }
+        const valueOf = (shard: StorageShard): unknown => {
+          const row = shardResults.find((candidate) => candidate.shard === shard)
+          return row && row.ok ? row.value : undefined
+        }
+        let metaMigratedAt: number | undefined
+        if (
+          typeof metaRecord.migratedFromLegacyAt === 'number' &&
+          Number.isFinite(metaRecord.migratedFromLegacyAt)
+        ) {
+          metaMigratedAt = metaRecord.migratedFromLegacyAt
+        }
+        let legacyNeedsDelete = false
+        if (metaMigratedAt !== undefined) {
+          // A committed v2 store with a migration marker may still carry a residual legacy key
+          // after an interrupted delete. Keep v2 authoritative and retry cleanup only.
+          const legacyCheck = await readStorageValue(LEGACY_STORAGE_KEY)
+          if (!legacyCheck.ok) {
+            recordLoadFailure('legacy', legacyCheck.error)
+            return false
+          }
+          legacyNeedsDelete = legacyCheck.value !== undefined && legacyCheck.value !== null
+        }
+        const cardsRaw = valueOf('cards')
+        let cardsValue: unknown = cardsRaw
+        let todosValue: unknown
+        if (
+          cardsRaw &&
+          typeof cardsRaw === 'object' &&
+          !Array.isArray(cardsRaw) &&
+          'cards' in (cardsRaw as Record<string, unknown>)
+        ) {
+          const envelope = cardsRaw as Record<string, unknown>
+          cardsValue = envelope.cards
+          todosValue = envelope.todos
+        }
+        stored = {
+          cards: sanitizeCardStates(cardsValue),
+          watchdog:
+            valueOf('watchdog') &&
+            typeof valueOf('watchdog') === 'object' &&
+            !Array.isArray(valueOf('watchdog'))
+              ? (valueOf('watchdog') as WatchdogState)
+              : {},
+          todos: sanitizeTodos(todosValue),
+          bindings: trimBindings(sanitizeBindings(valueOf('bindings'))),
+          decisions: trimDecisions(sanitizeDecisions(valueOf('decisions')), now()),
+          discoveredEdges: trimDiscoveredEdges(sanitizeDiscoveredEdges(valueOf('edges')), now()),
+          ...(metaRecord.onboardingOpened === true ? { onboardingOpened: true } : {}),
+        }
+        migratedFromLegacyAt = metaMigratedAt
+        metaWritten = true
+        legacyMigrationPending = false
+        migrationPendingShards.clear()
+        pendingRetryShards.clear()
+        pendingLegacyDelete = legacyNeedsDelete
+        lastPersistedWatchdogJson = JSON.stringify(stored.watchdog)
+        lastPersistError = null
+        storageReady = true
+        resolveStorageReady?.()
+        resolveStorageReady = null
+        if (pendingLegacyDelete) await deleteLegacyStorageKey()
+        return true
       }
-      if (
-        typeof metaRecord.migratedFromLegacyAt === 'number' &&
-        Number.isFinite(metaRecord.migratedFromLegacyAt)
-      ) {
-        migratedFromLegacyAt = metaRecord.migratedFromLegacyAt
-      }
-      metaWritten = true
-      lastPersistedWatchdogJson = JSON.stringify(stored.watchdog)
-      return
-    }
 
-    const raw = await orca.storage.get(LEGACY_STORAGE_KEY).catch(() => null)
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-      const cards = (raw as { cards?: unknown }).cards
-      const watchdog = (raw as { watchdog?: unknown }).watchdog
-      const todos = (raw as { todos?: unknown }).todos
-      const bindings = (raw as { bindings?: unknown }).bindings
-      const decisions = (raw as { decisions?: unknown }).decisions
-      const discoveredEdges = (raw as { discoveredEdges?: unknown }).discoveredEdges
-      const onboardingOpened = (raw as { onboardingOpened?: unknown }).onboardingOpened
-      stored = {
-        cards: sanitizeCardStates(cards),
-        watchdog:
-          watchdog && typeof watchdog === 'object' && !Array.isArray(watchdog)
-            ? (watchdog as WatchdogState)
-            : {},
-        todos: sanitizeTodos(todos),
-        bindings: trimBindings(sanitizeBindings(bindings)),
-        decisions: trimDecisions(sanitizeDecisions(decisions), now()),
-        discoveredEdges: trimDiscoveredEdges(sanitizeDiscoveredEdges(discoveredEdges), now()),
-        ...(onboardingOpened === true ? { onboardingOpened: true } : {}),
+      // Meta is genuinely absent (not a read error): inspect the legacy single-key store.
+      const legacyRead = await readStorageValue(LEGACY_STORAGE_KEY)
+      if (!legacyRead.ok) {
+        recordLoadFailure('legacy', legacyRead.error)
+        return false
       }
+      const raw = legacyRead.value
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        const cards = (raw as { cards?: unknown }).cards
+        const watchdog = (raw as { watchdog?: unknown }).watchdog
+        const todos = (raw as { todos?: unknown }).todos
+        const bindings = (raw as { bindings?: unknown }).bindings
+        const decisions = (raw as { decisions?: unknown }).decisions
+        const discoveredEdges = (raw as { discoveredEdges?: unknown }).discoveredEdges
+        const onboardingOpened = (raw as { onboardingOpened?: unknown }).onboardingOpened
+        stored = {
+          cards: sanitizeCardStates(cards),
+          watchdog:
+            watchdog && typeof watchdog === 'object' && !Array.isArray(watchdog)
+              ? (watchdog as WatchdogState)
+              : {},
+          todos: sanitizeTodos(todos),
+          bindings: trimBindings(sanitizeBindings(bindings)),
+          decisions: trimDecisions(sanitizeDecisions(decisions), now()),
+          discoveredEdges: trimDiscoveredEdges(sanitizeDiscoveredEdges(discoveredEdges), now()),
+          ...(onboardingOpened === true ? { onboardingOpened: true } : {}),
+        }
+        lastPersistedWatchdogJson = JSON.stringify(stored.watchdog)
+        // Lossless first-upgrade migration: write + verify every data shard first, only then commit
+        // meta.v2, and delete the legacy key LAST. Any failure leaves the legacy key untouched.
+        metaWritten = false
+        pendingLegacyDelete = false
+        legacyMigrationPending = true
+        migratedFromLegacyAt = now()
+        migrationPendingShards.clear()
+        for (const shard of DATA_SHARDS) migrationPendingShards.add(shard)
+        pendingRetryShards.clear()
+        lastPersistError = null
+        storageReady = true
+        resolveStorageReady?.()
+        resolveStorageReady = null
+        await persist(DATA_SHARDS, { bypassLoadGate: true })
+        return true
+      }
+
+      // Both meta and legacy are genuinely absent: a fresh install.
+      stored = { cards: {}, watchdog: {}, todos: [], bindings: [], decisions: [], discoveredEdges: [] }
+      metaWritten = false
+      migratedFromLegacyAt = undefined
+      legacyMigrationPending = false
+      pendingLegacyDelete = false
+      migrationPendingShards.clear()
+      pendingRetryShards.clear()
+      lastPersistError = null
       lastPersistedWatchdogJson = JSON.stringify(stored.watchdog)
-      // Lossless first-upgrade migration: write + verify every data shard first, only then commit
-      // meta.v2, and delete the legacy key LAST. Any failure leaves the legacy key untouched.
-      legacyMigrationPending = true
-      migratedFromLegacyAt = now()
-      for (const shard of DATA_SHARDS) migrationPendingShards.add(shard)
-      await persist(DATA_SHARDS)
-    } else {
-      lastPersistedWatchdogJson = JSON.stringify(stored.watchdog)
+      storageReady = true
+      resolveStorageReady?.()
+      resolveStorageReady = null
+      return true
+    })()
+    loadAttempt = promise
+    try {
+      return await promise
+    } finally {
+      if (loadAttempt === promise) loadAttempt = null
     }
+  }
+
+  const scheduleLoadRetry = (): void => {
+    if (disposed || storageReady || loadRetryTimer) return
+    loadRetryTimer = setTimeout(() => {
+      loadRetryTimer = null
+      void retryLoadStored()
+    }, LOAD_RETRY_MS)
+    ;(loadRetryTimer as { unref?: () => void }).unref?.()
+  }
+
+  const loadStored = async (): Promise<boolean> => {
+    const ok = await loadStoredAttempt()
+    if (!ok) scheduleLoadRetry()
+    return ok
+  }
+
+  const retryLoadStored = async (): Promise<void> => {
+    if (disposed || storageReady) return
+    const ok = await loadStored()
+    if (ok && startupFinished) void refresh(false, { bypassGap: true })
   }
 
   /**
@@ -8027,7 +8274,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
    * be mistaken for success, so a broken CLI is retried on the next start instead of being given up.
    */
   const ensureFirstRunBoard = async (): Promise<void> => {
-    if (disposed || stored.onboardingOpened) return
+    if (disposed || !storageReady || stored.onboardingOpened) return
     try {
       const result = await openBoard()
       if (!result.ok) return
@@ -8137,9 +8384,37 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return false
   }
 
+  /**
+   * Distinguishes「query succeeded, chat genuinely absent」from「query threw / CLI failed」. Decision
+   * routing must never fall back to a brand-new chat when the query itself failed, or a live original
+   * chat would keep waiting forever while its decision is marked resolved/dismissed.
+   */
+  const queryBotChats = async (
+    client: OrcaCli,
+    botId: string,
+  ): Promise<{ ok: true; chats: RawChat[] } | { ok: false }> => {
+    try {
+      if (typeof client.botChatsChecked === 'function') {
+        const result = await client.botChatsChecked(botId, { all: true })
+        if (!result || result.ok !== true || !Array.isArray(result.chats)) return { ok: false }
+        return { ok: true, chats: result.chats }
+      }
+      const chats = await client.botChats(botId, { all: true })
+      if (!Array.isArray(chats)) return { ok: false }
+      return { ok: true, chats }
+    } catch {
+      return { ok: false }
+    }
+  }
+
   /** Serializes one MCP write (dispatch / request / answer / close) so concurrent calls cannot race. */
   const runMcpWrite = <T>(fn: () => Promise<T>): Promise<T> => {
-    const run = mcpWriteChain.then(fn, fn)
+    const guarded = async (): Promise<T> => {
+      await loadPromise
+      await storageReadyGate
+      return fn()
+    }
+    const run = mcpWriteChain.then(guarded, guarded)
     mcpWriteChain = run.then(
       () => undefined,
       () => undefined,
@@ -8459,14 +8734,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           createdAt: stamp,
           updatedAt: stamp,
         }
-        const sent = await getCli().sendHandoff({
+        const sent = await getCli().sendHandoff(redactHandoffNotification({
           bot: orchestrator.botName,
           chat: decision.sessionId,
           subject: buildDecisionHandoffSubject(decision),
           body: buildDecisionHandoffBody(decision),
           type: 'handoff',
-        })
-        if (!sent.ok) return { ok: false, error: `通知编排 Bot 失败：${sent.message}` }
+        }))
+        if (!sent.ok) {
+          const detail = containsSensitiveText(sent.message) ? '诊断信息已脱敏' : sent.message
+          return { ok: false, error: `通知编排 Bot 失败：${detail}` }
+        }
         stored = { ...stored, decisions: trimDecisions([...stored.decisions, decision], now()) }
         await persist(['decisions'])
         return {
@@ -8501,7 +8779,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const bot = await resolveBotWithLive(decision.targetBot)
         const botName = bot?.name ?? decision.targetBot
         const botId = bot?.id ?? decision.targetBot
-        const chats = await client.botChats(botId, { all: true }).catch(() => [] as RawChat[])
+        const queried = await queryBotChats(client, botId)
+        if (!queried.ok) {
+          return { ok: false, error: '查询下游会话失败，已保留待确认状态' }
+        }
+        const chats = queried.chats
         const wanted = normalizeSessionId(decision.targetChatId) ?? decision.targetChatId.toLowerCase()
         const live = chats.find((chat) => (normalizeSessionId(chat.id) ?? chat.id.toLowerCase()) === wanted)
         const targetChat = live && live.closed !== true && live.home !== true ? live.id : 'new'
@@ -8518,14 +8800,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           '',
           buildReturnCommandHint(decision.sessionId),
         ].join('\n')
-        const sent = await client.sendHandoff({
+        const sent = await client.sendHandoff(redactHandoffNotification({
           bot: botName,
           chat: targetChat,
           subject: `${DECISION_MARKER} 拍板结果：${decision.ask.slice(0, 60)}`,
           body,
           type: 'handoff',
-        })
-        if (!sent.ok) return { ok: false, error: `路由拍板结果失败：${sent.message}` }
+        }))
+        if (!sent.ok) {
+          const detail = containsSensitiveText(sent.message) ? '诊断信息已脱敏' : sent.message
+          return { ok: false, error: `路由拍板结果失败：${detail}` }
+        }
         const routedToChatId = targetChat === 'new' ? (await resolveNewChatId(client, sent)) || 'new' : targetChat
         const stamp = now()
         const next = stored.decisions.map((candidate) =>
@@ -8614,7 +8899,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           const bot = await resolveBotWithLive(decision.targetBot)
           const botName = bot?.name ?? decision.targetBot
           const botId = bot?.id ?? decision.targetBot
-          const chats = await client.botChats(botId, { all: true }).catch(() => [] as RawChat[])
+          const queried = await queryBotChats(client, botId)
+          if (!queried.ok) {
+            return { ok: false, error: '查询下游会话失败，已保留待确认状态' }
+          }
+          const chats = queried.chats
           const wanted = normalizeSessionId(decision.targetChatId) ?? decision.targetChatId.toLowerCase()
           const live = chats.find(
             (chat) => (normalizeSessionId(chat.id) ?? chat.id.toLowerCase()) === wanted,
@@ -8631,15 +8920,16 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               ? [`原下游会话 ${decision.targetChatId} 已关闭或不存在，本会话为新建通知会话。`]
               : []),
           ].join('\n')
-          const sent = await client.sendHandoff({
+          const sent = await client.sendHandoff(redactHandoffNotification({
             bot: botName,
             chat: targetChat,
             subject: `${DECISION_MARKER} 决策已作废：${decision.ask.slice(0, 60)}`,
             body,
             type: 'handoff',
-          })
+          }))
           if (!sent.ok) {
-            return { ok: false, error: `通知下游失败：${sent.message}` }
+            const detail = containsSensitiveText(sent.message) ? '诊断信息已脱敏' : sent.message
+            return { ok: false, error: `通知下游失败：${detail}` }
           }
           messageId = sent.messageId ?? null
         }
@@ -9020,13 +9310,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             createdAt: stamp,
             updatedAt: stamp,
           }
-          const sent = await client.sendHandoff({
+          const sent = await client.sendHandoff(redactHandoffNotification({
             bot: orchestrator.botName,
             chat: sessionId,
             subject: buildDecisionHandoffSubject(decision),
             body: buildDecisionHandoffBody(decision),
             type: 'handoff',
-          })
+          }))
           if (!sent.ok) return { delivered: false, message: `通知编排 Bot 失败：${sent.message}` }
           stored = { ...stored, decisions: trimDecisions([...stored.decisions, decision], now()) }
           await persist(['decisions'])
@@ -9523,9 +9813,29 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   // --- registrations -----------------------------------------------------------------------
 
+  const READ_ONLY_HANDLERS = new Set([
+    'taskflow.getSnapshot',
+    'taskflow.heartbeat',
+    'taskflow.getAvatar',
+    'taskflow.getNeedsYouContext',
+    'taskflow.getWorkerRoutes',
+    'taskflow.listRouteAgents',
+    'taskflow.listRouteModels',
+    'taskflow.previewWorkerRoutes',
+    'taskflow.selectChat',
+    'taskflow.inspectCleanup',
+    'taskflow.openBoard',
+    'taskflow.openNode',
+    'taskflow.focusNode',
+    'taskflow.listAgentClis',
+  ])
   const requestHandlers = new Map<string, (input: unknown, context: unknown) => unknown>()
   const handle = (name: string, handler: (input: never, context: never) => unknown): void => {
-    const wrapped = (input: unknown, context: unknown): unknown => handler(input as never, context as never)
+    const wrapped = async (input: unknown, context: unknown): Promise<unknown> => {
+      await loadPromise
+      if (!READ_ONLY_HANDLERS.has(name)) await storageReadyGate
+      return handler(input as never, context as never)
+    }
     requestHandlers.set(name, wrapped)
     disposables.push(orca.panels.handle(name as never, wrapped as never))
   }
@@ -12654,9 +12964,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }),
   )
 
-  void (async () => {
+  loadPromise = (async () => {
     await loadStored()
     await loadSettings()
+  })().finally(() => {
+    loadPromiseResolved = true
+  })
+  void (async () => {
+    await loadPromise
     await reconcileMobileWeb()
     // Startup is「board active」for a short while (the first-install board is opening), so an early
     // agent event is never wrongly suppressed as a background heartbeat.
@@ -12685,6 +13000,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // Cover upgrades and restarts: if the board workspace already exists, sync its sidebar visibility
     // once (this never creates a project — it is a no-op when the board is not registered).
     void syncBoardProjectVisibility()
+    startupFinished = true
     await refresh()
     schedule(settings.refreshSeconds * 1000)
     scheduleWatchdog()
@@ -12702,11 +13018,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       if (gapTimer) clearTimeout(gapTimer)
       if (watchdogTimer) clearTimeout(watchdogTimer)
       if (mobileReconcileTimer) clearTimeout(mobileReconcileTimer)
+      if (loadRetryTimer) clearTimeout(loadRetryTimer)
       timer = null
       debounceTimer = null
       gapTimer = null
       watchdogTimer = null
       mobileReconcileTimer = null
+      loadRetryTimer = null
       void mobileReconcileChain
         .catch(() => undefined)
         .finally(() => closeMobileServer())

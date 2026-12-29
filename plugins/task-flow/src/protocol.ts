@@ -1780,6 +1780,10 @@ export type MobileStoredDecision = {
   context?: string
   status: 'open' | 'resolved' | 'dismissed'
   answer?: string
+  /** Dismissal audit fields (present only while `status === 'dismissed'`). */
+  dismissedAt?: number
+  dismissReason?: string
+  dismissNotified?: boolean
 }
 
 /** The message marker that starts every deterministic owner-answer submission from the mobile board. */

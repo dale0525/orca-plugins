@@ -109,3 +109,25 @@ test('app.js is self-contained, guards service worker registration and uses same
   assert.match(js, /taskflow\.mobile\.theme/)
   assert.doesNotMatch(js, /https?:\/\//i, 'no external URLs in the mobile runtime')
 })
+
+
+test('#70 mobile persist-warning sits inside app-shell above flexible content and only renders persistence warnings', () => {
+  const html = read('index.html')
+  const shellStart = html.indexOf('id="app" class="app-shell"')
+  const shellEnd = html.indexOf('</div>', html.indexOf('id="detail-footer"'))
+  const warningIndex = html.indexOf('id="persist-warning"')
+  const disconnectIndex = html.indexOf('id="disconnect-bar"')
+  const headerIndex = html.indexOf('id="app-header"')
+  assert.ok(shellStart >= 0 && warningIndex > shellStart && warningIndex < shellEnd, 'warning lives inside .app-shell')
+  assert.ok(disconnectIndex > shellStart && disconnectIndex < warningIndex, 'disconnect bar also stays inside .app-shell')
+  assert.ok(warningIndex < headerIndex, 'warning is a fixed-height bar above the flexible content')
+
+  const css = read('app.css')
+  assert.match(css, /\.app-shell\s*\{[\s\S]*?display:\s*flex;[\s\S]*?flex-direction:\s*column;[\s\S]*?height:\s*100dvh;[\s\S]*?overflow:\s*hidden;/)
+  assert.match(css, /\.persist-warning\s*\{[\s\S]*?flex:\s*0 0 auto;[\s\S]*?min-width:\s*0;[\s\S]*?overflow-wrap:\s*anywhere;/)
+  assert.match(css, /\.view-root\s*\{[\s\S]*?flex:\s*1[^;]*;[\s\S]*?min-height:\s*0;[\s\S]*?overflow:\s*hidden;/)
+  assert.match(css, /\.persist-warning\s*\{[^}]*color:\s*var\(--tf-warning\)/)
+
+  const js = read('app.js')
+  assert.match(js, /warning\.includes\('本地存储'\)/, 'only persistence warnings enter #persist-warning')
+})

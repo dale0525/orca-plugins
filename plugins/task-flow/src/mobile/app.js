@@ -1725,11 +1725,14 @@ function renderPersistWarning() {
   const bar = document.getElementById('persist-warning')
   if (!bar) return
   const warnings = state.snapshot && Array.isArray(state.snapshot.warnings)
-    ? state.snapshot.warnings.filter((warning) => typeof warning === 'string' && warning.trim().length > 0)
+    ? state.snapshot.warnings.filter(
+        (warning) => typeof warning === 'string' && warning.trim().length > 0 && warning.includes('本地存储'),
+      )
     : []
   if (warnings.length === 0) {
     bar.hidden = true
     bar.innerHTML = ''
+    bar.title = ''
     return
   }
   bar.hidden = false

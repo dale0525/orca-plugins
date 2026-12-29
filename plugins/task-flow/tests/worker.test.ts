@@ -146,6 +146,8 @@ type FakeState = {
   terminalLayoutCalls: number
   /** The diagnostic `botList` reports (a broken CLI path), surfaced to the snapshot as `cliError`. */
   botListError: string | null
+  /** When true, `bot chats` throws: callers must treat it as a query failure, never as an empty list. */
+  botChatsFail: boolean
   /** Bot ids whose `bot item list` should fail (as a broken CLI would): their chats' items become「未知」. */
   itemsFailBots: string[]
   /** Chat ids whose paged per-chat `bot item` probe should report unknown (a transient probe hiccup). */
@@ -249,6 +251,7 @@ function state(): FakeState {
     bindings: [],
     repos: [],
     repoListError: null,
+    botChatsFail: false,
     probes: { '/repo/.worktrees/pm': cleanProbe('/repo/.worktrees/pm', 'feat/pm') },
     probeError: null,
     stops: [],
@@ -308,6 +311,7 @@ function fakeCli(target: FakeState): OrcaCli {
     },
     async botChats(botId, options) {
       target.chatsFetch[botId] = (target.chatsFetch[botId] ?? 0) + 1
+      if (target.botChatsFail) throw new Error('bot chats query failed')
       const chats = target.chatsByBot[botId] ?? []
       // Real `orca bot chats` hides closed chats unless `--all`: mirror it so a test catches a Fast
       // Poll that would otherwise silently drop a finished card's closed chat.
@@ -8656,6 +8660,37 @@ test('v0.15.0 loopback MCP list_decisions and dismiss_decision enforce ownership
     assert.equal(badList.result.ok, false)
     assert.match(String(badList.result.error), /有效的编排会话/)
 
+    // A failed downstream query must never be mistaken for a missing chat and must never fall back
+    // to `chat: 'new'`: even though sendHandoff would succeed, both answer and dismiss stay open.
+    target.botChatsFail = true
+    const handoffsBeforeQueryFailure = target.handoffs.length
+    const failedAnswerQuery = await mcpCall(url, 'taskflow_answer_decision', {
+      decisionId: secondId,
+      answer: '保留',
+    })
+    assert.equal(failedAnswerQuery.result.ok, false)
+    assert.match(String(failedAnswerQuery.result.error), /查询下游会话失败/)
+    const failedDismissQuery = await mcpCall(url, 'taskflow_dismiss_decision', {
+      decisionId: firstId,
+      reason: '查询失败不更新',
+      sessionId: 'chat-root',
+    })
+    assert.equal(failedDismissQuery.result.ok, false)
+    assert.match(String(failedDismissQuery.result.error), /查询下游会话失败/)
+    assert.equal(target.handoffs.length, handoffsBeforeQueryFailure, 'query failure sends no notification at all')
+    const persistedAfterQueryFailure = persistedState(worker) as {
+      decisions?: { decisionId: string; status: string }[]
+    }
+    assert.equal(
+      persistedAfterQueryFailure.decisions?.find((decision) => decision.decisionId === firstId)?.status,
+      'open',
+    )
+    assert.equal(
+      persistedAfterQueryFailure.decisions?.find((decision) => decision.decisionId === secondId)?.status,
+      'open',
+    )
+    target.botChatsFail = false
+
     const otherOwnership = await mcpCall(url, 'taskflow_dismiss_decision', {
       decisionId: firstId,
       reason: '越权作废',
@@ -8766,6 +8801,137 @@ test('v0.15.0 loopback MCP list_decisions and dismiss_decision enforce ownership
     assert.equal(remaining.length, 0, 'dismissed/resolved decisions are excluded from the open list')
   } finally {
     await worker.deactivate()
+  }
+})
+
+test('v0.15.0 decision notifications and audit dismissReason redact sensitive fields while keeping plain text', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.handoffReceipt = { message: '', messageId: 'msg-redact' }
+  const { worker, runtime } = await mount(target, { mcpPort: 0 })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(runtime)
+    const requested = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '密钥：ASK_SECRET，token=ASK_TOKEN',
+      options: [{ label: 'A' }],
+      context: '路径：/Users/ask/private token：CTX_TOKEN',
+      sourceBot: 'PM',
+    })
+    assert.equal(requested.result.ok, true)
+    const decisionId = requested.result.decisionId as string
+    const requestHandoff = target.handoffs.at(-1)!
+    assert.equal(requestHandoff.subject.includes('ASK_SECRET'), false, JSON.stringify(requestHandoff))
+    assert.equal(requestHandoff.subject.includes('ASK_TOKEN'), false)
+    assert.equal(requestHandoff.body.includes('ASK_SECRET'), false)
+    assert.equal(requestHandoff.body.includes('ASK_TOKEN'), false)
+    assert.equal(requestHandoff.body.includes('CTX_TOKEN'), false)
+    assert.equal(requestHandoff.body.includes('/Users/ask/private'), false)
+    assert.match(requestHandoff.subject, /已脱敏/)
+    assert.match(requestHandoff.body, /已脱敏/)
+
+    const dismissed = await mcpCall(url, 'taskflow_dismiss_decision', {
+      decisionId,
+      reason: '密码：REASON_SECRET，路径：/Users/reason/private token：PLAIN_TOKEN',
+      sessionId: 'chat-root',
+    })
+    assert.equal(dismissed.result.ok, true)
+    const dismissHandoff = target.handoffs.at(-1)!
+    assert.equal(dismissHandoff.subject.includes('ASK_SECRET'), false)
+    assert.equal(dismissHandoff.subject.includes('ASK_TOKEN'), false)
+    assert.equal(dismissHandoff.body.includes('ASK_SECRET'), false)
+    assert.equal(dismissHandoff.body.includes('ASK_TOKEN'), false)
+    assert.equal(dismissHandoff.body.includes('REASON_SECRET'), false)
+    assert.equal(dismissHandoff.body.includes('PLAIN_TOKEN'), false)
+    assert.equal(dismissHandoff.body.includes('/Users/reason/private'), false)
+    assert.match(dismissHandoff.body, /原因含敏感信息，已脱敏/)
+    const persistedDecision = (
+      persistedState(worker) as {
+        decisions?: { decisionId: string; dismissReason?: string }[]
+      }
+    ).decisions?.find((decision) => decision.decisionId === decisionId)
+    assert.equal(persistedDecision?.dismissReason, '原因含敏感信息，已脱敏')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('v0.15.0 a dismissed decision survives a fresh runtime mount, stays idempotent and rejects answer', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.handoffReceipt = { message: '', messageId: 'msg-dismiss-remount' }
+  const first = await mount(target, { mcpPort: 0 })
+  let decisionId = ''
+  let persistedStorage: Record<string, unknown> = {}
+  try {
+    await settle(first.worker)
+    await first.worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(first.runtime)
+    const requested = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '重启后仍需作废？',
+      options: [{ label: '是' }],
+      sourceBot: 'PM',
+    })
+    assert.equal(requested.result.ok, true)
+    decisionId = requested.result.decisionId as string
+    const dismissed = await mcpCall(url, 'taskflow_dismiss_decision', {
+      decisionId,
+      reason: '已由 owner 新消息替代',
+      sessionId: 'chat-root',
+    })
+    assert.equal(dismissed.result.ok, true)
+    persistedStorage = JSON.parse(
+      JSON.stringify(first.worker.host.data().storage),
+    ) as Record<string, unknown>
+  } finally {
+    await first.worker.deactivate()
+  }
+
+  const target2 = state()
+  keepRootOpen(target2)
+  settleDownstreamWorker(target2)
+  target2.handoffReceipt = { message: '', messageId: 'msg-dismiss-remount-2' }
+  const host2 = mockHost({
+    settings: { orchestratorBot: 'Orch' },
+    storage: persistedStorage as never,
+  })
+  const second = await mount(target2, { mcpPort: 0, host: host2 })
+  try {
+    await settle(second.worker)
+    await second.worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(second.runtime)
+    const handoffsBefore = target2.handoffs.length
+    const listed = await mcpCall(url, 'taskflow_list_decisions', { sessionId: 'chat-root' })
+    assert.equal(listed.result.ok, true)
+    assert.deepEqual(listed.result.decisions, [], 'dismissed decision remains excluded after restart')
+    const again = await mcpCall(url, 'taskflow_dismiss_decision', {
+      decisionId,
+      reason: '再次作废',
+      sessionId: 'chat-root',
+    })
+    assert.equal(again.result.ok, true)
+    assert.equal(again.result.alreadyDismissed, true)
+    assert.equal(again.result.idempotent, true)
+    assert.equal(target2.handoffs.length, handoffsBefore, 'idempotent dismiss after restart sends nothing')
+    const answer = await mcpCall(url, 'taskflow_answer_decision', { decisionId, answer: '是' })
+    assert.equal(answer.result.ok, false)
+    assert.match(String(answer.result.error), /已作废/)
+    const persistedDecision = (
+      persistedState(second.worker) as {
+        decisions?: { decisionId: string; status: string; dismissReason?: string }[]
+      }
+    ).decisions?.find((decision) => decision.decisionId === decisionId)
+    assert.equal(persistedDecision?.status, 'dismissed')
+    assert.equal(persistedDecision?.dismissReason, '已由 owner 新消息替代')
+  } finally {
+    await second.worker.deactivate()
   }
 })
 

@@ -229,3 +229,45 @@ test('trimDiscoveredEdges: expires edges older than the 30-day TTL', () => {
     { parent: 'root', child: 'fresh', updatedAt: NOW - STORED_EDGE_TTL_MS + DAY, source: 'inbox' },
   ])
 })
+
+
+test('observeDiscoveredEdges: multilevel ancestry drops dev→root, keeps conflict-free edges, and replay stays quiet', () => {
+  const bindings = [
+    { sessionId: 'chat-root', targetChatId: 'chat-pm', status: 'active' as const },
+    { sessionId: 'chat-pm', targetChatId: 'chat-dev', status: 'active' as const },
+  ]
+  const presentChatIds = new Set(['chat-root', 'chat-pm', 'chat-dev', 'chat-other'])
+  const cleaned = observeDiscoveredEdges(
+    [
+      { parent: 'chat-root', child: 'chat-pm', updatedAt: NOW - 5000, source: 'inbox' },
+      { parent: 'chat-pm', child: 'chat-dev', updatedAt: NOW - 4000, source: 'inbox' },
+      { parent: 'chat-dev', child: 'chat-root', updatedAt: NOW - 3000, source: 'inbox' },
+      { parent: 'chat-root', child: 'chat-dev', updatedAt: NOW - 2000, source: 'inbox' },
+    ],
+    [],
+    NOW,
+    { presentChatIds, bindings },
+  )
+  assert.equal(cleaned.changed, true)
+  assert.deepEqual(
+    cleaned.edges.map((edge) => `${edge.parent}>${edge.child}`).sort(),
+    ['chat-pm>chat-dev', 'chat-root>chat-dev', 'chat-root>chat-pm'],
+    'dev→root is dropped as pointing to an ancestor while conflict-free multilevel/transitive edges remain',
+  )
+
+  const first = observeDiscoveredEdges(
+    [],
+    [mail('m1', 'orca_session_id:chat-other', 'orca_session_id:chat-dev', 'handoff', '冲突父边')],
+    NOW,
+    { presentChatIds, bindings },
+  )
+  assert.equal(first.changed, false)
+  assert.deepEqual(first.edges, [], 'an unrelated parent conflicts with chat-dev authoritative binding')
+  const second = observeDiscoveredEdges(
+    first.edges,
+    [mail('m1', 'orca_session_id:chat-other', 'orca_session_id:chat-dev', 'handoff', '冲突父边')],
+    NOW,
+    { presentChatIds, bindings },
+  )
+  assert.equal(second.changed, false, 'replaying the same rejected message must stay changed=false')
+})

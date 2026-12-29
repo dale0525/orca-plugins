@@ -381,8 +381,7 @@ a {
   justify-content: center;
   gap: 6px;
   width: 100%;
-  max-width: 430px;
-  margin: 0 auto;
+  min-width: 0;
   padding: 7px 12px;
   background: var(--tf-warning-soft);
   color: var(--tf-warning);

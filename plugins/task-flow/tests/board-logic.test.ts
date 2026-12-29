@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import {
   CLEANUP_GENERIC_ERROR,
@@ -127,4 +128,76 @@ test('retryable and looking helpers understand both legacy issues and structured
   assert.equal(hasRetryableCleanup({ cleanupProgress: { total: 1, closed: 0, pending: 1, items: [{ chatId: 'c', state: 'looking', retryable: true }] } }), true)
   assert.equal(hasRetryableCleanup({ cleanupProgress: { total: 1, closed: 0, pending: 1, items: [{ chatId: 'c', state: 'blocked' }] } }), false)
   assert.equal(isCleanupLooking({ cleanupProgress: { total: 1, closed: 0, pending: 1, items: [{ chatId: 'c', state: 'looking' }] } }), true)
+})
+
+
+test('#70 board-note renders filter, persistence warning and degradation hints together and clears on recovery', () => {
+  const editor = readFileSync(new URL('../src/editor/editor.ts', import.meta.url), 'utf8')
+  const match = /function renderNote\(\): void \{[\s\S]*?\n\}/.exec(editor)
+  assert.ok(match, 'renderNote exists in editor.ts')
+  const body = match[0]
+    .replace('function renderNote(): void', 'function renderNote()')
+    .replace('const parts: string[] = []', 'const parts = []')
+  assert.equal(/tf-truncate/.test(body), false, 'single banner renders without legacy truncation')
+  const render = (snapshot: unknown, anyFilterActive: boolean, matches: (card: unknown) => boolean) => {
+    let hidden = false
+    let warningTone = false
+    let html = ''
+    const noteBar = {
+      classList: {
+        add(name: string) {
+          if (name === 'tf-hidden') hidden = true
+        },
+        remove(name: string) {
+          if (name === 'tf-hidden') hidden = false
+        },
+        toggle(name: string, value?: boolean) {
+          if (name === 'tf-board-note--warning') warningTone = Boolean(value)
+        },
+      },
+      get innerHTML() {
+        return html
+      },
+      set innerHTML(value: string) {
+        html = value
+      },
+    }
+    const esc = (value: unknown): string =>
+      String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+    new Function('snapshot', 'anyFilterActive', 'matches', 'noteBar', 'esc', `${body}\nrenderNote()`)(
+      snapshot,
+      () => anyFilterActive,
+      matches,
+      noteBar,
+      esc,
+    )
+    return { hidden, warningTone, html }
+  }
+  const persist = '部分状态暂未写入本地存储（已保留内存状态，正在自动重试）：decisions 分片保存未完成（quota）'
+  const degrade = '当前 Orca 版本不支持自动关闭会话，已回退为手动收尾提示'
+  const cards = [{ id: 'a' }]
+  const noneMatch = () => false
+  const allHints = render({ cards, warnings: [persist, degrade] }, true, noneMatch)
+  assert.equal(allHints.hidden, false)
+  assert.equal(allHints.warningTone, true)
+  assert.match(allHints.html, /当前筛选无命中/)
+  assert.match(allHints.html, /清空筛选/)
+  assert.match(allHints.html, /本地存储/)
+  assert.match(allHints.html, /不支持自动关闭会话/)
+  assert.ok(
+    allHints.html.indexOf('本地存储') < allHints.html.indexOf('不支持自动关闭会话'),
+    'concurrent hints are all present, never masking each other',
+  )
+
+  const recovered = render({ cards, warnings: [degrade] }, true, noneMatch)
+  assert.equal(recovered.hidden, false)
+  assert.equal(recovered.warningTone, false)
+  assert.match(recovered.html, /不支持自动关闭会话/)
+  assert.match(recovered.html, /清空筛选/)
+  assert.equal(recovered.html.includes('本地存储'), false)
+
+  const filterRecovered = render({ cards, warnings: [] }, true, () => true)
+  assert.equal(filterRecovered.hidden, true)
+  assert.equal(filterRecovered.html, '')
+  assert.equal(filterRecovered.warningTone, false)
 })

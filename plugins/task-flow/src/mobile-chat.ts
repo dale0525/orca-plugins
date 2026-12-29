@@ -1,5 +1,6 @@
 // Pure chat/decision normalization for the mobile web board: `orca agent read` entries become the
 // compact MobileChatEntry list, and owner answers become one deterministic protocol message.
+import { containsSensitiveText } from './orca-cli.ts'
 import {
   OWNER_ANSWER_MARKER,
   OWNER_ANSWER_PROTOCOL_MARKER,
@@ -499,14 +500,40 @@ export function normalizeStoredDecision(decision: StoredDecision): MobileStoredD
   }))
   const context = typeof decision.context === 'string' ? decision.context.trim() : ''
   const answer = typeof decision.answer === 'string' ? decision.answer.trim() : ''
+  const status =
+    decision.status === 'resolved' ? 'resolved' : decision.status === 'dismissed' ? 'dismissed' : 'open'
+  const rawReason =
+    status === 'dismissed' && typeof decision.dismissReason === 'string'
+      ? decision.dismissReason.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 500)
+      : ''
+  const dismissReason = rawReason
+    ? containsSensitiveText(rawReason)
+      ? '原因含敏感信息，已脱敏'
+      : rawReason
+    : ''
+  const dismissedAt =
+    status === 'dismissed' &&
+    typeof decision.dismissedAt === 'number' &&
+    Number.isFinite(decision.dismissedAt)
+      ? decision.dismissedAt
+      : undefined
   return {
     decisionId: decision.decisionId,
     ask: decision.ask,
     options,
     multi: decision.multi === true,
     ...(context.length > 0 ? { context } : {}),
-    status: decision.status === 'resolved' ? 'resolved' : decision.status === 'dismissed' ? 'dismissed' : 'open',
+    status,
     ...(answer.length > 0 ? { answer } : {}),
+    ...(status === 'dismissed'
+      ? {
+          ...(dismissedAt !== undefined ? { dismissedAt } : {}),
+          ...(dismissReason ? { dismissReason } : {}),
+          ...(typeof decision.dismissNotified === 'boolean'
+            ? { dismissNotified: decision.dismissNotified }
+            : {}),
+        }
+      : {}),
   }
 }
 

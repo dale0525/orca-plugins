@@ -502,7 +502,31 @@ test('v0.15.0 normalizeStoredDecision preserves dismissed status and dismissal m
     updatedAt: 123,
   }
   const normalized = normalizeStoredDecision(stored)
+  assert.equal(normalized.decisionId, 'dec-dismissed')
   assert.equal(normalized.status, 'dismissed')
   assert.equal(normalized.ask, '还要继续吗？')
   assert.equal(normalized.answer, undefined)
+  assert.equal(normalized.dismissedAt, 123)
+  assert.equal(normalized.dismissReason, '已被 owner 新消息替代')
+  assert.equal(normalized.dismissNotified, true)
+
+  const sensitive = normalizeStoredDecision({
+    ...stored,
+    dismissReason: '密码：SYNTHETIC_PASSWORD_VALUE',
+  })
+  assert.equal(sensitive.status, 'dismissed')
+  assert.equal(sensitive.dismissReason, '原因含敏感信息，已脱敏')
+  assert.equal(sensitive.dismissedAt, 123)
+  assert.equal(sensitive.dismissNotified, true)
+  const plainToken = normalizeStoredDecision({
+    ...stored,
+    dismissReason: 'token=SYNTHETIC_PLAIN_TOKEN',
+  })
+  assert.equal(plainToken.dismissReason, '原因含敏感信息，已脱敏')
+
+  const open = normalizeStoredDecision({ ...stored, status: 'open' })
+  assert.equal(open.status, 'open')
+  assert.equal(open.dismissedAt, undefined)
+  assert.equal(open.dismissReason, undefined)
+  assert.equal(open.dismissNotified, undefined)
 })

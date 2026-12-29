@@ -584,6 +584,14 @@ export type OrcaCli = {
   repoList(): Promise<RawRepo[] | null>
   botChats(botId: string, options?: { all?: boolean }): Promise<RawChat[]>
   /**
+   * Same `orca bot chats --json` probe, but keeps the distinction between a real empty answer and a
+   * query/CLI failure (decision routing must never mistake a failed probe for a closed session).
+   */
+  botChatsChecked?(
+    botId: string,
+    options?: { all?: boolean },
+  ): Promise<{ ok: true; chats: RawChat[] } | { ok: false; error: string }>
+  /**
    * `orca bot chats close <ids...> --bot <botId> --json`: closes up to 100 chats per call and
    * returns each chat's outcome. An older CLI that does not know the subcommand degrades gracefully:
    * the result carries `supported: false` and every later call returns it without spawning.
@@ -836,13 +844,54 @@ export function isUnsupportedCloseChatsAnswer(input: {
   return false
 }
 
+const SENSITIVE_KEY_NAMES =
+  'api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|secret|password|passwd|pass|token|credential(?:s)?|authorization|bearer|key|path|路径|密钥|令牌|密码|口令|凭据|凭证|授权|私钥'
+const SENSITIVE_KEY_VALUE_SOURCE = `(^|[\\s,;，；、|"'\`(\\[（{:=：]|[\\u4e00-\\u9fff])((?:${SENSITIVE_KEY_NAMES})\\s*(?:=|:|：)\\s*)[^\\s,;，；、)）\\]}"']+`
+const SENSITIVE_KEY_VALUE_PATTERN = new RegExp(SENSITIVE_KEY_VALUE_SOURCE, 'i')
+const SENSITIVE_KEY_VALUE_GLOBAL = new RegExp(SENSITIVE_KEY_VALUE_SOURCE, 'gi')
+const CREDENTIAL_TOKEN_PATTERN = /\b(?:sk|ghp|gho|ghs|ghu|glpat|xox[baprs])[-_][A-Za-z0-9_-]{8,}\b/i
+const CREDENTIAL_TOKEN_GLOBAL = /\b(?:sk|ghp|gho|ghs|ghu|glpat|xox[baprs])[-_][A-Za-z0-9_-]{8,}\b/gi
+const BEARER_TOKEN_PATTERN = /\bBearer\s+[A-Za-z0-9._~+\/=-]{4,}/i
+const BEARER_TOKEN_GLOBAL = /\bBearer\s+[A-Za-z0-9._~+\/=-]{4,}/gi
+const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/
+
+/** True when a string carries a credential field, token, or local path — never shown raw to a person. */
+export function containsSensitiveText(text: string): boolean {
+  if (leaksInternalPathOrCommand(text)) return true
+  if (SENSITIVE_KEY_VALUE_PATTERN.test(text)) return true
+  if (CREDENTIAL_TOKEN_PATTERN.test(text)) return true
+  if (BEARER_TOKEN_PATTERN.test(text)) return true
+  if (JWT_PATTERN.test(text)) return true
+  return false
+}
+
+/**
+ * Replaces credential fields / tokens / local paths with fixed markers while keeping the surrounding
+ * prose readable. Use this for notification subjects, bodies and audit reasons.
+ */
+export function redactSensitiveText(text: string): string {
+  let out = String(text ?? '')
+  if (!out) return out
+  out = out.replace(SENSITIVE_KEY_VALUE_GLOBAL, (_match, prefix: string, label: string) => `${prefix}${label}[已脱敏]`)
+  out = out.replace(BEARER_TOKEN_GLOBAL, 'Bearer [已脱敏]')
+  out = out.replace(CREDENTIAL_TOKEN_GLOBAL, '[凭据已脱敏]')
+  out = out.replace(JWT_PATTERN, '[凭据已脱敏]')
+  // Absolute POSIX paths (with a leading boundary, excluding `://` URLs) and Windows drive paths.
+  out = out.replace(
+    /(^|[\s"'`(\[=:：,，;；、|（{]|[\u4e00-\u9fff])(?<!:)(\/[^\s"'`)\]，。；、]*\/[^\s"'`)\]，。；、]*|[A-Za-z]:\\[^\s"'`)\]，。；、]+)/g,
+    (_match, prefix: string) => `${prefix}[路径已脱敏]`,
+  )
+  return out
+}
+
 /** True when a string leaks an absolute path or a raw command line — never shown to a person. */
 export function leaksInternalPathOrCommand(text: string): boolean {
   if (/Command failed|command failed/i.test(text)) return true
   if (/\/Applications\b/i.test(text)) return true
-  // Any absolute POSIX path (two or more slashes) or a Windows drive path.
-  if (/(?:^|[\s"'`(])\/[^\s"'`)]*\/[^\s"'`)]*/.test(text)) return true
+  // Any absolute POSIX path (with a separator boundary, excluding URL `://`) or Windows drive path.
+  if (/(?:^|[\s"'`(\[=:：,，;；、|（{]|[\u4e00-\u9fff])(?<!:)\/[^\s"'`)\]，。；、]*\/[^\s"'`)\]，。；、]*/.test(text)) return true
   if (/[A-Za-z]:\\/.test(text)) return true
+  if (SENSITIVE_KEY_VALUE_PATTERN.test(text)) return true
   return false
 }
 
@@ -1213,15 +1262,27 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       }
     })
 
-  const runJson = async (args: string[], label: string, priority: CliPriority = 'background'): Promise<unknown> => {
+  type JsonRunResult = { ok: true; value: unknown } | { ok: false }
+  const runJsonChecked = async (
+    args: string[],
+    label: string,
+    priority: CliPriority = 'background',
+  ): Promise<JsonRunResult> => {
     const result = await run(args, timeoutMs, priority)
     if (result.code !== 0) {
       warn(`${label} 失败：${result.stderr.trim().slice(0, 300) || `退出码 ${result.code}`}`)
-      return null
+      return { ok: false }
     }
     const value = unwrap(result.stdout)
-    if (value === null) warn(`${label} 没有返回可解析的 JSON`)
-    return value
+    if (value === null) {
+      warn(`${label} 没有返回可解析的 JSON`)
+      return { ok: false }
+    }
+    return { ok: true, value }
+  }
+  const runJson = async (args: string[], label: string, priority: CliPriority = 'background'): Promise<unknown> => {
+    const result = await runJsonChecked(args, label, priority)
+    return result.ok ? result.value : null
   }
 
   /**
@@ -1309,15 +1370,30 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       if (!Array.isArray(rows)) return null
       return rows.filter((row) => row && typeof row === 'object') as RawRepo[]
     },
-    async botChats(botId, options) {
+    async botChatsChecked(botId, options) {
       const all = options?.all ?? true
-      return listOf<RawChat>(
-        await runJson(
+      const result = await runJsonChecked(
+        ['bot', 'chats', '--bot', botId, ...(all ? ['--all'] : []), '--json'],
+        'orca bot chats',
+      )
+      if (!result.ok) return { ok: false, error: 'query_failed' }
+      const record = recordOf(result.value)
+      const rows = record?.chats
+      if (!record || !Array.isArray(rows)) {
+        warn('orca bot chats 没有返回可解析的 chats 数组')
+        return { ok: false, error: 'query_failed' }
+      }
+      return { ok: true, chats: listOf<RawChat>(result.value, 'chats') }
+    },
+    async botChats(botId, options) {
+      const result = await (async () => {
+        const all = options?.all ?? true
+        return runJsonChecked(
           ['bot', 'chats', '--bot', botId, ...(all ? ['--all'] : []), '--json'],
           'orca bot chats',
-        ),
-        'chats',
-      )
+        )
+      })()
+      return result.ok ? listOf<RawChat>(result.value, 'chats') : []
     },
     closeChatsSupported() {
       return closeChatsSupported
