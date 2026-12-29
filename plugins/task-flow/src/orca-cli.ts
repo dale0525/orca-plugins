@@ -31,6 +31,7 @@ import type {
   RawWorkerProjection,
   RawWorkerShow,
   RawWorktree,
+  RawWorktreePsResult,
   WatchdogProbeFailures,
   WorkerReleaseResult,
   WorkerRoutesProbeError,
@@ -59,6 +60,10 @@ export function pathPresenceOf(path: string): 'present' | 'absent' | 'unknown' {
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000
+/** `orca agent wait` defaults to 60s and caps at 600s; add spawn margin so the child is never killed early. */
+const AGENT_WAIT_DEFAULT_SECONDS = 60
+const AGENT_WAIT_MAX_SECONDS = 600
+const AGENT_WAIT_TIMEOUT_MARGIN_SECONDS = 15
 const GIT_TIMEOUT_MS = 8_000
 /** A dispatch-show probe is supplementary ownership: a hung CLI must not hold a whole refresh. */
 const DISPATCH_SHOW_TIMEOUT_MS = 3_000
@@ -494,6 +499,13 @@ export function describeCliFailure(binary: string, result: ExecFileResult): stri
   return `${head}。请在 Task Flow 设置的「orca 命令路径」里填写本机 orca 的绝对路径，或确认 Orca 已正确安装。`
 }
 
+/** Structured `error` object from an `orca … --json` envelope (`error.code` / `message` / `data`). */
+export type CliErrorEnvelope = {
+  code?: string
+  message?: string
+  data?: unknown
+}
+
 export type HandoffInput = {
   /** A bot name or id, as `orca bot list` prints it. */
   bot: string
@@ -501,10 +513,33 @@ export type HandoffInput = {
   chat?: string
   subject: string
   body: string
+  /** Bot-target types accepted by `orca orchestration send --to bot:<name>`; worker-only lifecycle types are not part of this contract. */
   type?: 'handoff' | 'question' | 'status'
+  /** Replay an earlier orchestration mutation request by id (`--retry-request`). */
+  requestId?: string
+  /** Raw structured payload JSON (`--payload`); mutually exclusive with taskId/dispatchId/outcome. */
+  payload?: string
+  /** Structured payload flags (`--task-id` / `--dispatch-id` / `--outcome`). */
+  taskId?: string
+  dispatchId?: string
+  outcome?: 'succeeded' | 'failed'
 }
 
-export type HandoffResult = { ok: boolean; message: string; messageId?: string }
+export type HandoffResult = {
+  ok: boolean
+  message: string
+  messageId?: string
+  errorCode?: string
+  errorObject?: CliErrorEnvelope
+}
+
+/** Optional replay / payload flags for the orchestration worker mutation commands. */
+export type WorkerMutationOptions = {
+  /** Replay an earlier mutation request by id (`--retry-request`). */
+  requestId?: string
+  /** Raw structured payload JSON (`--payload`). */
+  payload?: string
+}
 
 /** The parsed answer of `orca agent read <id> --limit <n> --json`. */
 export type AgentReadResult = {
@@ -513,6 +548,8 @@ export type AgentReadResult = {
   limited: boolean
   state: string | null
   error?: string
+  errorCode?: string
+  errorObject?: CliErrorEnvelope
 }
 
 /** The parsed receipt of `orca agent send <id> --text-file … --json`. */
@@ -521,6 +558,44 @@ export type AgentSendResult = {
   requestId: string | null
   delivery: string | null
   error?: string
+  errorCode?: string
+  errorObject?: CliErrorEnvelope
+}
+
+/** The parsed answer of `orca agent wait <request-id> --timeout <s> --json`. */
+export type AgentWaitResult = {
+  ok: boolean
+  requestId: string | null
+  status: string | null
+  outcome: string | null
+  reason: string | null
+  error?: string
+  errorCode?: string
+  errorObject?: CliErrorEnvelope
+}
+
+export type OrchestrationDenyInput = {
+  dispatchId: string
+  promptId: string
+  reason: string
+}
+
+export type OrchestrationDenyResult = {
+  ok: boolean
+  result?: unknown
+  error?: string
+  errorCode?: string
+  errorObject?: CliErrorEnvelope
+}
+
+export type OrchestrationRequestShowResult = {
+  ok: boolean
+  requestId: string | null
+  state: string | null
+  interpretation: string | null
+  error?: string
+  errorCode?: string
+  errorObject?: CliErrorEnvelope
 }
 
 /**
@@ -616,7 +691,7 @@ export type OrcaCli = {
     chatId: string,
   ): Promise<{ ok: boolean; items: RawItem[]; unknown: boolean }>
   botWork(botId: string): Promise<RawWork[]>
-  worktreePs(limit: number): Promise<RawWorktree[]>
+  worktreePs(limit: number, options?: { agentWait?: boolean }): Promise<RawWorktreePsResult>
   orchestrationInbox(limit: number): Promise<RawInboxMessage[]>
   /**
    * `orca orchestration inbox --terminal orca_session_id:<chatId> --limit <limit> --full --json`
@@ -634,11 +709,17 @@ export type OrcaCli = {
    * unparsable probe so a caller can back off briefly and retry.
    */
   orchestrationDispatchShow(taskId: string): Promise<DispatchShowResult>
-  agentList(): Promise<RawAgent[]>
+  /** `orca orchestration deny --dispatch <id> --prompt <approvalId> --reason <text> --json`. */
+  orchestrationDeny(input: OrchestrationDenyInput): Promise<OrchestrationDenyResult>
+  /** `orca orchestration request-show --request <id> --json`: read-only mutation receipt lookup. */
+  orchestrationRequestShow(requestId: string): Promise<OrchestrationRequestShowResult>
+  agentList(options?: { state?: string }): Promise<RawAgent[]>
   /** `orca agent read <orca_session_id:<id>> --limit <n> --json`: the recent conversation entries. */
   agentRead(chatId: string, limit?: number): Promise<AgentReadResult>
-  /** `orca agent send <orca_session_id:<id>> --text-file <0600 tmp> --json`: send one message to a chat. */
-  agentSend(chatId: string, text: string): Promise<AgentSendResult>
+  /** `orca agent send <orca_session_id:<id>> --text-file <0600 tmp> [--now] --json`: send one message to a chat. */
+  agentSend(chatId: string, text: string, options?: { now?: boolean }): Promise<AgentSendResult>
+  /** `orca agent wait <request-id> [--timeout <seconds>] --json`: wait for the turn a send opened. */
+  agentWait(requestId: string, options?: { timeout?: number }): Promise<AgentWaitResult>
   /** `orca agent installed --json`: the Agent CLIs Orca recognises on this host (null on failure). */
   agentInstalled?(): Promise<RawInstalledAgent[] | null>
   /**
@@ -658,15 +739,15 @@ export type OrcaCli = {
   terminalListVisualLayouts(): Promise<RawTerminalTopology | null>
   gitProbe(path: string): Promise<GitProbe>
   readBindings(path: string): Promise<BindingRow[]>
-  stopWorker(dispatchId: string): Promise<boolean>
+  stopWorker(dispatchId: string, options?: WorkerMutationOptions): Promise<boolean>
   /**
    * `orca orchestration worker-release --json`: the CLI's own answer, not just an exit code. A
    * retained terminal exits 0 yet did **not** release, so `ok` is derived from `state`.
    */
-  releaseWorker(dispatchId: string): Promise<WorkerReleaseResult>
+  releaseWorker(dispatchId: string, options?: WorkerMutationOptions): Promise<WorkerReleaseResult>
   /** `orca orchestration worker-abandon --dispatch <id> --json`: fence a worker without claiming its
    *  process stopped. The fallback when a release is `retained` and a parked worker must still go. */
-  abandonWorker(dispatchId: string): Promise<boolean>
+  abandonWorker(dispatchId: string, options?: WorkerMutationOptions): Promise<boolean>
   sendHandoff(input: HandoffInput): Promise<HandoffResult>
   openChat(botId: string, chatId: string): Promise<boolean>
   /** `orca terminal switch <handle>`: the CLI fallback when a terminal focus call fails. */
@@ -810,6 +891,192 @@ function closeEnvelope(stdout: string): CloseChatsEnvelope | null {
   } catch {
     return null
   }
+}
+
+/** Parses the structured `error` object of a CLI JSON envelope; never throws on non-JSON output. */
+export function parseCliErrorEnvelope(stdout: string): CliErrorEnvelope | null {
+  const text = stdout.trim()
+  if (text.length === 0) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return null
+  }
+  const record = recordOf(parsed)
+  if (!record) return null
+  const rawError = record.error
+  if (typeof rawError === 'string') {
+    const message = rawError.trim()
+    return message.length > 0 ? { message } : null
+  }
+  const errorRecord = recordOf(rawError)
+  if (!errorRecord) return null
+  const rawCode = errorRecord.code
+  const code = typeof rawCode === 'string' && rawCode.trim().length > 0 ? rawCode.trim() : undefined
+  const rawMessage = errorRecord.message
+  const message =
+    typeof rawMessage === 'string' && rawMessage.trim().length > 0 ? rawMessage.trim() : undefined
+  const data = errorRecord.data
+  if (code === undefined && message === undefined && data === undefined) return null
+  return {
+    ...(code !== undefined ? { code } : {}),
+    ...(message !== undefined ? { message } : {}),
+    ...(data !== undefined ? { data } : {}),
+  }
+}
+
+/** Redacts credentials/paths and bounds CLI failure text before it reaches callers or warnings. */
+function sanitizeCliFailureText(text: string): string {
+  return redactSensitiveText(text.trim()).slice(0, 300)
+}
+
+const CLI_ERROR_DATA_MAX_DEPTH = 6
+const CLI_ERROR_DATA_MAX_ITEMS = 50
+const CLI_ERROR_DATA_MAX_NODES = 500
+const CLI_ERROR_DATA_SENSITIVE_KEY =
+  /token|secret|password|passwd|authorization|auth|apikey|cookie|credential|privatekey|bearer|密钥|令牌|密码|口令|凭据|凭证|授权|私钥/
+
+function isSensitiveCliErrorKey(key: string): boolean {
+  const normalized = key.toLowerCase().replace(/[-_\s]/g, '')
+  return (
+    CLI_ERROR_DATA_SENSITIVE_KEY.test(normalized) ||
+    normalized === 'key' ||
+    normalized === 'path' ||
+    normalized === 'pass'
+  )
+}
+
+type CliErrorDataState = { seen: WeakSet<object>; nodes: number }
+
+/** Recursively redacts structured `error.data` with depth/item/node limits and cycle protection. */
+function sanitizeCliErrorData(
+  value: unknown,
+  depth = 0,
+  state: CliErrorDataState = { seen: new WeakSet<object>(), nodes: 0 },
+): unknown {
+  state.nodes += 1
+  if (state.nodes > CLI_ERROR_DATA_MAX_NODES) return '[Truncated]'
+  if (typeof value === 'string') return sanitizeCliFailureText(value)
+  if (value === null || typeof value === 'number' || typeof value === 'boolean') return value
+  if (typeof value !== 'object') return undefined
+  if (depth >= CLI_ERROR_DATA_MAX_DEPTH) return '[Truncated]'
+  if (state.seen.has(value)) return '[Circular]'
+  state.seen.add(value)
+  try {
+    if (Array.isArray(value)) {
+      return value
+        .slice(0, CLI_ERROR_DATA_MAX_ITEMS)
+        .map((entry) => sanitizeCliErrorData(entry, depth + 1, state))
+    }
+    const out: Record<string, unknown> = {}
+    const entries = Object.entries(value as Record<string, unknown>).slice(0, CLI_ERROR_DATA_MAX_ITEMS)
+    const assign = (key: string, sanitized: unknown): void => {
+      Object.defineProperty(out, key, {
+        value: sanitized,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      })
+    }
+    for (const [key, entry] of entries) {
+      if (state.nodes >= CLI_ERROR_DATA_MAX_NODES) break
+      if (isSensitiveCliErrorKey(key)) {
+        state.nodes += 1
+        if (state.nodes > CLI_ERROR_DATA_MAX_NODES) break
+        assign(key, '[REDACTED]')
+        continue
+      }
+      const sanitized = sanitizeCliErrorData(entry, depth + 1, state)
+      if (sanitized === undefined) continue
+      if (state.nodes > CLI_ERROR_DATA_MAX_NODES) break
+      assign(key, sanitized)
+    }
+    return out
+  } finally {
+    state.seen.delete(value)
+  }
+}
+
+/** Turns a failed CLI result into the compatible error text plus its structured envelope. */
+function structuredFailureOf(
+  result: ExecFileResult,
+  fallbackMessage?: string,
+): { error: string; errorCode?: string; errorObject?: CliErrorEnvelope } {
+  const rawStructured = parseCliErrorEnvelope(result.stdout)
+  const structuredCode =
+    rawStructured?.code !== undefined ? sanitizeCliFailureText(rawStructured.code) : undefined
+  const structuredMessage =
+    rawStructured?.message !== undefined ? sanitizeCliFailureText(rawStructured.message) : undefined
+  const structuredData =
+    rawStructured?.data !== undefined ? sanitizeCliErrorData(rawStructured.data) : undefined
+  const structured: CliErrorEnvelope | null =
+    rawStructured !== null
+      ? {
+          ...rawStructured,
+          ...(structuredCode !== undefined ? { code: structuredCode } : {}),
+          ...(structuredMessage !== undefined ? { message: structuredMessage } : {}),
+          ...(structuredData !== undefined ? { data: structuredData } : {}),
+        }
+      : null
+  const stderrText = sanitizeCliFailureText(result.stderr)
+  const stdoutText = sanitizeCliFailureText(result.stdout)
+  const structuredCodeFallback =
+    structuredCode !== undefined && structuredCode.length > 0
+      ? `Orca CLI error: ${structuredCode}`
+      : fallbackMessage ?? `退出码 ${result.code}`
+  const message =
+    structuredMessage !== undefined && structuredMessage.length > 0
+      ? structuredMessage
+      : stderrText.length > 0
+        ? stderrText
+        : structured !== null
+          ? structuredCodeFallback
+          : stdoutText.length > 0
+            ? stdoutText
+            : fallbackMessage ?? `退出码 ${result.code}`
+  const code = structured?.code
+  const error =
+    code !== undefined && !message.toLowerCase().includes(code.toLowerCase())
+      ? `${code}: ${message}`
+      : message
+  return {
+    error,
+    ...(code !== undefined ? { errorCode: code } : {}),
+    ...(structured !== null ? { errorObject: structured } : {}),
+  }
+}
+
+/** `--payload` is a raw payload and may never ride alongside structured payload flags. */
+function assertPayloadCompatible(
+  payload: string | undefined,
+  flags: { taskId?: string; dispatchId?: string; outcome?: string },
+): void {
+  if (payload === undefined) return
+  const conflicts: string[] = []
+  if (typeof flags.taskId === 'string' && flags.taskId.trim().length > 0) conflicts.push('--task-id')
+  if (typeof flags.dispatchId === 'string' && flags.dispatchId.trim().length > 0) conflicts.push('--dispatch-id')
+  if (typeof flags.outcome === 'string' && flags.outcome.trim().length > 0) conflicts.push('--outcome')
+  if (conflicts.length > 0) {
+    throw new Error(`--payload 不能与 ${conflicts.join(' / ')} 同时使用`)
+  }
+}
+
+/** Structured failure raised when the installed Orca CLI command has no such capability. */
+export class CapabilityUnsupportedError extends Error {
+  readonly errorCode = 'capability_unsupported' as const
+  constructor(message: string) {
+    super(message)
+    this.name = 'CapabilityUnsupportedError'
+  }
+}
+
+/** Orca 1.4.326 worker-stop/worker-release/worker-abandon have no `--payload` flag; never pass it through. */
+function assertWorkerPayloadSupported(command: string, options?: WorkerMutationOptions): void {
+  if (options?.payload === undefined) return
+  throw new CapabilityUnsupportedError(
+    `orca orchestration ${command} 当前不支持 --payload；请改用 --retry-request 或省略 payload`,
+  )
 }
 
 /**
@@ -1351,6 +1618,31 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
   }
 
   /**
+   * Probed once per CLI instance (same binary for the process lifetime): whether `orca agent send`
+   * knows `--text-file`. Unknown/failed help output keeps the legacy try-then-fallback path.
+   */
+  type AgentSendTextFileSupport = 'supported' | 'unsupported' | 'unknown'
+  // Scoped to this CLI instance (one resolved executable + one injected runner). The in-flight
+  // promise is shared by concurrent first sends so `--help` is spawned once, not once per caller.
+  let agentSendTextFileProbe: Promise<AgentSendTextFileSupport> | null = null
+  const probeAgentSendTextFile = (): Promise<AgentSendTextFileSupport> => {
+    if (agentSendTextFileProbe) return agentSendTextFileProbe
+    agentSendTextFileProbe = (async (): Promise<AgentSendTextFileSupport> => {
+      try {
+        const result = await run(['agent', 'send', '--help'], 5_000, 'background', 1024 * 1024)
+        const help = result.code === 0 ? result.stdout.trim() : ''
+        if (help.length === 0) return 'unknown'
+        if (help.includes('--text-file')) return 'supported'
+        if (/usage:\s*orca\s+agent\s+send/i.test(help) || /\boptions:/i.test(help)) return 'unsupported'
+        return 'unknown'
+      } catch {
+        return 'unknown'
+      }
+    })()
+    return agentSendTextFileProbe
+  }
+
+  /**
    * Reads every page of a `bot item list` probe. A failed / unparsable page, a repeated cursor or
    * exhausting the page cap is `{ ok: false, unknown: true }`; callers must never read that as 0.
    */
@@ -1579,13 +1871,23 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
         'items',
       )
     },
-    async worktreePs(limit) {
-      const rows = rowsOf<RawWorktree>(
-        await runJson(['worktree', 'ps', '--limit', String(limit), '--json'], 'orca worktree ps'),
-        'worktrees',
-      )
+    async worktreePs(limit, worktreeOptions) {
+      const args = ['worktree', 'ps', '--limit', String(limit)]
+      if (worktreeOptions?.agentWait === true) args.push('--agent-wait')
+      args.push('--json')
+      const value = await runJson(args, 'orca worktree ps')
+      const record = recordOf(value)
+      const rows = rowsOf<RawWorktree>(value, 'worktrees')
       probeFailed.worktreePs = rows === null
-      return rows ?? []
+      const result = (rows ?? []) as RawWorktreePsResult
+      if (rows !== null && typeof record?.truncated === 'boolean') {
+        Object.defineProperty(result, 'truncated', {
+          value: record.truncated,
+          enumerable: false,
+          configurable: true,
+        })
+      }
+      return result
     },
     async orchestrationInbox(limit) {
       // Rows pass through whole: `run_id` and `payload` (the worker_done receipt) must survive.
@@ -1674,8 +1976,109 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
         dispatchId: dispatchId?.trim() ?? null,
       }
     },
-    async agentList() {
-      return listOf<RawAgent>(await runJson(['agent', 'list', '--json'], 'orca agent list'), 'agents')
+    async orchestrationDeny(input) {
+      const dispatchId = String(input?.dispatchId ?? '').trim()
+      const promptId = String(input?.promptId ?? '').trim()
+      const reason = String(input?.reason ?? '').trim()
+      if (dispatchId.length === 0 || promptId.length === 0 || reason.length === 0) {
+        return { ok: false, error: '缺少 dispatchId / promptId / reason' }
+      }
+      const result = await run(
+        [
+          'orchestration',
+          'deny',
+          '--dispatch',
+          dispatchId,
+          '--prompt',
+          promptId,
+          '--reason',
+          reason,
+          '--json',
+        ],
+        timeoutMs,
+        'interactive',
+      )
+      const envelope = closeEnvelope(result.stdout)
+      if (result.code !== 0 || envelope?.ok === false) {
+        return { ok: false, ...structuredFailureOf(result) }
+      }
+      if (!envelope) {
+        return { ok: false, error: 'orca orchestration deny 没有返回可解析的确认回执' }
+      }
+      const payload = recordOf(envelope.result)
+      if (payload === null || Object.keys(payload).length === 0) {
+        return { ok: false, error: 'orca orchestration deny 没有返回确认信息，拒绝按成功处理' }
+      }
+      const denied = payload.denied
+      const status = typeof payload.status === 'string' ? payload.status.trim().toLowerCase() : ''
+      const decision = typeof payload.decision === 'string' ? payload.decision.trim().toLowerCase() : ''
+      const hasNegative =
+        denied === false ||
+        payload.ok === false ||
+        payload.accepted === false ||
+        decision === 'allow' ||
+        decision === 'allowed' ||
+        status === 'failed' ||
+        status === 'rejected' ||
+        status === 'error' ||
+        status === 'allowed'
+      const hasAffirmative =
+        denied === true ||
+        payload.ok === true ||
+        payload.accepted === true ||
+        decision === 'deny' ||
+        decision === 'denied' ||
+        status === 'denied' ||
+        status === 'accepted' ||
+        status === 'ok'
+      if (hasNegative || !hasAffirmative) {
+        return { ok: false, error: 'orca orchestration deny 没有明确肯定确认，拒绝按成功处理' }
+      }
+      return { ok: true, result: payload }
+    },
+    async orchestrationRequestShow(requestId) {
+      const request = String(requestId ?? '').trim()
+      if (request.length === 0) {
+        return { ok: false, requestId: null, state: null, interpretation: null, error: '缺少请求 id' }
+      }
+      const result = await run(
+        ['orchestration', 'request-show', '--request', request, '--json'],
+        timeoutMs,
+        'background',
+      )
+      const envelope = closeEnvelope(result.stdout)
+      if (result.code !== 0 || envelope?.ok === false) {
+        return { ok: false, requestId: request, state: null, interpretation: null, ...structuredFailureOf(result) }
+      }
+      const payload = recordOf(envelope?.result) ?? recordOf(envelope)
+      if (!payload) {
+        return {
+          ok: false,
+          requestId: request,
+          state: null,
+          interpretation: null,
+          error: 'orca orchestration request-show 没有返回可解析的 JSON',
+        }
+      }
+      return {
+        ok: true,
+        requestId: stringOf(payload.requestId) ?? request,
+        state: stringOf(payload.state),
+        interpretation: stringOf(payload.interpretation),
+      }
+    },
+    async agentList(agentOptions) {
+      const state = typeof agentOptions?.state === 'string' ? agentOptions.state.trim() : ''
+      const args = ['agent', 'list']
+      if (state.length > 0) {
+        if (hasCommandControlChars(state) || state.startsWith('-')) {
+          warn('orca agent list 的 state 参数无效')
+          return []
+        }
+        args.push('--state', state)
+      }
+      args.push('--json')
+      return listOf<RawAgent>(await runJson(args, 'orca agent list'), 'agents')
     },
     async agentRead(chatId, limit = 50) {
       const rawId = (chatId ?? '').trim()
@@ -1696,11 +2099,17 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       )
       const envelope = closeEnvelope(result.stdout)
       if (result.code !== 0 || !envelope || envelope.ok === false) {
-        const error =
-          (typeof envelope?.error?.message === 'string' ? envelope.error.message : '') ||
-          result.stderr.trim().slice(0, 300) ||
-          (result.code === 0 ? 'orca agent read 没有返回可解析的 JSON' : `退出码 ${result.code}`)
-        return { ok: false, entries: [], limited: false, state: null, error }
+        const failure = structuredFailureOf(
+          result,
+          result.code === 0 ? 'orca agent read 没有返回可解析的 JSON' : undefined,
+        )
+        return {
+          ok: false,
+          entries: [],
+          limited: false,
+          state: null,
+          ...failure,
+        }
       }
       const payload = recordOf(envelope.result) ?? recordOf(envelope)
       const entries = Array.isArray(payload?.entries)
@@ -1713,7 +2122,7 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
         state: stringOf(payload?.state),
       }
     },
-    async agentSend(chatId, text) {
+    async agentSend(chatId, text, sendOptions) {
       const rawId = (chatId ?? '').trim()
       if (rawId.length === 0) {
         return { ok: false, requestId: null, delivery: null, error: '缺少会话 id' }
@@ -1724,30 +2133,36 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       }
       let dir: string | null = null
       try {
-        dir = await mkdtemp(join(options.tmpDir ?? tmpdir(), 'task-flow-send-'))
-        const textPath = join(dir, 'message.txt')
-        await writeFile(textPath, text, { encoding: 'utf8', mode: 0o600 })
-        const baseArgs = ['agent', 'send', `orca_session_id:${bare}`]
-        let result = await run(
-          [...baseArgs, '--text-file', textPath, '--json'],
-          15_000,
-          'interactive',
-          4 * 1024 * 1024,
-        )
-        let envelope = closeEnvelope(result.stdout)
-        const firstErrorText = `${typeof envelope?.error?.message === 'string' ? envelope.error.message : ''}\n${result.stderr}`.toLowerCase()
-        if (result.code !== 0 && /unknown flag[^\n]*--text-file/.test(firstErrorText)) {
-          // Older Orca CLIs only accept `--text`; use the single `--text=<value>` form so a message
+        const baseArgs = ['agent', 'send', `orca_session_id:${bare}`, ...(sendOptions?.now === true ? ['--now'] : [])]
+        const support = await probeAgentSendTextFile()
+        let result: ExecFileResult
+        let envelope: CloseChatsEnvelope | null
+        if (support === 'unsupported') {
+          // The probed CLI only accepts `--text`; use the single `--text=<value>` form so a message
           // starting with `-` cannot be parsed as another flag.
           result = await run([...baseArgs, `--text=${text}`, '--json'], 15_000, 'interactive', 4 * 1024 * 1024)
           envelope = closeEnvelope(result.stdout)
+        } else {
+          dir = await mkdtemp(join(options.tmpDir ?? tmpdir(), 'task-flow-send-'))
+          const textPath = join(dir, 'message.txt')
+          await writeFile(textPath, text, { encoding: 'utf8', mode: 0o600 })
+          result = await run(
+            [...baseArgs, '--text-file', textPath, '--json'],
+            15_000,
+            'interactive',
+            4 * 1024 * 1024,
+          )
+          envelope = closeEnvelope(result.stdout)
+          const firstErrorText = `${typeof envelope?.error?.message === 'string' ? envelope.error.message : ''}\n${result.stderr}`.toLowerCase()
+          if (result.code !== 0 && /unknown flag[^\n]*--text-file/.test(firstErrorText)) {
+            agentSendTextFileProbe = Promise.resolve('unsupported')
+            result = await run([...baseArgs, `--text=${text}`, '--json'], 15_000, 'interactive', 4 * 1024 * 1024)
+            envelope = closeEnvelope(result.stdout)
+          }
         }
         if (result.code !== 0 || envelope?.ok === false) {
-          const error =
-            (typeof envelope?.error?.message === 'string' ? envelope.error.message : '') ||
-            result.stderr.trim().slice(0, 300) ||
-            `退出码 ${result.code}`
-          return { ok: false, requestId: null, delivery: null, error }
+          const failure = structuredFailureOf(result)
+          return { ok: false, requestId: null, delivery: null, ...failure }
         }
         const payload = recordOf(envelope?.result) ?? recordOf(envelope)
         if (payload?.status === 'refused') {
@@ -1773,6 +2188,47 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
         }
       } finally {
         if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {})
+      }
+    },
+    async agentWait(requestId, waitOptions) {
+      const request = String(requestId ?? '').trim()
+      if (request.length === 0) {
+        return { ok: false, requestId: null, status: null, outcome: null, reason: null, error: '缺少请求 id' }
+      }
+      const args = ['agent', 'wait', request]
+      const requested = waitOptions?.timeout
+      let waitSeconds = AGENT_WAIT_DEFAULT_SECONDS
+      if (typeof requested === 'number' && Number.isFinite(requested)) {
+        waitSeconds = Math.max(1, Math.min(AGENT_WAIT_MAX_SECONDS, Math.trunc(requested)))
+        args.push('--timeout', String(waitSeconds))
+      }
+      args.push('--json')
+      const waitTimeoutMs = (waitSeconds + AGENT_WAIT_TIMEOUT_MARGIN_SECONDS) * 1000
+      const result = await run(args, waitTimeoutMs, 'interactive', 4 * 1024 * 1024)
+      const envelope = closeEnvelope(result.stdout)
+      const payload =
+        envelope?.ok !== false ? recordOf(envelope?.result) ?? recordOf(envelope) : null
+      if (payload) {
+        const parsed = {
+          requestId: stringOf(payload.requestId) ?? request,
+          status: stringOf(payload.status),
+          outcome: stringOf(payload.outcome),
+          reason: stringOf(payload.reason),
+        }
+        if (result.code === 0) return { ok: true, ...parsed }
+        return {
+          ok: false,
+          ...parsed,
+          ...structuredFailureOf(result, `agent wait 退出码 ${result.code}`),
+        }
+      }
+      return {
+        ok: false,
+        requestId: request,
+        status: null,
+        outcome: null,
+        reason: null,
+        ...structuredFailureOf(result),
       }
     },
     async agentInstalled() {
@@ -1946,22 +2402,34 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
         return []
       }
     },
-    async stopWorker(dispatchId) {
-      const result = await run(['orchestration', 'worker-stop', '--dispatch', dispatchId, '--json'])
+    async stopWorker(dispatchId, mutationOptions) {
+      assertWorkerPayloadSupported('worker-stop', mutationOptions)
+      const args = ['orchestration', 'worker-stop', '--dispatch', dispatchId]
+      if (mutationOptions?.requestId?.trim()) args.push('--retry-request', mutationOptions.requestId.trim())
+      args.push('--json')
+      const result = await run(args)
       if (result.code !== 0) {
         warn(`worker-stop ${dispatchId} 失败：${result.stderr.trim().slice(0, 200)}`)
       }
       return result.code === 0
     },
-    async abandonWorker(dispatchId) {
-      const result = await run(['orchestration', 'worker-abandon', '--dispatch', dispatchId, '--json'])
+    async abandonWorker(dispatchId, mutationOptions) {
+      assertWorkerPayloadSupported('worker-abandon', mutationOptions)
+      const args = ['orchestration', 'worker-abandon', '--dispatch', dispatchId]
+      if (mutationOptions?.requestId?.trim()) args.push('--retry-request', mutationOptions.requestId.trim())
+      args.push('--json')
+      const result = await run(args)
       if (result.code !== 0) {
         warn(`worker-abandon ${dispatchId} 失败：${result.stderr.trim().slice(0, 200)}`)
       }
       return result.code === 0
     },
-    async releaseWorker(dispatchId) {
-      const result = await run(['orchestration', 'worker-release', '--dispatch', dispatchId, '--json'])
+    async releaseWorker(dispatchId, mutationOptions) {
+      assertWorkerPayloadSupported('worker-release', mutationOptions)
+      const args = ['orchestration', 'worker-release', '--dispatch', dispatchId]
+      if (mutationOptions?.requestId?.trim()) args.push('--retry-request', mutationOptions.requestId.trim())
+      args.push('--json')
+      const result = await run(args)
       const payload = jsonPayload(result.stdout)
       const state = stringOf(payload?.state)
       const reason = stringOf(payload?.reason)
@@ -1984,16 +2452,18 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
         // An older CLI prints no JSON for a release: its exit code is the whole answer.
         return { ok: true, state: 'released' }
       }
-      const error =
-        stderrSnippet.length > 0
-          ? stderrSnippet
-          : state
-            ? `未知的释放状态：${state}`
-            : `退出码 ${result.code}`
+      const error = state
+        ? `未知的释放状态：${state}`
+        : structuredFailureOf(result).error
       warn(`worker-release ${dispatchId} 失败：${error}`)
       return { ok: false, state: 'error', error }
     },
     async sendHandoff(input) {
+      assertPayloadCompatible(input.payload, {
+        taskId: input.taskId,
+        dispatchId: input.dispatchId,
+        outcome: input.outcome,
+      })
       const dir = await mkdtemp(join(options.tmpDir ?? tmpdir(), 'task-flow-body-'))
       const bodyPath = join(dir, 'body.md')
       try {
@@ -2015,13 +2485,23 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
           input.subject,
           '--body-file',
           bodyPath,
+          ...(input.taskId?.trim() ? ['--task-id', input.taskId.trim()] : []),
+          ...(input.dispatchId?.trim() ? ['--dispatch-id', input.dispatchId.trim()] : []),
+          ...(input.outcome ? ['--outcome', input.outcome] : []),
+          ...(input.requestId?.trim() ? ['--retry-request', input.requestId.trim()] : []),
+          ...(input.payload !== undefined ? ['--payload', input.payload] : []),
           '--json',
         ]
         const result = await run(args, timeoutMs, 'interactive')
         if (result.code !== 0) {
-          const message = result.stderr.trim().slice(0, 300) || `退出码 ${result.code}`
-          warn(`orchestration send 失败：${message}`)
-          return { ok: false, message }
+          const failure = structuredFailureOf(result)
+          warn(`orchestration send 失败：${sanitizeCliFailureText(failure.error)}`)
+          return {
+            ok: false,
+            message: failure.error,
+            ...(failure.errorCode !== undefined ? { errorCode: failure.errorCode } : {}),
+            ...(failure.errorObject !== undefined ? { errorObject: failure.errorObject } : {}),
+          }
         }
         const value = unwrap(result.stdout)
         return {
@@ -2030,7 +2510,7 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
           ...(messageIdOf(value) ? { messageId: messageIdOf(value) } : {}),
         }
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
+        const message = sanitizeCliFailureText(error instanceof Error ? error.message : String(error))
         warn(`orchestration send 失败：${message}`)
         return { ok: false, message }
       } finally {

@@ -491,6 +491,11 @@ export type StoredBinding = {
   /** Idempotency key of the dispatch that created this binding (duplicate dispatch returns it). */
   dispatchKey?: string
   /**
+   * The most recent orchestration request id for this binding (dedupe / replay guard). Optional and
+   * bounded to 128 chars; legacy rows without it stay fully usable.
+   */
+  lastRequestId?: string
+  /**
    * Epoch ms when a directional delivery回传 from this downstream chat toward the orchestrator was
    * observed and recorded — persisted delivery evidence that survives inbox scrolling.
    */
@@ -555,6 +560,30 @@ export type DecisionOption = {
   detail?: string
 }
 
+/** Shared hard upper bound for decision context / answer text on desktop, mobile and MCP. */
+export const DECISION_TEXT_MAX_LENGTH = 2000
+
+/** Counts Unicode code points (so an emoji counts as one, matching JSON Schema maxLength). */
+export function codePointLength(value: string): number {
+  let count = 0
+  for (const _codePoint of value) count += 1
+  return count
+}
+
+/** Truncates by Unicode code points without ever splitting a surrogate pair. */
+export function truncateByCodePoints(value: string, max: number): string {
+  if (max <= 0) return ''
+  if (value.length <= max) return value
+  let out = ''
+  let count = 0
+  for (const codePoint of value) {
+    if (count >= max) break
+    out += codePoint
+    count += 1
+  }
+  return out
+}
+
 /** One structured decision relayed from a downstream chat to the orchestrator. */
 export type StoredDecision = {
   decisionId: string
@@ -566,7 +595,7 @@ export type StoredDecision = {
   recommended?: string
   multi?: boolean
   /**
-   * 兜底摘要，硬上限 1000 字符（沿用既有截断，不占用 15s 快照）。完整的 Markdown 解释按需走实时
+   * 兜底摘要，硬上限 {@link DECISION_TEXT_MAX_LENGTH}（2000 字符，不占用 15s 快照）。完整的 Markdown 解释按需走实时
    * `agentRead`，见 {@link NeedsYouContextResponse.explanation}，不在此持久化展开。
    */
   context?: string
@@ -972,6 +1001,8 @@ export type RawBot = {
   agent?: string | null
   paused?: boolean
   specialty?: string | null
+  /** Optional bot-level workflow choices (present on newer Orca CLIs). */
+  choices?: { codeWork?: 'self' | 'workers'; questions?: 'chat' | 'needs-you' }
 }
 
 /** One row of `orca repo list --json` (a Git project registered in Orca). */
@@ -1006,6 +1037,8 @@ export type RawChat = {
   home?: boolean
   self?: boolean
   closed?: boolean
+  /** Optional last-turn state/outcome reported by newer Orca CLIs. */
+  lastTurn?: { state: 'open' | 'settled'; outcome?: 'success' | 'failure' | 'cancellation'; at?: number }
 }
 
 export type RawItemLink = {
@@ -1098,6 +1131,15 @@ export type RawWorktree = {
     | null
 }
 
+/**
+ * The result of `orca worktree ps --json`. Kept as an array intersection so every existing caller
+ * that iterates/maps the rows keeps working unchanged while `truncated` metadata stays readable.
+ */
+export type RawWorktreePsResult = RawWorktree[] & {
+  /** True when Orca's page cap cut the result rows. */
+  truncated?: boolean
+}
+
 /** The read-only projection `worker-list --full --json` carries on a worker row. */
 export type RawWorkerProjection = {
   liveness?: { verdict?: string | null; reason?: string | null; observedAt?: string | null; source?: string | null } | null
@@ -1160,6 +1202,8 @@ export type RawWorkerShow = {
     completedAt?: string | null
     /** The dispatch this one continues (a `--follow-up-of` run reuses the predecessor terminal). */
     followUpOf?: string | null
+    /** The dispatch that follows this one (`--follow-up-of`), when a newer CLI reports it. */
+    followedBy?: string | null
     /** The dispatch this one retries (`--retry-of`). */
     retryOfDispatchId?: string | null
     /** `structured-agent-session-<sessionId>:…`, present even when `effects` names the pane only. */
@@ -1535,6 +1579,8 @@ export type WorkerTranscriptResponse = {
     text?: string
     label?: string
     timestamp?: string
+    /** Approval prompt id when this entry belongs to a permission request. */
+    approvalId?: string
     /** Tool-result entries carry the upstream error flag so the phone can style failures. */
     isError?: boolean
   }[]
@@ -1741,7 +1787,7 @@ export type MobileToolPill = { name: string; state: string }
 export type MobileChatEntry =
   | { kind: 'message'; role: 'assistant' | 'user' | 'system'; text: string }
   | { kind: 'tools'; count: number; tools: MobileToolPill[] }
-  | { kind: 'approval' | 'question'; text: string; pending?: boolean }
+  | { kind: 'approval' | 'question'; text: string; pending?: boolean; approvalId?: string }
 
 export type MobileDecisionOption = { label: string; detail?: string; recommended?: boolean }
 
