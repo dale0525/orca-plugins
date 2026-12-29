@@ -1545,6 +1545,79 @@ test('#85 FIX3 P2-3 独立决策与批量拍板清洗后无 decision=/title: 头
 })
 
 
+test('#85 R4 P1-1 Payload 内含未转义内层方括号定义样文本仍判内部信封', () => {
+  const payload = '[Payload: {"text":"[文档]: https://example.org"}]\n内部正文'
+  const base = [
+    briefMsg('user', '问题'),
+    briefMsg('assistant', '汇报'),
+    briefMsg('user', payload),
+  ]
+  const withoutSupplement = extractOrchestratorBrief(base, speakerContext)
+  assert.equal(withoutSupplement.waitingForReply, false)
+  assert.deepEqual(
+    withoutSupplement.latestBurst.map((entry) => entry.markdown),
+    ['汇报'],
+  )
+  assert.ok(
+    !(withoutSupplement.latestUserMarkdown ?? '').includes('Payload'),
+    'latestUserMarkdown 不能包含内部 Payload',
+  )
+
+  const withSupplement = extractOrchestratorBrief(
+    [...base, briefMsg('assistant', '补充')],
+    speakerContext,
+  )
+  assert.equal(withSupplement.waitingForReply, false)
+  assert.deepEqual(
+    withSupplement.latestBurst.map((entry) => entry.markdown),
+    ['汇报', '补充'],
+  )
+  assert.ok(
+    !(withSupplement.latestUserMarkdown ?? '').includes('Payload'),
+    'latestUserMarkdown 不能包含内部 Payload',
+  )
+})
+
+test('#85 R4 P2-1 空清单与裸 owner-message-check 标记完整保留不丢用户边界', () => {
+  const bare = '[task-flow:owner-message-check]'
+  const twoLines =
+    '本会话仍有以下未决事项，请对照本次 owner 消息逐项核对：\n' +
+    '仅关闭/推进/作废已被本消息回答或替代的项，多条并存时严禁误关未提及项。'
+  for (const input of [`正文\n\n${bare}`, bare, `正文\n\n${bare}\n${twoLines}`]) {
+    assert.equal(cleanExplanationMarkdown(input), input)
+  }
+  const brief = extractOrchestratorBrief(
+    [briefMsg('assistant', '旧回复'), briefMsg('user', bare)],
+    speakerContext,
+  )
+  assert.equal(brief.waitingForReply, true, '裸 owner-message-check 仍是真实用户边界')
+  assert.equal(brief.latestUserMarkdown, bare)
+
+  const appended = appendOwnerMessageCheckBlock('请确认', [
+    { kind: 'decision', decisionId: 'dec-r4', ask: '是否继续' },
+  ])
+  assert.equal(cleanExplanationMarkdown(appended), '请确认')
+})
+
+test('#85 R4 P2-2 单行与多行引用定义候选均保持线性耗时', () => {
+  const singleInput = '['.repeat(80000)
+  let started = Date.now()
+  const singleOut = cleanExplanationMarkdown(singleInput)
+  const singleElapsed = Date.now() - started
+  assert.equal(singleOut, singleInput)
+  assert.ok(singleElapsed < 150, `single expected <150ms, got ${singleElapsed}ms`)
+
+  const multiRaw = '[x]\n'.repeat(20000)
+  started = Date.now()
+  const multiOut = cleanExplanationMarkdown(multiRaw)
+  const multiElapsed = Date.now() - started
+  assert.equal(multiRaw.length, 80000)
+  // cleanExplanationMarkdown trims the trailing newline; every line itself must stay intact.
+  assert.equal(multiOut, multiRaw.slice(0, -1))
+  assert.ok(multiElapsed < 150, `multi expected <150ms, got ${multiElapsed}ms`)
+})
+
+
 // --- #85 T1: service integration --------------------------------------------------------
 type BriefResult = {
   chatId: string

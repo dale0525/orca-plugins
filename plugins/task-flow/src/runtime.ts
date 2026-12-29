@@ -3261,36 +3261,39 @@ function normalizeReferenceLabel(label: string): string {
   return label.trim().replace(/\s+/g, ' ').toLowerCase()
 }
 
+const REFERENCE_DEFINITION_LINE =
+  /^[ \t]{0,3}\[([^\[\]\r\n\\]+(?:\\.[^\[\]\r\n\\]*)*)\]:[ \t]*\S/
+
+type ReferenceDefinitions = {
+  labels: Set<string>
+  defBracketStarts: Set<number>
+}
+
 /**
- * Collect Markdown reference definitions `[label]: target` in one O(n) pass. Only up to three
- * leading spaces/tabs are allowed before `[`, matching Markdown's definition syntax.
+ * Collect Markdown reference definitions `[label]: target` in one O(n) line-by-line pass. Only
+ * the first valid bracket pair after 0-3 leading spaces/tabs, with no unescaped inner brackets,
+ * may open a definition; the exact `[` offsets are recorded for O(1) lookup in the shared parser.
  */
-function collectReferenceDefinitions(text: string): Set<string> {
+function collectReferenceDefinitions(text: string): ReferenceDefinitions {
   const labels = new Set<string>()
+  const defBracketStarts = new Set<number>()
   let lineStart = 0
   while (lineStart < text.length) {
-    let lineEnd = text.indexOf('\n', lineStart)
-    if (lineEnd === -1) lineEnd = text.length
-    let cursor = lineStart
-    while (cursor < lineEnd && (text[cursor] === ' ' || text[cursor] === '\t') && cursor - lineStart < 4) {
-      cursor += 1
-    }
-    if (cursor - lineStart <= 3 && cursor < lineEnd && text[cursor] === '[') {
-      const close = text.indexOf(']:', cursor + 1)
-      if (close !== -1 && close < lineEnd) {
-        let targetStart = close + 2
-        while (targetStart < lineEnd && (text[targetStart] === ' ' || text[targetStart] === '\t')) {
-          targetStart += 1
-        }
-        if (targetStart < lineEnd) {
-          const label = normalizeReferenceLabel(text.slice(cursor + 1, close))
-          if (label.length > 0) labels.add(label)
-        }
+    const nl = text.indexOf('\n', lineStart)
+    const lineEnd = nl === -1 ? text.length : nl
+    const line = text.slice(lineStart, lineEnd)
+    const match = REFERENCE_DEFINITION_LINE.exec(line)
+    if (match) {
+      const label = normalizeReferenceLabel(match[1]!)
+      if (label.length > 0) {
+        const indent = /^[ \t]*/.exec(line)?.[0].length ?? 0
+        labels.add(label)
+        defBracketStarts.add(lineStart + indent)
       }
     }
-    lineStart = lineEnd + 1
+    lineStart = nl === -1 ? text.length : nl + 1
   }
-  return labels
+  return { labels, defBracketStarts }
 }
 
 type ProtocolBracketMatch = {
@@ -3311,45 +3314,20 @@ type ProtocolBracketMatch = {
 function matchProtocolBracketBlockAt(
   text: string,
   start: number,
-  referenceLabels: Set<string>,
+  refDefs: ReferenceDefinitions,
   lineStart: number,
 ): ProtocolBracketMatch | null {
   if (text[start] !== '[') return null
+  if (refDefs.defBracketStarts.has(start)) {
+    const nl = text.indexOf('\n', start)
+    return { end: nl === -1 ? text.length : nl, protocol: false }
+  }
   const nextChar = text[start + 1]
   if (nextChar !== undefined && nextChar !== '[' && nextChar !== ']') {
     REFERENCE_LINK_AT.lastIndex = start
     const referenceLink = REFERENCE_LINK_AT.exec(text)
-    if (referenceLink && referenceLabels.has(normalizeReferenceLabel(referenceLink[2]!))) {
+    if (referenceLink && refDefs.labels.has(normalizeReferenceLabel(referenceLink[2]!))) {
       return { end: start + referenceLink[0].length, protocol: false }
-    }
-  }
-  const prefixLength = start - lineStart
-  if (prefixLength >= 0 && prefixLength <= 3 && nextChar !== undefined && nextChar !== ']') {
-    let allIndent = true
-    for (let i = lineStart; i < start; i += 1) {
-      if (text[i] !== ' ' && text[i] !== '\t') {
-        allIndent = false
-        break
-      }
-    }
-    if (allIndent) {
-      const close = text.indexOf(']:', start + 1)
-      if (close !== -1) {
-        let lineEnd = text.indexOf('\n', start)
-        if (lineEnd === -1) lineEnd = text.length
-        if (close < lineEnd) {
-          let targetStart = close + 2
-          while (targetStart < lineEnd && (text[targetStart] === ' ' || text[targetStart] === '\t')) {
-            targetStart += 1
-          }
-          if (targetStart < lineEnd) {
-            const label = normalizeReferenceLabel(text.slice(start + 1, close))
-            if (label.length > 0 && referenceLabels.has(label)) {
-              return { end: lineEnd, protocol: false }
-            }
-          }
-        }
-      }
     }
   }
   // Every protocol opener starts with P/A/R/T (Payload, Agent mail, Reply, tool, task-flow).
@@ -3437,8 +3415,8 @@ function hasInternalEnvelope(raw: string): boolean {
   const head = text.slice(lineStart, lineEnd).trimStart()
   if (FROM_HEADER.test(head) || MAIL_HEADER_LINE.test(head)) return true
   if (text[contentStart] !== '[') return false
-  const referenceLabels = collectReferenceDefinitions(text)
-  const matched = matchProtocolBracketBlockAt(text, contentStart, referenceLabels, lineStart)
+  const refDefs = collectReferenceDefinitions(text)
+  const matched = matchProtocolBracketBlockAt(text, contentStart, refDefs, lineStart)
   if (!matched || !matched.protocol) return false
   const inner = text.slice(contentStart + 1, matched.end - 1).trim()
   return INTERNAL_PROTOCOL_MARKER.test(inner)
@@ -3455,13 +3433,13 @@ function hasInternalEnvelope(raw: string): boolean {
  * stripped.
  */
 function stripProtocolBracketBlocks(text: string): string {
-  const referenceLabels = collectReferenceDefinitions(text)
+  const refDefs = collectReferenceDefinitions(text)
   let out = ''
   let index = 0
   let lineStart = 0
   while (index < text.length) {
     if (text[index] === '[') {
-      const matched = matchProtocolBracketBlockAt(text, index, referenceLabels, lineStart)
+      const matched = matchProtocolBracketBlockAt(text, index, refDefs, lineStart)
       if (matched) {
         const chunk = text.slice(index, matched.end)
         if (matched.protocol) {
@@ -3491,7 +3469,7 @@ function stripProtocolBracketBlocks(text: string): string {
  */
 function looksLikeOwnerMessageChecklist(lines: string[]): boolean {
   const nonEmpty = lines.map((line) => line.trim()).filter((line) => line.length > 0)
-  if (nonEmpty.length === 0) return true
+  if (nonEmpty.length < 3) return false
   if (!nonEmpty[0]!.startsWith('本会话仍有以下未决事项')) return false
   if (!nonEmpty[nonEmpty.length - 1]!.startsWith('仅关闭/推进/作废')) return false
   return nonEmpty.slice(1, -1).every((line) => line.startsWith('- '))
