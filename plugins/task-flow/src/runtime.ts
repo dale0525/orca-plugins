@@ -10465,16 +10465,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     ) {
       throw new MobileHttpError(400, 'reserved_marker', '消息不能包含 Task Flow 保留的拍板标记')
     }
-    const sendDeadline = now() + mobileReadOnlyDeadlineMs
+    const coldStartLookup = !storageReady || !loadPromiseResolved
+    const sendDeadline = coldStartLookup ? now() + mobileReadOnlyDeadlineMs : Number.POSITIVE_INFINITY
     const assertSendActive = (): void => {
       if (disposed) throw new MobileHttpError(503, 'disposed', '插件已停止，操作已取消')
-      if (now() >= sendDeadline) {
+      if (coldStartLookup && now() >= sendDeadline) {
         throw new MobileHttpError(503, 'storage_unavailable', '本地存储尚未就绪，请稍后重试')
       }
     }
     let info: MobileChatInfo
     let unreadyOrchestrator = false
-    if (!storageReady || !loadPromiseResolved) {
+    if (coldStartLookup) {
       const resolved = await resolveMobileChatReadOnly(input.chatId, sendDeadline)
       info = resolved.info
       unreadyOrchestrator = resolved.isOrchestrator

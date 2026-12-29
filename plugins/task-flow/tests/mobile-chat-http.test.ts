@@ -43,6 +43,10 @@ type ChatState = {
   botChatsFail?: boolean
   botChatsHook?: (botId: string) => Promise<RawChat[]>
   botListOverride?: unknown
+  botItemsForChatHook?: (
+    botId: string,
+    chatId: string,
+  ) => Promise<{ ok: boolean; items: RawItem[]; unknown: boolean }>
 }
 
 const NOW = Date.now()
@@ -139,6 +143,13 @@ function fakeCli(target: ChatState): OrcaCli {
       if (target.itemsFail) return []
       return clone(target.itemsByBot[botId] ?? [])
     },
+    ...(target.botItemsForChatHook
+      ? {
+          async botItemsForChat(botId: string, chatId: string) {
+            return clone(await target.botItemsForChatHook!(botId, chatId))
+          },
+        }
+      : {}),
     async botWork() {
       return []
     },
@@ -4482,6 +4493,49 @@ test('R4 E malformed bot lists and >16 bot catalogues fail retryable 503 during 
     assert.equal(response.status, 503, 'uncovered candidate beyond probe cap returns retryable 503')
     assert.equal((response.json() as { error: string }).error, 'storage_unavailable')
     assert.equal(target.agentSends.length, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R5 ready storage slow failing Item query still fails open and sends with open decisions', async () => {
+  const decisions: StoredDecision[] = [
+    {
+      decisionId: 'dec-open-root',
+      sessionId: 'chat-root',
+      targetChatId: 'chat-pm',
+      targetBot: 'PM',
+      ask: '选方案 A 还是 B？',
+      options: [{ label: 'A' }, { label: 'B' }],
+      status: 'open',
+      createdAt: 10,
+      updatedAt: 10,
+    },
+  ]
+  let itemHookCalls = 0
+  const { worker, target, port } = await mountChatRuntime({
+    decisions,
+    mobileReadOnlyDeadlineMs: 60,
+    prepareState(state) {
+      state.botItemsForChatHook = async () => {
+        itemHookCalls += 1
+        await delay(120)
+        return { ok: false, items: [], unknown: true }
+      }
+    },
+  })
+  try {
+    const startedAt = Date.now()
+    const response = await postJson(port, '/api/chat/chat-root/send', { text: '就按 A 方案做' })
+    assert.equal(response.status, 200)
+    assert.equal(itemHookCalls, 1, 'slow failing Item query actually ran')
+    assert.ok(Date.now() - startedAt >= 110, 'Item query exceeded the cold-start deadline')
+    assert.equal(target.agentSends.length, 1, 'agentSend called exactly once')
+    const outbound = target.agentSends[0]?.text ?? ''
+    assert.ok(outbound.startsWith('就按 A 方案做\n\n'), 'original message is preserved')
+    assert.ok(outbound.includes('[task-flow:owner-message-check]'))
+    assert.ok(outbound.includes('decisionId: dec-open-root'))
+    assert.ok(outbound.includes('待确认：选方案 A 还是 B？'))
   } finally {
     await worker.deactivate()
   }
