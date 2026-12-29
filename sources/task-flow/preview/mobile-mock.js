@@ -18,6 +18,8 @@
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
   let version = 0
+  let approvalDenied = false
+  let lastSendPost = null
   let disconnected = scenario === 'disconnected'
   // `disconnected-recover` starts connected so the board (and its write controls) renders, drops
   // offline after 1.2s long enough for two heartbeat failures, then comes back online. That lets a
@@ -97,12 +99,31 @@
   function workerTranscriptSample(dispatchId, url) {
     const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 20))
     const title = dispatchId === 'ctx-worker-1' ? '前端卡片组件改造' : '示例 Worker 进展'
+    const approvalScenario = scenario === 'approval-yes' || scenario === 'approval-no'
     const base = {
       dispatchId,
       title,
       ownerBotName: 'Coordinator Bot',
       ownerChatId: 'chat-pm',
-      status: { state: 'working', active: true, elapsedMs: 4 * MINUTE + 38000, agent: 'codex', model: 'gpt-5-codex' },
+      status: {
+        state: approvalScenario ? 'waiting' : 'working',
+        active: true,
+        elapsedMs: 4 * MINUTE + 38000,
+        agent: 'codex',
+        model: 'gpt-5-codex',
+      },
+    }
+    if (approvalScenario) {
+      // Contrasting structured approvals only arrive on demand from GET /api/worker/:id/approval;
+      // the transcript contract (protocol.ts WorkerTranscriptResponse) has only message/tool entries.
+      return {
+        ...base,
+        entries: [
+          { kind: 'message', role: 'assistant', text: '已准备好执行权限请求涉及的步骤。', timestamp: new Date(NOW - MINUTE).toISOString() },
+          { kind: 'message', role: 'assistant', text: '等待权限确认：运行本地命令并修改文件（预览）', timestamp: new Date(NOW - 45_000).toISOString() },
+        ],
+        truncated: false,
+      }
     }
     if (scenario === 'v090-worker-truncated') {
       const many = Array.from({ length: 45 }, (_, index) => {
@@ -428,6 +449,28 @@
     { id: 'bot-qa', name: '测试工程师', agent: 'pi' },
     { id: 'bot-closeout', name: '收尾专家', agent: 'pi' },
   ]
+  if (
+    scenario === 'choices-conflict' ||
+    scenario === 'choices-normal' ||
+    scenario === 'choices-self-only' ||
+    scenario === 'choices-chat-only'
+  ) {
+    const orchestrator = bots.find((bot) => bot.id === 'bot-orchestrator')
+    const pm = bots.find((bot) => bot.id === 'bot-pm')
+    if (scenario === 'choices-conflict') {
+      if (orchestrator) orchestrator.choices = { codeWork: 'self', questions: 'chat' }
+      if (pm) pm.choices = { codeWork: 'workers', questions: 'chat' }
+    } else if (scenario === 'choices-self-only') {
+      if (orchestrator) orchestrator.choices = { codeWork: 'self', questions: 'needs-you' }
+      if (pm) pm.choices = { codeWork: 'workers', questions: 'needs-you' }
+    } else if (scenario === 'choices-chat-only') {
+      if (orchestrator) orchestrator.choices = { codeWork: 'workers', questions: 'needs-you' }
+      if (pm) pm.choices = { codeWork: 'workers', questions: 'chat' }
+    } else {
+      if (orchestrator) orchestrator.choices = { codeWork: 'workers', questions: 'needs-you' }
+      if (pm) pm.choices = { codeWork: 'workers', questions: 'needs-you' }
+    }
+  }
   const settings = {
     orchestratorBot: '编排 Bot',
     closeoutBot: '收尾专家',
@@ -768,6 +811,31 @@
           directActiveWorkers: [],
         }),
       ]
+    }
+  }
+
+  // v0.16.0 T4 approval scenarios: a waiting Worker on the default root card so the worker view can
+  // show either the deny button (approval-yes) or only the「前往 Orca 窗口处理」guidance (approval-no).
+  if (scenario === 'approval-yes' || scenario === 'approval-no') {
+    const rootCard = sessionCards.find((entry) => entry.cardId === 'chat-root')
+    const pm = rootCard && Array.isArray(rootCard.participants)
+      ? rootCard.participants.find((entry) => entry.chatId === 'chat-pm')
+      : null
+    if (rootCard && pm) {
+      const approvalWorker = workerSummary(
+        'ctx-approval-mobile',
+        '运行本地命令并修改文件',
+        'waiting',
+        2 * MINUTE,
+        'Coordinator Bot',
+        { kind: 'chat', chatId: 'chat-pm', botName: 'Coordinator Bot' },
+      )
+      pm.status = 'waiting'
+      pm.activeWorkers = [approvalWorker]
+      pm.directActiveWorkers = [approvalWorker]
+      pm.activeWorkerCount = 1
+      pm.directActiveWorkerCount = 1
+      rootCard.activeWorkerCount = 1
     }
   }
 
@@ -1438,7 +1506,41 @@
 
   /* ---- snapshot ------------------------------------------------------------ */
   function buildSnapshot() {
-    const cards = todos.map(todoCard).concat(sessionCards.map((entry) => ({ ...entry })))
+    const cards = todos.map(todoCard).concat(
+      sessionCards.map((entry) => {
+        const copy = { ...entry }
+        if (scenario === 'last-turn' && copy.lane === 'in_progress') {
+          // Real graph-builder projection for a settled successful lastTurn: delivered downstream
+          // waits for closeout (needs_confirm / 已交付·待收尾); no raw lastTurn field is attached.
+          // Derived active worker fields/nodes are cleared so no live-work projection remains.
+          copy.lane = 'needs_confirm'
+          copy.subStatus = '已交付·待收尾'
+          copy.activeWorkerCount = 0
+          copy.workers = []
+          copy.participants = (copy.participants || []).map((participant) => ({
+            ...participant,
+            status: 'done',
+            isDelivered: true,
+            activeWorkerCount: 0,
+            subtreeActiveWorkerCount: 0,
+            activeWorkers: [],
+            directActiveWorkerCount: 0,
+            directActiveWorkers: [],
+          }))
+          copy.embeddedNodes = (copy.embeddedNodes || []).map((node) => ({
+            ...node,
+            status: 'done',
+            ...(Object.prototype.hasOwnProperty.call(node, 'activeWorkerCount')
+              ? { activeWorkerCount: 0 }
+              : {}),
+          }))
+        }
+        if (scenario === 'worktree' && copy.branch && Array.isArray(copy.branches)) {
+          copy.branches = [...copy.branches, 'feat/preview-worktree']
+        }
+        return copy
+      }),
+    )
     const needsConfirm = cards.filter((entry) => entry.lane === 'needs_confirm').length
     const blocked = cards.filter((entry) => entry.lane === 'blocked').length
     return {
@@ -1461,6 +1563,28 @@
           closed: false,
           home: true,
           depth: 0,
+          items: [],
+          workers: [],
+          worktrees:
+            scenario === 'worktree'
+              ? [
+                  {
+                    path: '/workspace/acme-webapp',
+                    chatId: 'chat-pm',
+                    repo: 'acme-webapp',
+                    branch: 'feat/preview-worktree',
+                    pr: null,
+                    isMainWorktree: false,
+                    isDirty: true,
+                    changedFiles: [{ code: 'M', path: 'src/mobile/app.js' }],
+                    aheadCount: 1,
+                    hasUpstream: true,
+                    isRepo: true,
+                  },
+                ]
+              : [],
+          driftAlerts: [],
+          children: [],
         },
         nodes: [],
         flowNodes: [],
@@ -1630,6 +1754,7 @@
   }
 
   function sendMessage(chatId, body) {
+    lastSendPost = JSON.parse(JSON.stringify(body || {}))
     const text = typeof body.text === 'string' ? body.text.trim() : ''
     if (!text) return json({ error: 'invalid_text', message: '消息内容不能为空' }, 400)
     if (text.includes('[task-flow:owner-answer]')) {
@@ -2364,6 +2489,36 @@
       }
       return json(workerTranscriptSample(segments[2], url))
     }
+    if (segments[1] === 'worker' && segments[2] && segments[3] === 'approval' && method === 'GET') {
+      const dispatchId = segments[2]
+      const approvalId = scenario === 'approval-yes' && !approvalDenied ? 'apr_preview_1' : null
+      return json({ ok: true, dispatchId, approvalId })
+    }
+    if (
+      ((segments[1] === 'worker' && segments[2] && segments[3] === 'deny') ||
+        (segments[1] === 'approval' && segments[2] === 'deny')) &&
+      method === 'POST'
+    ) {
+      const payload = body || {}
+      const reason = typeof payload.reason === 'string' ? payload.reason.trim() : ''
+      const approvalId = typeof payload.approvalId === 'string' ? payload.approvalId.trim() : ''
+      if (!approvalId || !reason) {
+        return json({ ok: false, error: 'invalid_approval_deny', message: '请填写拒绝原因' }, 400)
+      }
+      approvalDenied = true
+      window.__TF_LAST_DENY__ = {
+        approvalId,
+        dispatchId: typeof payload.dispatchId === 'string' ? payload.dispatchId : segments[1] === 'worker' ? segments[2] : '',
+        reason,
+        at: Date.now(),
+      }
+      return json({
+        ok: true,
+        approvalId,
+        dispatchId: window.__TF_LAST_DENY__.dispatchId,
+        message: '已拒绝本次权限请求并带原因续跑，Worker 未停止',
+      })
+    }
     if (segments[1] === 'chat' && segments[2]) {
       const chatId = segments[2]
       const sub = segments[3]
@@ -2449,6 +2604,9 @@
     },
     get lastDecisionPost() {
       return lastDecisionPost
+    },
+    get lastSendPost() {
+      return lastSendPost
     },
     bump,
   }

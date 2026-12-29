@@ -181,6 +181,23 @@ function landingPage() {
     ['视图 B · Worker 进展契约探针（?open=worker-transcript）', '/src/editor/index.html?theme=dark&open=worker-transcript&width=1440'],
     ['手机端 · needs-you 上下文契约探针（?scenario=needs-you-context）', '/mobile/?theme=dark&scenario=needs-you-context'],
     ['手机端 · Worker 进展契约探针（?scenario=worker-transcript）', '/mobile/?theme=dark&scenario=worker-transcript'],
+    ['T4 · viewState 支持（恢复筛选/滚动）', '/src/editor/index.html?theme=dark&scenario=viewstate-restore&width=1440'],
+    ['T4 · viewState 缺失降级（旧 Orca）', '/src/editor/index.html?theme=dark&scenario=viewstate-missing&width=1440'],
+    ['T4 · choices 冲突温柔提示', '/src/editor/index.html?theme=dark&scenario=choices-conflict&width=1440'],
+    ['T4 · choices 单边 self 冲突', '/src/editor/index.html?theme=dark&scenario=choices-self-only&width=1440'],
+    ['T4 · choices 单边 chat 冲突', '/src/editor/index.html?theme=dark&scenario=choices-chat-only&width=1440'],
+    ['T4 · choices 正常无提示', '/src/editor/index.html?theme=dark&scenario=choices-normal&width=1440'],
+    ['T4 · 权限拒绝（含 approvalId）', '/src/editor/index.html?theme=dark&scenario=approval-yes&open=workers&width=1440'],
+    ['T4 · 权限拒绝（无 approvalId 指引）', '/src/editor/index.html?theme=dark&scenario=approval-no&open=workers&width=1440'],
+    ['T4 · lastTurn 已结算', '/src/editor/index.html?theme=dark&scenario=last-turn&width=1440'],
+    ['T4 · worktree 场景', '/src/editor/index.html?theme=dark&scenario=worktree&width=1440'],
+    ['T4 手机端 · choices 冲突提示', '/mobile/?theme=dark&scenario=choices-conflict'],
+    ['T4 手机端 · choices 单边 self 冲突', '/mobile/?theme=dark&scenario=choices-self-only'],
+    ['T4 手机端 · choices 单边 chat 冲突', '/mobile/?theme=dark&scenario=choices-chat-only'],
+    ['T4 手机端 · 权限拒绝（含 approvalId）', '/mobile/?theme=dark&scenario=approval-yes&lane=in_progress&open=worker&card=chat-root&dispatch=ctx-approval-mobile'],
+    ['T4 手机端 · 权限拒绝（无 approvalId 指引）', '/mobile/?theme=dark&scenario=approval-no&lane=in_progress&open=worker&card=chat-root&dispatch=ctx-approval-mobile'],
+    ['T4 手机端 · 立即插队（decision now）', '/mobile/?theme=dark&scenario=now-interrupt&lane=needs_confirm&open=detail'],
+    ['T4 手机端 · choices 正常无提示', '/mobile/?theme=dark&scenario=choices-normal'],
   ]
   const items = rows
     .map(([label, href]) => `<li><a href="${href}" target="_blank" rel="noreferrer">${label}</a><code>${href}</code></li>`)
@@ -210,7 +227,7 @@ function landingPage() {
     <ul>
       ${items}
     </ul>
-    <p class="hint">?open=finish 会点击「完成收尾」以触发收尾/安全阻断提示；?open=todo 打开创建待办弹窗；?open=toast 点击待办「开始」以展示 5B 悬浮 Toast；?open=drawer 会打开配置抽屉；?open=watchdog 会打开健康巡检抽屉；?open=cli 会打开设置抽屉并切到「Agent CLI 工具」Tab；?scenario=empty|loading|error|no-orchestrator|cli-error|cleanup-closing-out|cleanup-partial|cleanup-blocked|cleanup-clean|cleanup-dirty|cleanup-safety|archived-clean|old-cli|wave1a|cli-* 切换边界态。</p>
+    <p class="hint">?open=finish 会点击「完成收尾」以触发收尾/安全阻断提示；?open=todo 打开创建待办弹窗；?open=toast 点击待办「开始」以展示 5B 悬浮 Toast；?open=drawer 会打开配置抽屉；?open=watchdog 会打开健康巡检抽屉；?open=cli 会打开设置抽屉并切到「Agent CLI 工具」Tab；?scenario=empty|loading|error|no-orchestrator|cli-error|cleanup-closing-out|cleanup-partial|cleanup-blocked|cleanup-clean|cleanup-dirty|cleanup-safety|archived-clean|old-cli|wave1a|cli-* 切换边界态；T4 新增 ?scenario=viewstate-restore|viewstate-missing|choices-conflict|choices-normal|choices-self-only|choices-chat-only|approval-yes|approval-no|now-interrupt|last-turn|worktree。</p>
   </body>
 </html>`
 }

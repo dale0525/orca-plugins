@@ -5,6 +5,16 @@
   const theme = params.get('theme') === 'light' ? 'light' : 'dark'
   const scenario = params.get('scenario') ?? 'default'
   const copyMode = params.get('copy')
+  // v0.16.0 T4: viewState support / choices conflict / approval deny / --now / lastTurn / worktree.
+  const viewStateSupported = scenario !== 'viewstate-missing'
+  let mockViewState =
+    scenario === 'viewstate-restore'
+      ? { version: 1, query: 'OAuth', repoFilterValue: 'all', collapseOld: false, scrollTop: { in_progress: 96 }, selectedChatId: 'chat-root' }
+      : { version: 1, query: '', repoFilterValue: 'all', collapseOld: true, scrollTop: {}, selectedChatId: 'chat-root' }
+  let approvalDenied = false
+  window.__TF_VIEWSTATE__ = mockViewState
+  window.__TF_LAST_DENY__ = null
+  window.__TF_LAST_NOW__ = null
   // Make the mobile-web copy path deterministic in the preview: success by default, and a
   // deliberate clipboard + execCommand failure under `?copy=fallback` so the downgrade notice
   // is screenshot-able too.
@@ -1684,6 +1694,154 @@
         warnings: ['当前 Orca 版本不支持自动关闭会话（bot chats close），已降级为既有回收流程'],
       }
     }
+    if (
+      scenario === 'choices-conflict' ||
+      scenario === 'choices-normal' ||
+      scenario === 'choices-self-only' ||
+      scenario === 'choices-chat-only'
+    ) {
+      return {
+        ...base,
+        bots: (base.bots || []).map((bot) => {
+          if (bot.name === '编排 Bot') {
+            if (scenario === 'choices-conflict') return { ...bot, choices: { codeWork: 'self', questions: 'chat' } }
+            if (scenario === 'choices-self-only') return { ...bot, choices: { codeWork: 'self', questions: 'needs-you' } }
+            if (scenario === 'choices-chat-only') return { ...bot, choices: { codeWork: 'workers', questions: 'needs-you' } }
+            return { ...bot, choices: { codeWork: 'workers', questions: 'needs-you' } }
+          }
+          if (bot.name === 'Coordinator Bot') {
+            if (scenario === 'choices-conflict' || scenario === 'choices-chat-only') {
+              return { ...bot, choices: { codeWork: 'workers', questions: 'chat' } }
+            }
+            return { ...bot, choices: { codeWork: 'workers', questions: 'needs-you' } }
+          }
+          return bot
+        }),
+      }
+    }
+    if (scenario === 'approval-yes' || scenario === 'approval-no') {
+      const approvalWorker = workerSummary({
+        dispatchId: 'ctx-approval-1',
+        title: '运行本地命令并修改文件',
+        state: 'waiting',
+        elapsedMs: 2 * MINUTE,
+        ownerBotName: 'Coordinator Bot',
+        focusTarget: { kind: 'worker', chatId: 'chat-rec-pm', terminalId: 'term-approval', botId: 'bot-pm' },
+      })
+      let patched = false
+      const cards = (base.cards || []).map((entry) => {
+        if (patched || !entry || entry.lane !== 'in_progress' || !Array.isArray(entry.participants) || entry.participants.length === 0) {
+          return entry
+        }
+        patched = true
+        const participants = entry.participants.map((row, index) => {
+          if (index !== 0) return row
+          const direct = Array.isArray(row.directActiveWorkers) ? row.directActiveWorkers : []
+          const all = Array.isArray(row.activeWorkers) ? row.activeWorkers : direct
+          return {
+            ...row,
+            status: 'waiting',
+            directActiveWorkers: [...direct, approvalWorker],
+            activeWorkers: [...all, approvalWorker],
+            directActiveWorkerCount: (row.directActiveWorkerCount ?? direct.length) + 1,
+            activeWorkerCount: (row.activeWorkerCount ?? all.length) + 1,
+          }
+        })
+        return { ...entry, participants, activeWorkerCount: (entry.activeWorkerCount || 0) + 1 }
+      })
+      return { ...base, cards }
+    }
+    if (scenario === 'now-interrupt' && (needsYouAnsweredKeys.has('item:405') || needsYouAnsweredKeys.has('dec:dec-405'))) {
+      const cards = (base.cards || []).map((entry) =>
+        entry && entry.cardId === 'chat-worktree-gc'
+          ? {
+              ...entry,
+              lane: 'in_progress',
+              subStatus: '进行中',
+              confirmSummary: '',
+              activityText: '已确认同步，正在推进实现',
+              participants: (entry.participants || []).map((participant, index) =>
+                index === 0
+                  ? {
+                      ...participant,
+                      status: 'working',
+                      activityText: '按已确认方案推进多工作树并发清理',
+                    }
+                  : participant,
+              ),
+            }
+          : entry,
+      )
+      const needsConfirm = cards.filter((entry) => entry && entry.lane === 'needs_confirm').length
+      const blocked = cards.filter((entry) => entry && entry.lane === 'blocked').length
+      return { ...base, cards, statusBar: { ...(base.statusBar || {}), needsConfirm, blocked } }
+    }
+    if (scenario === 'last-turn') {
+      // Real graph-builder projection for a settled successful lastTurn: the downstream side is
+      // delivered and waits for the owner's closeout (needs_confirm / 已交付·待收尾). Derived active
+      // worker fields and nodes are cleared so the delivered card carries no live-work projection.
+      const cards = (base.cards || []).map((entry) =>
+        entry && entry.lane === 'in_progress'
+          ? {
+              ...entry,
+              lane: 'needs_confirm',
+              subStatus: '已交付·待收尾',
+              activeWorkerCount: 0,
+              workers: [],
+              participants: (entry.participants || []).map((participant) => ({
+                ...participant,
+                status: 'done',
+                isDelivered: true,
+                activeWorkerCount: 0,
+                subtreeActiveWorkerCount: 0,
+                activeWorkers: [],
+                directActiveWorkerCount: 0,
+                directActiveWorkers: [],
+              })),
+              embeddedNodes: (entry.embeddedNodes || []).map((node) => ({
+                ...node,
+                status: 'done',
+                ...(Object.prototype.hasOwnProperty.call(node, 'activeWorkerCount')
+                  ? { activeWorkerCount: 0 }
+                  : {}),
+              })),
+            }
+          : entry,
+      )
+      const needsConfirm = cards.filter((entry) => entry && entry.lane === 'needs_confirm').length
+      const blocked = cards.filter((entry) => entry && entry.lane === 'blocked').length
+      return { ...base, cards, statusBar: { ...(base.statusBar || {}), needsConfirm, blocked } }
+    }
+    if (scenario === 'worktree') {
+      // Worktrees live on SessionNode.worktrees (protocol.ts), never as a Snapshot root field.
+      const previewWorktree = worktree({
+        path: '/workspace/acme-web',
+        chatId: 'chat-rec-pm',
+        branch: 'feat/t4-worktree',
+        isDirty: true,
+        aheadCount: 1,
+        changedFiles: [{ code: 'M', path: 'src/editor/editor.ts' }],
+      })
+      const rootNode = base.tree && base.tree.root ? base.tree.root : null
+      return {
+        ...base,
+        ...(rootNode
+          ? {
+              tree: {
+                ...base.tree,
+                root: {
+                  ...rootNode,
+                  items: Array.isArray(rootNode.items) ? rootNode.items : [],
+                  workers: Array.isArray(rootNode.workers) ? rootNode.workers : [],
+                  driftAlerts: Array.isArray(rootNode.driftAlerts) ? rootNode.driftAlerts : [],
+                  children: Array.isArray(rootNode.children) ? rootNode.children : [],
+                  worktrees: [...(Array.isArray(rootNode.worktrees) ? rootNode.worktrees : []), previewWorktree],
+                },
+              },
+            }
+          : {}),
+      }
+    }
     return base
   }
 
@@ -1754,8 +1912,13 @@
   }
 
   function needsYouScenarioDefs() {
+    const isNowInterrupt = scenario === 'now-interrupt'
     const isMixed = scenario === 'needs-you-mixed' || scenario === 'needs-you-stale-source'
-    const itemsDefs = isMixed ? needsYouMixedItemDefs() : needsYouReviewItemDefs()
+    const itemsDefs = isNowInterrupt
+      ? needsYouNowInterruptItemDefs()
+      : isMixed
+        ? needsYouMixedItemDefs()
+        : needsYouReviewItemDefs()
     if (scenario === 'needs-you-conflict') {
       const conflictTarget = itemsDefs.find((item) => item.itemNumber === 406)
       if (conflictTarget) conflictTarget.itemVersion = needsYouConflictVersion406
@@ -1856,6 +2019,40 @@
         ],
         downstreamChatId: 'chat-ny-arch',
         downstreamBotName: '架构师',
+      },
+    ]
+  }
+
+  function needsYouNowInterruptItemDefs() {
+    return [
+      {
+        itemNumber: 405,
+        itemVersion: 3,
+        decisionId: 'dec-405',
+        title: '重构多工作树并发清理策略',
+        ask: '多工作树并发清理采用哪种落地策略？',
+        status: 'needs_you',
+        question: {
+          text: '多工作树并发清理采用哪种落地策略？',
+          decisions: [
+            {
+              question: '选择执行范围',
+              options: [
+                { label: '仅 T0 契约', detail: '只落契约与预览骨架', recommended: true },
+                { label: '含后端实现', detail: '一起做 #28' },
+              ],
+              multi: false,
+            },
+          ],
+          imageCount: 0,
+        },
+        coreSummary: '多工作树并发清理方案已交付，需确认本次采用仅契约还是连同实现一起推进。',
+        sourceChain: [
+          { role: 'originator', kind: 'bot', botName: 'Coordinator Bot', botId: 'bot-pm', chatId: 'chat-wt' },
+          { role: 'relay', kind: 'bot', botName: '小秘书', botId: 'bot-orchestrator', chatId: 'chat-worktree-gc' },
+        ],
+        downstreamChatId: 'chat-wt',
+        downstreamBotName: 'Coordinator Bot',
       },
     ]
   }
@@ -2058,7 +2255,8 @@
       scenario === 'needs-you-conflict' ||
       scenario === 'needs-you-error' ||
       scenario === 'needs-you-mixed' ||
-      scenario === 'needs-you-stale-source'
+      scenario === 'needs-you-stale-source' ||
+      scenario === 'now-interrupt'
     ) {
       return needsYouContextForScenario(input)
     }
@@ -2209,12 +2407,45 @@
         // On-demand only; never part of the 15s snapshot.
         if (scenario === 'needs-you-error') throw new Error('预览模拟的 agentRead 拉取失败')
         return needsYouContextSample(input)
+      case 'taskflow.getWorkerApproval': {
+        const dispatchId = String((input && input.dispatchId) || '')
+        if (scenario === 'approval-yes' && !approvalDenied && dispatchId === 'ctx-approval-1') {
+          return { ok: true, dispatchId, approvalId: 'apr_preview_1' }
+        }
+        return { ok: true, dispatchId, approvalId: null }
+      }
+      case 'taskflow.denyWorkerApproval': {
+        const reason = typeof (input && input.reason) === 'string' ? input.reason.trim() : ''
+        const approvalId = input && input.approvalId ? String(input.approvalId) : ''
+        if (!approvalId || !reason) {
+          return { ok: false, error: 'invalid_approval_deny', message: '请填写拒绝原因' }
+        }
+        approvalDenied = true
+        window.__TF_LAST_DENY__ = {
+          approvalId,
+          dispatchId: input && input.dispatchId ? String(input.dispatchId) : '',
+          reason,
+          at: Date.now(),
+        }
+        return {
+          ok: true,
+          dispatchId: input && input.dispatchId ? String(input.dispatchId) : '',
+          approvalId,
+          message: '已拒绝本次权限请求并带原因续跑，Worker 未停止',
+        }
+      }
       case 'taskflow.answerNeedsYou':
+        if (input && input.now === true) {
+          window.__TF_LAST_NOW__ = { method: 'answerNeedsYou', now: true, at: Date.now() }
+        }
         if (scenario === 'needs-you-conflict') {
           return { ok: false, conflict: 'item_changed', error: '这张卡片的状态已更新，请刷新后重试' }
         }
         return { ok: true }
       case 'taskflow.answerNeedsYouBatch': {
+        if (input && input.now === true) {
+          window.__TF_LAST_NOW__ = { method: 'answerNeedsYouBatch', now: true, at: Date.now() }
+        }
         const entries = Array.isArray(input && input.entries) ? input.entries : []
         const requestId =
           input && typeof input.clientRequestId === 'string' && input.clientRequestId.trim().length > 0
@@ -2943,6 +3174,23 @@
       },
     },
     document: {
+      ...(viewStateSupported
+        ? {
+            getViewState() {
+              return mockViewState
+            },
+            setViewState(value) {
+              if (value === null) {
+                mockViewState = null
+                window.__TF_VIEWSTATE__ = null
+                return
+              }
+              if (JSON.stringify(value).length > 16384) throw new Error('viewState too large')
+              mockViewState = value
+              window.__TF_VIEWSTATE__ = value
+            },
+          }
+        : {}),
       session() {
         return Promise.resolve({})
       },

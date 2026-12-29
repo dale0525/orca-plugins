@@ -1925,6 +1925,10 @@ export function needsYouSourceLabel(card: NeedsYouCard): string {
 }
 
 export type NeedsYouDrawerHost = {
+  /** The latest snapshot, used for on-demand permission-approval lookup of this chat's Workers. */
+  snapshot?(): Snapshot | null
+  /** Opens the shared desktop second-confirm deny dialog owned by the editor. */
+  onDenyApproval?(input: { dispatchId: string; approvalId: string; title: string; onDenied?: () => void }): void
   /** The bot that owns a chat, so「去原对话」opens the right `--bot`. */
   botIdForChat?(chatId: string): string | undefined
   onJump?(chatId: string, botId?: string): void
@@ -1983,6 +1987,7 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
   let notice: string | null = null
   let closed = false
   let submitting = false
+  let submitNow = false
   let batchRequestId = ''
   let pendingFocus = false
   let fetchToken = 0
@@ -1991,6 +1996,11 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
   let cardOrder: string[] = []
   let sourceRequestSeq = 0
   const sourceRequests = new Map<string, number>()
+  const approvalByDispatch = new Map<
+    string,
+    { approvalId: string | null; loading: boolean; title: string; waiting: boolean }
+  >()
+  const approvalRequested = new Set<string>()
   let activeRefreshCount = 0
   let refreshRequestSeq = 0
   const refreshRequests = new Map<NeedsYouCardState, number>()
@@ -2351,12 +2361,14 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
         </header>
         <div class="tf-ny-list" role="list">
           ${closedBanner}
+          ${renderApprovalsHtml()}
           ${listContent}
         </div>
         <div class="tf-ny-bottom">
           <div class="tf-ny-alerts${alerts ? '' : ' tf-hidden'}">${alerts}</div>
           <footer class="tf-ny-foot">
             <span class="tf-ny-foot__hint">可仅提交已填项，其余保留待确认</span>
+            <label class="tf-ny-now"><input type="checkbox" data-ny-now="1"${submitNow ? ' checked' : ''}><span>立即插队<span class="tf-ny-now__hint">不等待当前回合结束，立刻插入发送</span></span></label>
             <div class="tf-ny-foot__actions">
               <button class="tf-ny-later" type="button" data-ny="later">稍后处理</button>
               <button class="tf-ny-submit" type="button" data-ny="submit"${summary.disabled ? ' disabled' : ''}${submitting ? ' aria-busy="true"' : ''}>${summary.label}</button>
@@ -2466,8 +2478,126 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     cardStates = new Map()
     cardOrder = []
     sourceRequests.clear()
+    approvalByDispatch.clear()
+    approvalRequested.clear()
+    submitNow = false
     activeRefreshCount = 0
     refreshRequests.clear()
+  }
+
+  function requestChatApprovals(): void {
+    if (!host.onDenyApproval) return
+    const snapshot = host.snapshot?.() ?? null
+    if (!snapshot || !Array.isArray(snapshot.cards)) return
+    const session = sessionToken
+    const requestChatId = chatId
+    const seen = new Set<string>()
+    for (const card of snapshot.cards) {
+      for (const participant of card.participants ?? []) {
+        if (participant.chatId !== chatId && card.orchestratorChatId !== chatId) continue
+        const direct = Array.isArray(participant.directActiveWorkers) ? participant.directActiveWorkers : []
+        const all = Array.isArray(participant.activeWorkers) ? participant.activeWorkers : []
+        const mergedWorkers = new Map<string, { dispatchId: string; state: string; title: string }>()
+        const addWorker = (rawDispatchId: unknown, rawState: unknown, rawTitle: unknown): void => {
+          const dispatchId = String(rawDispatchId ?? '').trim().replace(/^worker:/, '')
+          if (!dispatchId) return
+          const state = String(rawState ?? '').trim().toLowerCase()
+          const title = String(rawTitle ?? '')
+          const existing = mergedWorkers.get(dispatchId)
+          if (!existing) {
+            mergedWorkers.set(dispatchId, { dispatchId, state, title })
+            return
+          }
+          const existingWaiting = existing.state === 'waiting' || existing.state === 'blocked'
+          const nextWaiting = state === 'waiting' || state === 'blocked'
+          if (!existingWaiting && nextWaiting) {
+            mergedWorkers.set(dispatchId, { dispatchId, state, title: title || existing.title })
+          } else if (state === 'blocked' && existing.state !== 'blocked') {
+            mergedWorkers.set(dispatchId, { dispatchId, state, title: title || existing.title })
+          }
+        }
+        for (const worker of [...direct, ...all]) {
+          addWorker(worker?.dispatchId, worker?.state, worker?.title)
+        }
+        for (const entry of card.embeddedNodes ?? []) {
+          if (
+            entry.kind !== 'worker' ||
+            entry.parentNodeId !== `session:${participant.chatId}` ||
+            (entry.status !== 'working' && entry.status !== 'waiting' && entry.status !== 'blocked')
+          ) {
+            continue
+          }
+          addWorker(entry.nodeId, entry.status, entry.title)
+        }
+        for (const worker of mergedWorkers.values()) {
+          const dispatchId = worker.dispatchId
+          if (!dispatchId || seen.has(dispatchId)) continue
+          const waitState = String(worker.state).trim().toLowerCase()
+          const waiting = waitState === 'waiting' || waitState === 'blocked'
+          if (!waiting) continue
+          seen.add(dispatchId)
+          if (approvalRequested.has(dispatchId)) continue
+          approvalRequested.add(dispatchId)
+          const title = worker.title || dispatchId
+          approvalByDispatch.set(dispatchId, {
+            approvalId: null,
+            loading: true,
+            title,
+            waiting,
+          })
+          void orca.plugin
+            .request('taskflow.getWorkerApproval', { dispatchId })
+            .then((answer) => {
+              if (!open || session !== sessionToken || requestChatId !== chatId) return
+              const approvalId =
+                answer && answer.ok && typeof answer.approvalId === 'string' ? answer.approvalId.trim() : ''
+              approvalByDispatch.set(dispatchId, {
+                approvalId: approvalId || null,
+                loading: false,
+                title,
+                waiting,
+              })
+            })
+            .catch(() => {
+              if (!open || session !== sessionToken || requestChatId !== chatId) return
+              approvalByDispatch.set(dispatchId, {
+                approvalId: null,
+                loading: false,
+                title,
+                waiting,
+              })
+            })
+            .finally(() => {
+              if (open && session === sessionToken && requestChatId === chatId) render()
+            })
+        }
+      }
+    }
+  }
+
+  function renderApprovalsHtml(): string {
+    const rows: string[] = []
+    for (const [dispatchId, entry] of approvalByDispatch) {
+      if (entry.loading) continue
+      if (entry.approvalId) {
+        rows.push(`<div class="tf-ny-approval-row" data-dispatch-id="${escapeHtmlAttr(dispatchId)}" tabindex="-1">
+          <span>${escapeHtmlAttr(entry.title)}：权限请求待处理</span>
+          <button class="tf-deny-btn" type="button" data-ny-deny="${escapeHtmlAttr(dispatchId)}" data-approval-id="${escapeHtmlAttr(entry.approvalId)}" title="仅本次拒绝并带原因续跑，不会停止 Worker">拒绝并说明原因</button>
+        </div>`)
+      } else if (entry.waiting) {
+        rows.push(`<div class="tf-ny-approval-row" data-dispatch-id="${escapeHtmlAttr(dispatchId)}" tabindex="-1"><span>${escapeHtmlAttr(entry.title)}：前往 Orca 窗口处理</span></div>`)
+      }
+    }
+    return rows.length > 0 ? `<section class="tf-ny-approvals" role="status">${rows.join('')}</section>` : ''
+  }
+
+  function escapeHtmlAttr(value: string): string {
+    return String(value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;')
   }
 
   async function fetchContext(): Promise<void> {
@@ -3208,6 +3338,7 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
         chatId: requestChatId,
         entries,
         clientRequestId: requestId,
+        ...(submitNow ? { now: true } : {}),
       })
       if (!open || session !== sessionToken || requestChatId !== chatId) return
       submitting = false
@@ -3217,6 +3348,7 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
           cardOrder = cardOrder.filter((key) => key !== target.card.key)
         }
         batchRequestId = ''
+        submitNow = false
         submitError = null
         notice = null
         host.onSubmitted?.()
@@ -3291,6 +3423,28 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
   root.addEventListener('click', (event) => {
     const target = event.target as (HTMLElement & { closest?: (selector: string) => HTMLElement | null }) | null
     if (!target) return
+    const denyButton = (target.closest?.('[data-ny-deny]') ?? null) as HTMLElement | null
+    if (denyButton) {
+      const dispatchId = denyButton.dataset?.nyDeny ?? ''
+      const approvalId = denyButton.dataset?.approvalId ?? ''
+      const entry = approvalByDispatch.get(dispatchId)
+      if (dispatchId && approvalId) {
+        const session = sessionToken
+        const requestChatId = chatId
+        host.onDenyApproval?.({
+          dispatchId,
+          approvalId,
+          title: entry?.title ?? '',
+          onDenied: () => {
+            if (!open || session !== sessionToken || requestChatId !== chatId) return
+            approvalByDispatch.delete(dispatchId)
+            approvalRequested.delete(dispatchId)
+            render()
+          },
+        })
+      }
+      return
+    }
     const optionButton = (target.closest?.('[data-ny-option]') ?? null) as HTMLElement | null
     if (optionButton) {
       if ((optionButton as HTMLButtonElement).disabled) return
@@ -3367,6 +3521,13 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     }
   })
 
+  root.addEventListener('change', (event) => {
+    const target = event.target as (HTMLElement & { checked?: boolean }) | null
+    const dataset = (target as unknown as { dataset?: Record<string, string | undefined> } | null)?.dataset ?? {}
+    if (dataset.nyNow === undefined) return
+    submitNow = target?.checked === true
+  })
+
   return {
     open(card) {
       open = true
@@ -3380,6 +3541,7 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
       root.classList.remove('tf-hidden')
       host.onLockChange?.()
       render()
+      requestChatApprovals()
       void fetchContext()
     },
     close,

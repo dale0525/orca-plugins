@@ -26,6 +26,10 @@ type ChatState = {
   worktrees: RawWorktree[]
   workers: unknown[]
   workerDetails: Record<string, unknown>
+  inbox?: unknown[]
+  /** Simulates `orca orchestration inbox` parse failure: returns [] and flips probeFailures().inbox. */
+  inboxFailOnce?: boolean
+  inboxProbeFailed?: boolean
   bindings: unknown[]
   handoffs: HandoffInput[]
   agentReadEntries: unknown[]
@@ -37,6 +41,9 @@ type ChatState = {
   botItemsCalls: string[]
   itemsFail: boolean
   agentSends: { chatId: string; text: string }[]
+  agentSendOptions: unknown[]
+  denyCalls: { dispatchId: string; promptId: string; reason: string }[]
+  denyResult: { ok: boolean; error?: string } | null
   sendGate: { promise: Promise<void>; hit: () => void } | null
   sendGateHit: (() => void) | null
   sendResult: { ok: boolean; requestId?: string | null; delivery?: string | null; error?: string }
@@ -109,6 +116,9 @@ function state(): ChatState {
     botItemsCalls: [],
     itemsFail: false,
     agentSends: [],
+    agentSendOptions: [],
+    denyCalls: [],
+    denyResult: null,
     sendGate: null,
     sendGateHit: null,
     sendResult: { ok: true, requestId: 'req-send', delivery: 'admitted_queued' },
@@ -157,7 +167,13 @@ function fakeCli(target: ChatState): OrcaCli {
       return clone(target.worktrees)
     },
     async orchestrationInbox() {
-      return []
+      if (target.inboxFailOnce) {
+        target.inboxFailOnce = false
+        target.inboxProbeFailed = true
+        return [] as never
+      }
+      target.inboxProbeFailed = target.inboxProbeFailed === true
+      return clone(target.inbox ?? []) as never
     },
     async orchestrationWorkerList() {
       return clone(target.workers) as never
@@ -178,7 +194,7 @@ function fakeCli(target: ChatState): OrcaCli {
         ...(target.agentReadOk ? {} : { error: target.agentReadError }),
       }
     },
-    async agentSend(chatId: string, text: string) {
+    async agentSend(chatId: string, text: string, options?: { now?: boolean }) {
       if (target.sendGate) {
         const gate = target.sendGate
         target.sendGate = null
@@ -186,7 +202,12 @@ function fakeCli(target: ChatState): OrcaCli {
         await gate.promise
       }
       target.agentSends.push({ chatId, text })
+      target.agentSendOptions.push(options)
       return { ...target.sendResult }
+    },
+    async orchestrationDeny(input: { dispatchId: string; promptId: string; reason: string }) {
+      target.denyCalls.push({ ...input })
+      return target.denyResult ? { ...target.denyResult } : { ok: true }
     },
     async terminalListVisualLayouts() {
       return { terminals: [], visualLayouts: [] }
@@ -220,7 +241,7 @@ function fakeCli(target: ChatState): OrcaCli {
       return new Set(target.itemsFail ? target.bots.map((bot) => bot.id) : [])
     },
     probeFailures() {
-      return { workerList: false, inbox: false, worktreePs: false }
+      return { workerList: false, inbox: target.inboxProbeFailed === true, worktreePs: false }
     },
     lastError() {
       return null
@@ -4536,6 +4557,670 @@ test('R5 ready storage slow failing Item query still fails open and sends with o
     assert.ok(outbound.includes('[task-flow:owner-message-check]'))
     assert.ok(outbound.includes('decisionId: dec-open-root'))
     assert.ok(outbound.includes('待确认：选方案 A 还是 B？'))
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+
+// --- #76 T4: mobile approval info + explicit deny + send --now --------------------------------
+
+test('T4 mobile approval lookup is on-demand, redacts, and never persists approvalId in snapshot', async () => {
+  let currentApproval = { id: 'apr_preview_1', pending: true }
+  const { worker, target, port } = await mountChatRuntime({
+    workerRead: async () => ({
+      ok: true,
+      state: 'waiting',
+      entries: [
+        {
+          kind: 'approval',
+          text: '运行命令',
+          pending: currentApproval.pending,
+          approvalId: currentApproval.id,
+        },
+      ],
+    }),
+  })
+  try {
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const approval = await request(port, '/api/worker/ctx_pm/approval')
+    assert.equal(approval.status, 200)
+    assert.deepEqual(approval.json(), { ok: true, dispatchId: 'ctx_pm', approvalId: 'apr_preview_1' })
+    const desktop = (await worker.request('taskflow.getWorkerApproval', { dispatchId: 'ctx_pm' })) as {
+      ok: boolean
+      approvalId: string | null
+    }
+    assert.deepEqual(desktop, { ok: true, dispatchId: 'ctx_pm', approvalId: 'apr_preview_1' })
+    const snapshot = (await worker.request('taskflow.getSnapshot', {})) as Snapshot
+    assert.equal(JSON.stringify(snapshot).includes('approvalId'), false)
+    assert.equal(JSON.stringify(snapshot).includes('apr_preview_1'), false)
+
+    const unknown = await request(port, '/api/worker/not-on-board/approval')
+    assert.equal(unknown.status, 404)
+
+    const emptyReason = await postJson(port, '/api/worker/ctx_pm/deny', {
+      approvalId: 'apr_preview_1',
+      reason: '   ',
+    })
+    assert.equal(emptyReason.status, 400)
+    assert.equal((emptyReason.json() as { error: string }).error, 'invalid_approval_deny')
+    assert.equal(target.denyCalls.length, 0)
+
+    const ok = await postJson(port, '/api/worker/ctx_pm/deny', {
+      approvalId: 'apr_preview_1',
+      reason: '  不要修改本机配置  ',
+    })
+    assert.equal(ok.status, 200)
+    const okBody = ok.json() as { ok: boolean; message: string }
+    assert.equal(okBody.ok, true)
+    assert.match(okBody.message, /已拒绝本次权限请求/)
+    assert.deepEqual(target.denyCalls, [
+      { dispatchId: 'ctx_pm', promptId: 'apr_preview_1', reason: '不要修改本机配置' },
+    ])
+
+    // A different / already-settled approval id must be rejected before the CLI is invoked.
+    const stale = await postJson(port, '/api/worker/ctx_pm/deny', {
+      approvalId: 'apr_preview_2',
+      reason: '不要执行',
+    })
+    assert.equal(stale.status, 409)
+    const staleBody = stale.json() as { error: string; message: string }
+    assert.equal(staleBody.error, 'approval_not_open')
+    assert.match(staleBody.message, /已失效|不属于该 Worker/)
+    assert.equal(target.denyCalls.length, 1, 'stale approval never reaches the CLI')
+
+    currentApproval = { id: 'apr_preview_3', pending: true }
+    target.denyResult = { ok: false, error: 'synthetic deny failure' }
+    const failed = await postJson(port, '/api/worker/ctx_pm/deny', {
+      approvalId: 'apr_preview_3',
+      reason: '不要执行',
+    })
+    assert.equal(failed.status, 502)
+    const failedBody = failed.json() as { error: string; message: string }
+    assert.equal(failedBody.error, 'deny_failed')
+    assert.match(failedBody.message, /拒绝权限请求失败/)
+    assert.equal(target.denyCalls.length, 2, 'only the verified pending approval reached the CLI')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('T4 approval extraction trusts only current structured pending records and deny verifies exact owner/state', async () => {
+  let clock = 1_000
+  let entries: unknown[] = []
+  const { worker, target, port } = await mountChatRuntime({
+    now: () => clock,
+    workerRead: async () => ({ ok: true, state: 'waiting', entries }),
+  })
+  const escalation = (approvalId: string, state: string, dispatchId: string) => ({
+    id: `msg-${approvalId}-${state}`,
+    type: 'escalation',
+    payload: JSON.stringify({
+      approval: { approvalId, state, worker: { dispatchId } },
+    }),
+  })
+  const fetchApproval = async (dispatchId = 'ctx_pm') => {
+    clock += 6_000
+    return request(port, `/api/worker/${encodeURIComponent(dispatchId)}/approval`)
+  }
+  try {
+    entries = [
+      { kind: 'message', role: 'assistant', text: 'approvalId: apr_free_text', approvalId: 'apr_free_text' },
+      { kind: 'message', role: 'assistant', text: JSON.stringify({ approvalId: 'apr_json_body' }) },
+      { kind: 'question', text: '选哪个？', pending: true, approvalId: 'apr_question' },
+      { kind: 'approval', text: '已处理历史', pending: false, approvalId: 'apr_history' },
+      { kind: 'approval', text: '无 pending 标记的历史', approvalId: 'apr_history_2' },
+      { kind: 'tool', label: 'run', approvalId: 'apr_tool' },
+      { kind: 'approval', text: '正文里的 JSON', pending: true, body: JSON.stringify({ approvalId: 'apr_body_only' }) },
+      { kind: 'message', role: 'assistant', text: '嵌套 question.id', approval: { question: { id: 'apr_nested_question' } } },
+      { kind: 'message', role: 'assistant', text: '嵌套 denied.id', denied: { id: 'apr_nested_denied' } },
+      { kind: 'message', role: 'assistant', text: '无状态裸 approvalId', approvalId: 'apr_stateless_bare' },
+      { kind: 'approval', text: 'open + pending:false', state: 'open', pending: false, approvalId: 'apr_open_pending_false' },
+    ]
+    let approval = await fetchApproval()
+    assert.deepEqual(approval.json(), { ok: true, dispatchId: 'ctx_pm', approvalId: null })
+
+    // Current structured pending approval from worker-read.
+    entries = [{ kind: 'approval', text: '当前权限请求', pending: true, approvalId: 'apr_current' }]
+    approval = await fetchApproval()
+    assert.deepEqual(approval.json(), { ok: true, dispatchId: 'ctx_pm', approvalId: 'apr_current' })
+
+    // Wrong approval id / wrong dispatch are rejected without invoking the deny CLI.
+    const wrongId = await postJson(port, '/api/worker/ctx_pm/deny', {
+      approvalId: 'apr_other',
+      reason: '不要执行',
+    })
+    assert.equal(wrongId.status, 409)
+    assert.equal((wrongId.json() as { error: string }).error, 'approval_not_open')
+    const wrongWorker = await postJson(port, '/api/worker/ctx_unknown/deny', {
+      approvalId: 'apr_current',
+      reason: '不要执行',
+    })
+    assert.equal(wrongWorker.status, 404)
+    assert.equal(target.denyCalls.length, 0)
+
+    // Worker-show observation: answered history is ignored, current open agentWait is accepted.
+    const refreshDetails = async () => {
+      clock += 70_000
+      await worker.request('taskflow.getSnapshot', { refresh: true })
+    }
+    entries = []
+    target.workerDetails.ctx_pm = {
+      worker: { dispatchId: 'ctx_pm' },
+      observation: { agentWait: { state: 'answered', approvalId: 'apr_answered' } },
+    }
+    await refreshDetails()
+    approval = await fetchApproval()
+    assert.equal((approval.json() as { approvalId: string | null }).approvalId, null)
+    target.workerDetails.ctx_pm = {
+      worker: { dispatchId: 'ctx_pm' },
+      observation: { agentWait: { state: 'open', approvalId: 'apr_agent_wait' } },
+    }
+    await refreshDetails()
+    approval = await fetchApproval()
+    assert.equal((approval.json() as { approvalId: string | null }).approvalId, 'apr_agent_wait')
+    // agentWait explicitly naming another dispatch, or open + pending:false, or stateless/nested ids is rejected.
+    for (const agentWait of [
+      { state: 'open', approvalId: 'apr_other_dispatch', dispatch: 'ctx_other' },
+      { state: 'open', pending: false, approvalId: 'apr_agent_not_pending' },
+      { approvalId: 'apr_agent_bare' },
+      { state: 'open', question: { id: 'apr_agent_nested_question' } },
+      { state: 'open', denied: { id: 'apr_agent_nested_denied' } },
+    ]) {
+      target.workerDetails.ctx_pm = {
+        worker: { dispatchId: 'ctx_pm', state: 'working' },
+        observation: { agentWait },
+      }
+      await refreshDetails()
+      approval = await fetchApproval()
+      assert.equal((approval.json() as { approvalId: string | null }).approvalId, null)
+    }
+    target.workerDetails.ctx_pm = { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } }
+    await refreshDetails()
+
+    // Escalation inbox: exact dispatch id and state matter (never substring / resolved).
+    entries = []
+    target.inbox = [escalation('apr_suffix', 'open', 'ctx_pm_suffix')]
+    approval = await fetchApproval()
+    assert.equal((approval.json() as { approvalId: string | null }).approvalId, null)
+    const suffixDeny = await postJson(port, '/api/approval/deny', {
+      approvalId: 'apr_suffix',
+      reason: '不要执行',
+    })
+    assert.equal(suffixDeny.status, 404)
+    assert.equal(target.denyCalls.length, 0)
+
+    target.inbox = [escalation('apr_closed', 'answered', 'ctx_pm')]
+    approval = await fetchApproval()
+    assert.equal((approval.json() as { approvalId: string | null }).approvalId, null)
+    target.inbox = [
+      escalation('apr_inbox_open', 'open', 'ctx_pm'),
+      escalation('apr_inbox_open', 'answered', 'ctx_pm'),
+    ]
+    approval = await fetchApproval()
+    assert.equal((approval.json() as { approvalId: string | null }).approvalId, null)
+    target.inbox = [escalation('apr_inbox_open', 'open', 'ctx_pm')]
+    approval = await fetchApproval()
+    assert.equal((approval.json() as { approvalId: string | null }).approvalId, 'apr_inbox_open')
+    target.inbox = [
+      {
+        id: 'msg-open-not-pending',
+        type: 'escalation',
+        payload: JSON.stringify({
+          approval: {
+            approvalId: 'apr_escalation_not_pending',
+            state: 'open',
+            pending: false,
+            worker: { dispatchId: 'ctx_pm' },
+          },
+        }),
+      },
+    ]
+    approval = await fetchApproval()
+    assert.equal((approval.json() as { approvalId: string | null }).approvalId, null)
+
+    // TTL: after the 5s cache expires, a newer current approval replaces the old one.
+    target.inbox = []
+    entries = [{ kind: 'approval', text: '新请求', pending: true, approvalId: 'apr_new' }]
+    approval = await fetchApproval()
+    assert.equal((approval.json() as { approvalId: string | null }).approvalId, 'apr_new')
+    const oldDeny = await postJson(port, '/api/worker/ctx_pm/deny', {
+      approvalId: 'apr_inbox_open',
+      reason: '不要执行',
+    })
+    assert.equal(oldDeny.status, 409)
+    assert.equal(target.denyCalls.length, 0)
+    const oldNoDispatch = await postJson(port, '/api/approval/deny', {
+      approvalId: 'apr_inbox_open',
+      reason: '不要执行',
+    })
+    assert.equal(oldNoDispatch.status, 404, 'new approval id deletes old reverse-index entry')
+    assert.equal(target.denyCalls.length, 0)
+
+    // No-dispatch deny resolves exact owner; a second deny is invalidated immediately.
+    const denied = await postJson(port, '/api/approval/deny', {
+      approvalId: 'apr_new',
+      reason: '只拒绝本次',
+    })
+    assert.equal(denied.status, 200)
+    assert.equal(target.denyCalls.length, 1)
+    assert.deepEqual(target.denyCalls[0], {
+      dispatchId: 'ctx_pm',
+      promptId: 'apr_new',
+      reason: '只拒绝本次',
+    })
+    const repeat = await postJson(port, '/api/approval/deny', {
+      approvalId: 'apr_new',
+      reason: '只拒绝本次',
+    })
+    assert.equal(repeat.status, 409)
+    assert.equal(target.denyCalls.length, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('T4 deny verification never falls back to cached worker details when fresh worker-show is null or throws', async () => {
+  const { worker, target, port } = await mountChatRuntime({
+    prepareState(state) {
+      state.workerDetails.ctx_pm = {
+        worker: { dispatchId: 'ctx_pm', state: 'waiting' },
+        observation: { exactWorker: true, agentWait: { state: 'open', approvalId: 'apr_cached' } },
+      }
+      state.inbox = [
+        {
+          id: 'msg-unread-protection',
+          type: 'escalation',
+          read: 0,
+          to_handle: 'orca_session_id:chat-root',
+          payload: '{}',
+        },
+      ]
+      state.agentReadEntries = [{ kind: 'message', role: 'assistant', text: 'unread marker' }]
+    },
+    workerRead: async () => ({ ok: true, state: 'waiting', entries: [] }),
+  })
+  try {
+    // Prime the polling cache/lastWorkerDetails with the open approval.
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const primed = await request(port, '/api/worker/ctx_pm/approval')
+    assert.equal((primed.json() as { approvalId: string | null }).approvalId, 'apr_cached')
+
+    // worker-show returns null: deny must NOT reuse lastWorkerDetails/lastInbox and never call the CLI.
+    target.workerDetails.ctx_pm = null
+    const missing = await postJson(port, '/api/worker/ctx_pm/deny', {
+      approvalId: 'apr_cached',
+      reason: '不要执行',
+    })
+    assert.equal(missing.status, 409)
+    assert.equal((missing.json() as { error: string }).error, 'approval_not_open')
+    assert.equal(target.denyCalls.length, 0)
+
+    // worker-show throws: same fail-closed behavior.
+    Object.defineProperty(target.workerDetails, 'ctx_pm', {
+      configurable: true,
+      get() {
+        throw new Error('synthetic worker-show failure')
+      },
+    })
+    const threw = await postJson(port, '/api/worker/ctx_pm/deny', {
+      approvalId: 'apr_cached',
+      reason: '不要执行',
+    })
+    assert.equal(threw.status, 409)
+    assert.equal((threw.json() as { error: string }).error, 'approval_not_open')
+    assert.equal(target.denyCalls.length, 0)
+
+    // The shared polling inbox was not overwritten by the failed deny checks.
+    assert.equal(target.inbox?.length, 1)
+    assert.equal((target.inbox?.[0] as { id?: string })?.id, 'msg-unread-protection')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('T4 deny verification preserves raw worker-read ownership/closure evidence and fails closed on inbox probe failure', async () => {
+  let readPayload: unknown = { dispatchId: 'ctx_pm', state: 'waiting', entries: [] }
+  let readCalls = 0
+  const { worker, target, port } = await mountChatRuntime({
+    workerReadExecFile: async () => {
+      readCalls += 1
+      return {
+        code: 0,
+        stderr: '',
+        stdout: JSON.stringify({ ok: true, result: readPayload }),
+      }
+    },
+  })
+  try {
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    target.workerDetails.ctx_pm = {
+      worker: { dispatchId: 'ctx_pm', state: 'waiting' },
+      observation: { exactWorker: true },
+    }
+
+    // ① Raw worker-read entry explicitly owned by another dispatch must reject before the CLI.
+    readPayload = {
+      dispatchId: 'ctx_pm',
+      state: 'waiting',
+      entries: [
+        {
+          kind: 'approval',
+          text: 'foreign entry owner',
+          pending: true,
+          approvalId: 'apr_foreign_entry',
+          worker: { dispatchId: 'ctx_other' },
+        },
+      ],
+    }
+    const foreignEntry = await postJson(port, '/api/worker/ctx_pm/deny', {
+      approvalId: 'apr_foreign_entry',
+      reason: '不要执行',
+    })
+    assert.equal(foreignEntry.status, 409)
+    assert.equal((foreignEntry.json() as { error: string }).error, 'approval_not_open')
+    assert.equal(target.denyCalls.length, 0)
+
+    // Raw root dispatchId mismatch is equally rejected even when the entry has no owner of its own.
+    readPayload = {
+      dispatchId: 'ctx_other',
+      state: 'waiting',
+      entries: [{ kind: 'approval', pending: true, approvalId: 'apr_foreign_root' }],
+    }
+    const foreignRoot = await postJson(port, '/api/worker/ctx_pm/deny', {
+      approvalId: 'apr_foreign_root',
+      reason: '不要执行',
+    })
+    assert.equal(foreignRoot.status, 409)
+    assert.equal((foreignRoot.json() as { error: string }).error, 'approval_not_open')
+    assert.equal(target.denyCalls.length, 0)
+
+    // ② worker-show still shows an old open request while raw worker-read marks the same id closed
+    // (pending:false). Closed evidence must win and the deny CLI must never run.
+    target.workerDetails.ctx_pm = {
+      worker: { dispatchId: 'ctx_pm', state: 'waiting' },
+      observation: { exactWorker: true, agentWait: { state: 'open', approvalId: 'apr_closed_now' } },
+    }
+    readPayload = {
+      dispatchId: 'ctx_pm',
+      state: 'waiting',
+      entries: [
+        { kind: 'approval', text: '已处理', pending: false, approvalId: 'apr_closed_now' },
+      ],
+    }
+    const closedRace = await postJson(port, '/api/worker/ctx_pm/deny', {
+      approvalId: 'apr_closed_now',
+      reason: '不要执行',
+    })
+    assert.equal(closedRace.status, 409)
+    assert.equal((closedRace.json() as { error: string }).error, 'approval_not_open')
+    assert.equal(target.denyCalls.length, 0)
+
+    // ②a Root-level closed evidence without repeated dispatchId still vetoes the show-open id.
+    target.workerDetails.ctx_pm = {
+      worker: { dispatchId: 'ctx_pm', state: 'waiting' },
+      observation: { exactWorker: true, agentWait: { state: 'open', approvalId: 'apr_root_closed_no_owner' } },
+    }
+    readPayload = {
+      state: 'waiting',
+      pending: false,
+      approvalId: 'apr_root_closed_no_owner',
+    }
+    const rootClosedNoOwner = await postJson(port, '/api/worker/ctx_pm/deny', {
+      approvalId: 'apr_root_closed_no_owner',
+      reason: '不要执行',
+    })
+    assert.equal(rootClosedNoOwner.status, 409)
+    assert.equal((rootClosedNoOwner.json() as { error: string }).error, 'approval_not_open')
+    assert.equal(target.denyCalls.length, 0)
+
+    // ②b The 21st entry of the approvals array is still traversed and its closed evidence vetoes.
+    target.workerDetails.ctx_pm = {
+      worker: { dispatchId: 'ctx_pm', state: 'waiting' },
+      observation: { exactWorker: true, agentWait: { state: 'open', approvalId: 'apr_approvals_21_closed' } },
+    }
+    readPayload = {
+      dispatchId: 'ctx_pm',
+      state: 'waiting',
+      approvals: [
+        ...Array.from({ length: 20 }, (_, index) => ({
+          state: 'answered',
+          approvalId: `apr_unrelated_${index}`,
+        })),
+        { state: 'answered', approvalId: 'apr_approvals_21_closed' },
+      ],
+    }
+    const approvalsArrayClosed = await postJson(port, '/api/worker/ctx_pm/deny', {
+      approvalId: 'apr_approvals_21_closed',
+      reason: '不要执行',
+    })
+    assert.equal(approvalsArrayClosed.status, 409)
+    assert.equal((approvalsArrayClosed.json() as { error: string }).error, 'approval_not_open')
+    assert.equal(target.denyCalls.length, 0)
+
+    // ②c Structured approval blocks inside transcript.messages are projected into evidence and veto.
+    target.workerDetails.ctx_pm = {
+      worker: { dispatchId: 'ctx_pm', state: 'waiting' },
+      observation: { exactWorker: true, agentWait: { state: 'open', approvalId: 'apr_transcript_block_closed' } },
+    }
+    readPayload = {
+      dispatchId: 'ctx_pm',
+      state: 'waiting',
+      transcript: {
+        messages: [
+          {
+            role: 'assistant',
+            blocks: [
+              {
+                type: 'approval',
+                text: '已处理历史审批',
+                pending: false,
+                approvalId: 'apr_transcript_block_closed',
+              },
+            ],
+          },
+        ],
+      },
+    }
+    const transcriptBlockClosed = await postJson(port, '/api/worker/ctx_pm/deny', {
+      approvalId: 'apr_transcript_block_closed',
+      reason: '不要执行',
+    })
+    assert.equal(transcriptBlockClosed.status, 409)
+    assert.equal((transcriptBlockClosed.json() as { error: string }).error, 'approval_not_open')
+    assert.equal(target.denyCalls.length, 0)
+
+    // ②d transcript.dispatchId is inherited by ownerless messages/blocks; foreign ownership rejects.
+    target.workerDetails.ctx_pm = {
+      worker: { dispatchId: 'ctx_pm', state: 'waiting' },
+      observation: { exactWorker: true, agentWait: { state: 'open', approvalId: 'apr_transcript_foreign' } },
+    }
+    readPayload = {
+      state: 'waiting',
+      transcript: {
+        dispatchId: 'ctx_other',
+        messages: [
+          {
+            role: 'assistant',
+            blocks: [{ type: 'approval', pending: true, approvalId: 'apr_transcript_foreign' }],
+          },
+        ],
+      },
+    }
+    const transcriptForeign = await postJson(port, '/api/worker/ctx_pm/deny', {
+      approvalId: 'apr_transcript_foreign',
+      reason: '不要执行',
+    })
+    assert.equal(transcriptForeign.status, 409)
+    assert.equal((transcriptForeign.json() as { error: string }).error, 'approval_not_open')
+    assert.equal(target.denyCalls.length, 0)
+
+    // ②e Deeply nested same-id closed evidence inside approval containers still vetoes.
+    target.workerDetails.ctx_pm = {
+      worker: { dispatchId: 'ctx_pm', state: 'waiting' },
+      observation: { exactWorker: true, agentWait: { state: 'open', approvalId: 'apr_deep_closed' } },
+    }
+    readPayload = {
+      dispatchId: 'ctx_pm',
+      state: 'waiting',
+      approvals: [
+        {
+          approval: {
+            approval: { state: 'answered', approvalId: 'apr_deep_closed' },
+          },
+        },
+      ],
+    }
+    const deepClosed = await postJson(port, '/api/worker/ctx_pm/deny', {
+      approvalId: 'apr_deep_closed',
+      reason: '不要执行',
+    })
+    assert.equal(deepClosed.status, 409)
+    assert.equal((deepClosed.json() as { error: string }).error, 'approval_not_open')
+    assert.equal(target.denyCalls.length, 0)
+
+    // ②f Truncated worker-read with a next cursor is incomplete evidence and must fail closed.
+    target.workerDetails.ctx_pm = {
+      worker: { dispatchId: 'ctx_pm', state: 'waiting' },
+      observation: { exactWorker: true, agentWait: { state: 'open', approvalId: 'apr_truncated' } },
+    }
+    readPayload = {
+      dispatchId: 'ctx_pm',
+      state: 'waiting',
+      entries: [{ kind: 'approval', pending: true, approvalId: 'apr_truncated' }],
+      truncated: true,
+      nextCursor: 'cursor_page_2',
+    }
+    const truncatedRead = await postJson(port, '/api/worker/ctx_pm/deny', {
+      approvalId: 'apr_truncated',
+      reason: '不要执行',
+    })
+    assert.equal(truncatedRead.status, 409)
+    assert.equal((truncatedRead.json() as { error: string }).error, 'approval_not_open')
+    assert.equal(
+      (truncatedRead.json() as { message: string }).message,
+      '审批证据不完整或已截断，请前往 Orca 窗口处理',
+    )
+    assert.equal(target.denyCalls.length, 0)
+
+    // ③ An inbox probe failure (empty array + probeFailures().inbox) must fail closed before worker-read.
+    target.workerDetails.ctx_pm = {
+      worker: { dispatchId: 'ctx_pm', state: 'waiting' },
+      observation: { exactWorker: true, agentWait: { state: 'open', approvalId: 'apr_inbox_fail' } },
+    }
+    readPayload = {
+      dispatchId: 'ctx_pm',
+      state: 'waiting',
+      entries: [{ kind: 'approval', pending: true, approvalId: 'apr_inbox_fail' }],
+    }
+    target.inboxProbeFailed = true
+    const readsBefore = readCalls
+    const inboxFailed = await postJson(port, '/api/worker/ctx_pm/deny', {
+      approvalId: 'apr_inbox_fail',
+      reason: '不要执行',
+    })
+    assert.equal(inboxFailed.status, 409)
+    assert.equal((inboxFailed.json() as { error: string }).error, 'approval_not_open')
+    assert.match((inboxFailed.json() as { message: string }).message, /已失效|不属于该 Worker/)
+    assert.equal(target.denyCalls.length, 0)
+    assert.equal(readCalls, readsBefore, 'stops before worker-read when the inbox probe already failed')
+
+    // Same fail-closed result when the inbox probe flips failure during this verification call.
+    target.inboxProbeFailed = false
+    target.inboxFailOnce = true
+    const inboxFailedOnCall = await postJson(port, '/api/worker/ctx_pm/deny', {
+      approvalId: 'apr_inbox_fail',
+      reason: '不要执行',
+    })
+    assert.equal(inboxFailedOnCall.status, 409)
+    assert.equal((inboxFailedOnCall.json() as { error: string }).error, 'approval_not_open')
+    assert.equal(target.denyCalls.length, 0)
+    assert.equal(readCalls, readsBefore, 'stops before worker-read when the inbox probe fails during verification')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('T4 concurrent HTTP denies hold the in-flight lock across slow verification', async () => {
+  let readCalls = 0
+  let gate: Promise<void> | null = null
+  const { worker, target, port } = await mountChatRuntime({
+    workerReadExecFile: async () => {
+      readCalls += 1
+      if (gate) await gate
+      return {
+        code: 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          ok: true,
+          result: {
+            dispatchId: 'ctx_pm',
+            state: 'waiting',
+            entries: [{ kind: 'approval', pending: true, approvalId: 'apr_race' }],
+          },
+        }),
+      }
+    },
+  })
+  try {
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    target.workerDetails.ctx_pm = {
+      worker: { dispatchId: 'ctx_pm', state: 'waiting' },
+      observation: { exactWorker: true, agentWait: { state: 'open', approvalId: 'apr_race' } },
+    }
+    let releaseGate!: () => void
+    gate = new Promise<void>((resolve) => {
+      releaseGate = resolve
+    })
+    const first = postJson(port, '/api/worker/ctx_pm/deny', {
+      approvalId: 'apr_race',
+      reason: '只拒绝本次',
+    })
+    await waitUntil(() => readCalls > 0, 'slow deny verification starts')
+    const second = await postJson(port, '/api/worker/ctx_pm/deny', {
+      approvalId: 'apr_race',
+      reason: '只拒绝本次',
+    })
+    assert.equal(second.status, 409)
+    assert.equal((second.json() as { error: string }).error, 'deny_in_flight')
+    assert.equal(target.denyCalls.length, 0, 'the racing request never reaches the CLI')
+    releaseGate()
+    const firstResponse = await first
+    assert.equal(firstResponse.status, 200)
+    assert.equal(target.denyCalls.length, 1, 'CLI is invoked exactly once across both concurrent requests')
+    assert.deepEqual(target.denyCalls[0], {
+      dispatchId: 'ctx_pm',
+      promptId: 'apr_race',
+      reason: '只拒绝本次',
+    })
+  } finally {
+    gate = null
+    await worker.deactivate()
+  }
+})
+
+test('T4 mobile send --now is strict and only forwarded when explicitly true', async () => {
+  const { worker, target, port } = await mountChatRuntime()
+  try {
+    const bad = await postJson(port, '/api/chat/chat-root/send', {
+      text: '立即插队',
+      now: 'yes',
+    })
+    assert.equal(bad.status, 400)
+    assert.equal((bad.json() as { error: string }).error, 'invalid_now')
+    assert.equal(target.agentSends.length, 0)
+
+    const plain = await postJson(port, '/api/chat/chat-root/send', { text: '普通发送' })
+    assert.equal(plain.status, 200)
+    assert.equal(target.agentSendOptions.at(-1), undefined)
+
+    const immediate = await postJson(port, '/api/chat/chat-root/send', { text: '立即发送', now: true })
+    assert.equal(immediate.status, 200)
+    assert.deepEqual(target.agentSendOptions.at(-1), { now: true })
+
+    const falseNow = await postJson(port, '/api/chat/chat-root/send', { text: '默认排队', now: false })
+    assert.equal(falseNow.status, 200)
+    assert.equal(target.agentSendOptions.at(-1), undefined)
   } finally {
     await worker.deactivate()
   }

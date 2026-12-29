@@ -1506,6 +1506,8 @@ export type AnswerNeedsYouRequest = {
   itemVersion?: number
   decisionId?: string
   clientRequestId?: string
+  /** Optional immediate interrupt (`--now`); omitted/false keeps the default queue behavior. */
+  now?: boolean
   answers: { questionIndex: number; optionIndexes: number[]; text?: string }[]
 }
 
@@ -1536,6 +1538,8 @@ export type AnswerNeedsYouBatchRequest = {
   chatId: string
   entries: NeedsYouBatchEntry[]
   clientRequestId?: string
+  /** Optional immediate interrupt (`--now`); omitted/false keeps the default queue behavior. */
+  now?: boolean
 }
 
 /** One per-entry conflict in a rejected batch; `index` is its position in `entries`. */
@@ -1566,6 +1570,29 @@ export type AnswerNeedsYouBatchResponse = {
  * mobile board's Host/Origin/Sec-Fetch-Site checks, protocol-noise redaction, and clamps `limit ≤ 100`
  * with the same rate limiting, so a phone can watch a worker's progress without any write surface.
  */
+export type WorkerApprovalResponse = {
+  ok: boolean
+  dispatchId?: string
+  approvalId?: string | null
+  error?: string
+  message?: string
+}
+
+/** Deny one explicit permission request with a reason; never stops the Worker or allows it. */
+export type DenyWorkerApprovalRequest = {
+  dispatchId?: string
+  approvalId: string
+  reason: string
+}
+
+export type DenyWorkerApprovalResponse = {
+  ok: boolean
+  dispatchId?: string
+  approvalId?: string
+  message?: string
+  error?: string
+}
+
 export type WorkerTranscriptRequest = {
   dispatchId: string
   limit?: number
@@ -1744,6 +1771,16 @@ declare module 'orca' {
     'taskflow.answerNeedsYouBatch': {
       input: AnswerNeedsYouBatchRequest
       output: AnswerNeedsYouBatchResponse
+    }
+    /** On-demand per-Worker approval info lookup (in-memory / read-only, never in Snapshot). */
+    'taskflow.getWorkerApproval': {
+      input: { dispatchId: string }
+      output: WorkerApprovalResponse
+    }
+    /** Reject one explicit permission request with a reason; never stops the Worker or allows it. */
+    'taskflow.denyWorkerApproval': {
+      input: DenyWorkerApprovalRequest
+      output: DenyWorkerApprovalResponse
     }
     /** Worker 集中路由：读取当前正本与 revision（桌面回环专用）。 */
     'taskflow.getWorkerRoutes': {
