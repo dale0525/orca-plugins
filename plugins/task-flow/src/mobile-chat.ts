@@ -234,9 +234,14 @@ function indentContinuation(value: string): string {
 }
 
 export type OwnerAnswerBlockMode = 'item' | 'decision' | 'batch'
+export type OwnerAnswerBlockOptions = { multiDecision?: boolean }
 
 /** The deterministic protocol block appended to an owner-answer message. */
-export function buildOwnerAnswerBlock(mode: OwnerAnswerBlockMode = 'item'): string {
+export function buildOwnerAnswerBlock(
+  mode: OwnerAnswerBlockMode = 'item',
+  options: OwnerAnswerBlockOptions = {},
+): string {
+  const multiDecision = options.multiDecision === true
   if (mode === 'decision') {
     return [
       OWNER_ANSWER_PROTOCOL_MARKER,
@@ -252,7 +257,9 @@ export function buildOwnerAnswerBlock(mode: OwnerAnswerBlockMode = 'item'): stri
       OWNER_ANSWER_PROTOCOL_MARKER,
       '本消息是 owner 通过 Task Flow 手机网页版看板提交的确定性批量拍板答复，请按以下协议逐条处理，确保一条不漏：',
       '1. 逐条核对下方 [1/N] 到 [N/N] 清单：每个 itemNumber 与 itemVersion 对应的 Item 仍须为 needs-you 且版本未变化，则按 owner 选择推进并改为 in_progress（若选择结束则按结论关闭）；若已变化或已处理，不要覆盖，逐条向 owner 说明冲突。',
-      '2. 清单中每个 decisionId 都逐一调用 MCP 工具 `taskflow_answer_decision`，把结论路由回对应下游会话，不得遗漏任何一条。',
+      multiDecision
+        ? '2. 清单中每个 decisionId 都逐一调用 MCP 工具 `taskflow_answer_decision`，把结论路由回对应下游会话，不得遗漏任何一条；若条目含 `decisionIds` 列表或逐题标注的 decisionId，则对每一个仍 open 的 decisionId 各调用一次 `taskflow_answer_decision`（传入对应子题答案），已列入 `skippedClosedDecisionIds` 的已提前关闭，直接跳过勿重复关闭。'
+        : '2. 清单中每个 decisionId 都逐一调用 MCP 工具 `taskflow_answer_decision`，把结论路由回对应下游会话，不得遗漏任何一条。',
       '3. 若看到「选择：自由文字作答（不选预设选项）」，这是 owner 的正式拍板：直接按「答复内容」推进闭环，严禁再反问 owner 补选预设选项。',
       '4. 最终回复必须逐条回显本批次清单的处理结果（已推进／已路由／冲突），确保一条不漏。',
       '5. 不要再次重复询问同一问题，也不要新建重复的 needs-you Item 或待确认卡片。',
@@ -264,14 +271,18 @@ export function buildOwnerAnswerBlock(mode: OwnerAnswerBlockMode = 'item'): stri
     '1. 核对下方 itemNumber 与 itemVersion 对应的 Item 仍是 needs-you 且版本未变化；若已变化，不要覆盖，先向 owner 说明冲突。',
     '2. 按 owner 的选项与补充文字推进任务，并把该 Item 从 needs-you 改为 in_progress（若 owner 选择结束则按结论关闭）。',
     '3. 若拍板涉及下游分支，按既有编排流程把结论路由给对应下游 Bot。',
-    '4. 若本条同时包含 decisionId，除推进 Item 外还必须同时调用 MCP 工具 `taskflow_answer_decision`，把结论路由回原下游会话并关闭该待确认记录；不得只推进 Item 而遗漏 decisionId。',
+    multiDecision
+      ? '4. 若本条包含 decisionId、decisionIds 列表或逐题 decisionId，除推进 Item 外还必须对每一个仍 open 的 decisionId 各调用一次 MCP 工具 `taskflow_answer_decision`（传入对应子题答案），把结论路由回原下游会话并逐条关闭对应待确认记录，不得只推进 Item 或只关闭其中一条；已列入 skippedClosedDecisionIds 的决策已提前关闭，直接跳过勿重关。'
+      : '4. 若本条同时包含 decisionId，除推进 Item 外还必须同时调用 MCP 工具 `taskflow_answer_decision`，把结论路由回原下游会话并关闭该待确认记录；不得只推进 Item 而遗漏 decisionId。',
     '5. 若看到「选择：自由文字作答（不选预设选项）」，这是 owner 的正式拍板：直接按「答复内容」推进闭环，严禁再反问 owner 补选预设选项。',
-    '6. 最终回复必须回显本条拍板的处理结果（Item 是否已推进、decisionId 是否已关闭），不要再次重复询问同一问题，也不要新建重复的 needs-you Item。',
+    multiDecision
+      ? '6. 最终回复必须回显本条拍板的处理结果（Item 是否已推进、各 decisionId 是否已关闭），不要再次重复询问同一问题，也不要新建重复的 needs-you Item。'
+      : '6. 最终回复必须回显本条拍板的处理结果（Item 是否已推进、decisionId 是否已关闭），不要再次重复询问同一问题，也不要新建重复的 needs-you Item。',
   ].join('\n')
 }
 
 type OwnerAnswerQuestion = { question?: string; options?: { label: string }[]; multi?: boolean }
-type OwnerAnswerAnswer = { questionIndex: number; optionIndexes: number[]; text?: string }
+type OwnerAnswerAnswer = { questionIndex: number; optionIndexes: number[]; text?: string; decisionId?: string }
 
 /** One target (Item or stored decision) inside a single or batch owner-answer message. */
 export type OwnerAnswerEntryInput = {
@@ -279,6 +290,9 @@ export type OwnerAnswerEntryInput = {
   itemVersion?: number
   itemTitle?: string
   decisionId?: string
+  decisionIds?: string[]
+  skippedClosedDecisionIds?: string[]
+  questionDecisionIds?: Array<string | undefined>
   questions?: OwnerAnswerQuestion[]
   answers: OwnerAnswerAnswer[]
 }
@@ -289,6 +303,9 @@ export type OwnerAnswerInput = {
   itemVersion?: number
   itemTitle?: string
   decisionId?: string
+  decisionIds?: string[]
+  skippedClosedDecisionIds?: string[]
+  questionDecisionIds?: Array<string | undefined>
   questions?: OwnerAnswerQuestion[]
   answers?: OwnerAnswerAnswer[]
   /** Batch mode: when there is more than one entry the message lists every entry in one deterministic body. */
@@ -297,11 +314,32 @@ export type OwnerAnswerInput = {
 
 type AnswerRender = {
   lines: string[]
-  jsonAnswers: { questionIndex: number; optionIndexes: number[]; text?: string }[]
+  jsonAnswers: { questionIndex: number; optionIndexes: number[]; text?: string; decisionId?: string }[]
 }
 
+const normalizeDecisionIdList = (values: unknown): string[] => {
+  if (!Array.isArray(values)) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const value of values) {
+    if (typeof value !== 'string') continue
+    const trimmed = value.trim()
+    if (trimmed.length === 0 || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  return out
+}
+
+const trimDecisionId = (value: unknown): string | undefined =>
+  typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
+
 /** Render one target's per-question answer lines. Pure free text (no option picked) is called out explicitly. */
-function renderAnswerLines(questions: OwnerAnswerQuestion[], answers: OwnerAnswerAnswer[]): AnswerRender {
+function renderAnswerLines(
+  questions: OwnerAnswerQuestion[],
+  answers: OwnerAnswerAnswer[],
+  questionDecisionIds?: Array<string | undefined>,
+): AnswerRender {
   const lines: string[] = []
   const jsonAnswers: AnswerRender['jsonAnswers'] = []
   answers.forEach((answer, position) => {
@@ -326,7 +364,15 @@ function renderAnswerLines(questions: OwnerAnswerQuestion[], answers: OwnerAnswe
         ? escapeBodyText(answer.text.trim())
         : undefined
     const inlineText = text !== undefined ? indentContinuation(text) : undefined
-    lines.push(`- Q${questionIndex + 1}：${questionText}${multi ? '（多选）' : ''}`)
+    const rawBoundDecisionId =
+      trimDecisionId(answer?.decisionId) ??
+      (Array.isArray(questionDecisionIds) ? trimDecisionId(questionDecisionIds[questionIndex]) : undefined)
+    const boundDecisionId = rawBoundDecisionId ? escapeSingleLine(rawBoundDecisionId) : undefined
+    lines.push(
+      `- Q${questionIndex + 1}：${questionText}${multi ? '（多选）' : ''}${
+        boundDecisionId !== undefined ? ` [${boundDecisionId}]` : ''
+      }`,
+    )
     if (indexes.length === 0 && inlineText !== undefined) {
       // Pure free-text answer (no preset option picked): make it an explicit owner decision.
       lines.push('  选择：自由文字作答（不选预设选项）', `  答复内容：${inlineText}`)
@@ -340,6 +386,7 @@ function renderAnswerLines(questions: OwnerAnswerQuestion[], answers: OwnerAnswe
       questionIndex,
       optionIndexes: indexes,
       ...(text !== undefined ? { text } : {}),
+      ...(boundDecisionId !== undefined ? { decisionId: boundDecisionId } : {}),
     })
   })
   if (answers.length === 0) lines.push('- （未提供结构化选项）')
@@ -350,29 +397,65 @@ function escapeChatId(value: string | undefined): string | undefined {
   return typeof value === 'string' && value.trim().length > 0 ? escapeSingleLine(value.trim()) : undefined
 }
 
+type OwnerDecisionMeta = {
+  escapedIds: string[]
+  skipped: string[]
+  legacyDecisionId?: string
+  useDecisionIdsHeader: boolean
+}
+
+function ownerDecisionMetaOf(input: OwnerAnswerEntryInput): OwnerDecisionMeta {
+  // Message headers trust ONLY the validated top-level decisionId/decisionIds supplied by the caller;
+  // per-answer decisionIds are never reverse-collected or promoted into a header.
+  const rawDecisionIds = normalizeDecisionIdList(input.decisionIds)
+  const skipped = normalizeDecisionIdList(input.skippedClosedDecisionIds)
+  const legacy = trimDecisionId(input.decisionId)
+  const useDecisionIdsHeader = rawDecisionIds.length > 0
+  return {
+    escapedIds: rawDecisionIds.map(escapeSingleLine),
+    skipped: skipped.map(escapeSingleLine),
+    ...(legacy !== undefined ? { legacyDecisionId: escapeSingleLine(legacy) } : {}),
+    useDecisionIdsHeader,
+  }
+}
+
 /** Build the deterministic single-target owner-answer message sent to the orchestrator chat. */
 function buildOwnerAnswerSingleMessage(input: OwnerAnswerInput): string {
   const rawItemNumber = Number(input.itemNumber)
   const rawItemVersion = Number(input.itemVersion)
   const itemNumber = Number.isFinite(rawItemNumber) ? Math.trunc(rawItemNumber) : 0
   const itemVersion = Number.isFinite(rawItemVersion) ? Math.trunc(rawItemVersion) : 0
-  const decisionId =
-    typeof input.decisionId === 'string' && input.decisionId.trim().length > 0
-      ? escapeSingleLine(input.decisionId.trim())
-      : undefined
+  const meta = ownerDecisionMetaOf({
+    ...(input.decisionId !== undefined ? { decisionId: input.decisionId } : {}),
+    ...(input.decisionIds !== undefined ? { decisionIds: input.decisionIds } : {}),
+    ...(input.skippedClosedDecisionIds !== undefined
+      ? { skippedClosedDecisionIds: input.skippedClosedDecisionIds }
+      : {}),
+    ...(input.questionDecisionIds !== undefined ? { questionDecisionIds: input.questionDecisionIds } : {}),
+    questions: input.questions,
+    answers: input.answers ?? [],
+  })
   const hasItem = itemNumber > 0
-  const decisionOnly = !hasItem && decisionId !== undefined
+  const decisionOnly = !hasItem && (meta.useDecisionIdsHeader || meta.legacyDecisionId !== undefined)
   const chatId = escapeChatId(input.chatId)
   const questions: OwnerAnswerQuestion[] = Array.isArray(input.questions) ? input.questions : []
   const answers: OwnerAnswerAnswer[] = Array.isArray(input.answers) ? input.answers : []
   const lines: string[] = [OWNER_ANSWER_MARKER]
   if (decisionOnly) {
-    lines.push(`decisionId: ${decisionId}`)
-    lines.push(`decision=${decisionId}`)
+    if (meta.useDecisionIdsHeader) {
+      lines.push(`decisionIds: ${meta.escapedIds.join(',')}`)
+    } else {
+      lines.push(`decisionId: ${meta.legacyDecisionId}`)
+      lines.push(`decision=${meta.legacyDecisionId}`)
+    }
   } else {
     lines.push(`itemNumber: ${itemNumber}`)
     lines.push(`itemVersion: ${itemVersion}`)
-    if (decisionId !== undefined) lines.push(`decisionId: ${decisionId}`)
+    if (meta.useDecisionIdsHeader) {
+      lines.push(`decisionIds: ${meta.escapedIds.join(',')}`)
+    } else if (meta.legacyDecisionId !== undefined) {
+      lines.push(`decisionId: ${meta.legacyDecisionId}`)
+    }
   }
   if (input.itemTitle && input.itemTitle.trim().length > 0) {
     lines.push(`itemTitle: ${escapeSingleLine(input.itemTitle.trim())}`)
@@ -381,19 +464,31 @@ function buildOwnerAnswerSingleMessage(input: OwnerAnswerInput): string {
     lines.push(`chatId: ${chatId}`)
   }
   lines.push('', 'owner 拍板结果：')
-  const rendered = renderAnswerLines(questions, answers)
+  const rendered = renderAnswerLines(questions, answers, input.questionDecisionIds)
   lines.push(...rendered.lines)
-  const payload = {
-    ...(decisionOnly
-      ? { decisionId }
-      : {
-          itemNumber,
-          itemVersion,
-          ...(decisionId !== undefined ? { decisionId } : {}),
-        }),
-    ...(chatId !== undefined ? { chatId } : {}),
-    answers: rendered.jsonAnswers,
+  if (meta.skipped.length > 0) {
+    lines.push(`已提前关闭（无需重复结算）：${meta.skipped.join(', ')}`)
   }
+  const payload = meta.useDecisionIdsHeader
+    ? {
+        ...(decisionOnly ? {} : { itemNumber, itemVersion }),
+        decisionIds: meta.escapedIds,
+        ...(meta.skipped.length > 0 ? { skippedClosedDecisionIds: meta.skipped } : {}),
+        ...(chatId !== undefined ? { chatId } : {}),
+        answers: rendered.jsonAnswers,
+      }
+    : {
+        ...(decisionOnly
+          ? { decisionId: meta.legacyDecisionId }
+          : {
+              itemNumber,
+              itemVersion,
+              ...(meta.legacyDecisionId !== undefined ? { decisionId: meta.legacyDecisionId } : {}),
+            }),
+        ...(meta.skipped.length > 0 ? { skippedClosedDecisionIds: meta.skipped } : {}),
+        ...(chatId !== undefined ? { chatId } : {}),
+        answers: rendered.jsonAnswers,
+      }
   lines.push(
     '',
     '拍板数据（JSON）：',
@@ -401,7 +496,9 @@ function buildOwnerAnswerSingleMessage(input: OwnerAnswerInput): string {
     JSON.stringify(payload),
     '```',
     '',
-    buildOwnerAnswerBlock(decisionOnly ? 'decision' : 'item'),
+    buildOwnerAnswerBlock(decisionOnly ? 'decision' : 'item', {
+      multiDecision: meta.escapedIds.length >= 2 || meta.skipped.length > 0,
+    }),
   )
   return `${lines.join('\n')}\n`
 }
@@ -417,32 +514,52 @@ function buildOwnerAnswerBatchMessage(chatId: string | undefined, entries: Owner
     const rawItemVersion = Number(entry.itemVersion)
     const itemNumber = Number.isFinite(rawItemNumber) ? Math.trunc(rawItemNumber) : 0
     const itemVersion = Number.isFinite(rawItemVersion) ? Math.trunc(rawItemVersion) : 0
-    const decisionId =
-      typeof entry.decisionId === 'string' && entry.decisionId.trim().length > 0
-        ? escapeSingleLine(entry.decisionId.trim())
-        : undefined
+    const meta = ownerDecisionMetaOf(entry)
     const hasItem = itemNumber > 0
-    const decisionOnly = !hasItem && decisionId !== undefined
+    const decisionOnly = !hasItem && (meta.useDecisionIdsHeader || meta.legacyDecisionId !== undefined)
     const questions: OwnerAnswerQuestion[] = Array.isArray(entry.questions) ? entry.questions : []
     const answers: OwnerAnswerAnswer[] = Array.isArray(entry.answers) ? entry.answers : []
     lines.push(`[${index + 1}/${total}]`)
     if (decisionOnly) {
-      lines.push(`decisionId: ${decisionId}`, `decision=${decisionId}`)
+      if (meta.useDecisionIdsHeader) {
+        lines.push(`decisionIds: ${meta.escapedIds.join(',')}`)
+      } else {
+        lines.push(`decisionId: ${meta.legacyDecisionId}`, `decision=${meta.legacyDecisionId}`)
+      }
     } else {
       lines.push(`itemNumber: ${itemNumber}`, `itemVersion: ${itemVersion}`)
-      if (decisionId !== undefined) lines.push(`decisionId: ${decisionId}`)
+      if (meta.useDecisionIdsHeader) {
+        lines.push(`decisionIds: ${meta.escapedIds.join(',')}`)
+      } else if (meta.legacyDecisionId !== undefined) {
+        lines.push(`decisionId: ${meta.legacyDecisionId}`)
+      }
     }
     if (entry.itemTitle && entry.itemTitle.trim().length > 0) {
       lines.push(`title: ${escapeSingleLine(entry.itemTitle.trim())}`)
     }
-    const rendered = renderAnswerLines(questions, answers)
+    const rendered = renderAnswerLines(questions, answers, entry.questionDecisionIds)
     lines.push(...rendered.lines)
-    return {
-      ...(decisionOnly
-        ? { decisionId }
-        : { itemNumber, itemVersion, ...(decisionId !== undefined ? { decisionId } : {}) }),
-      answers: rendered.jsonAnswers,
+    if (meta.skipped.length > 0) {
+      lines.push(`已提前关闭（无需重复结算）：${meta.skipped.join(', ')}`)
     }
+    return meta.useDecisionIdsHeader
+      ? {
+          ...(decisionOnly ? {} : { itemNumber, itemVersion }),
+          decisionIds: meta.escapedIds,
+          ...(meta.skipped.length > 0 ? { skippedClosedDecisionIds: meta.skipped } : {}),
+          answers: rendered.jsonAnswers,
+        }
+      : {
+          ...(decisionOnly
+            ? { decisionId: meta.legacyDecisionId }
+            : {
+                itemNumber,
+                itemVersion,
+                ...(meta.legacyDecisionId !== undefined ? { decisionId: meta.legacyDecisionId } : {}),
+              }),
+          ...(meta.skipped.length > 0 ? { skippedClosedDecisionIds: meta.skipped } : {}),
+          answers: rendered.jsonAnswers,
+        }
   })
   const payload = {
     ...(chatId !== undefined ? { chatId } : {}),
@@ -457,7 +574,13 @@ function buildOwnerAnswerBatchMessage(chatId: string | undefined, entries: Owner
     JSON.stringify(payload),
     '```',
     '',
-    buildOwnerAnswerBlock('batch'),
+    buildOwnerAnswerBlock('batch', {
+      multiDecision: entries.some((entry) => {
+        const ids = normalizeDecisionIdList(entry.decisionIds)
+        const skipped = normalizeDecisionIdList(entry.skippedClosedDecisionIds)
+        return ids.length >= 2 || skipped.length > 0
+      }),
+    }),
   )
   return `${lines.join('\n')}\n`
 }

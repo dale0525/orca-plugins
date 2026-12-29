@@ -25,13 +25,16 @@ type PureApi = {
     opts?: { source?: string; limit?: number; decisionId?: string; itemNumber?: number },
   ) => string
   needsYouNextLimit: (current: number) => number
+  collectItemDecisionIds: (item: unknown) => string[]
+  decisionFormDecisionIds: (form: unknown) => string[]
   decisionFormsModel: (data: unknown) => {
     key: string
     kind: 'item' | 'stored'
     itemNumber: number | null
     itemVersion: number | null
     decisionId: string | null
-    question: { text: string; gist: string; decisions: { question: string; options: { label: string; detail?: string; recommended?: boolean }[]; multi: boolean }[]; imageCount: number }
+    decisionIds?: string[]
+    question: { text: string; gist: string; decisions: { question: string; options: { label: string; detail?: string; recommended?: boolean }[]; multi: boolean; decisionId?: string; context?: string }[]; imageCount: number }
     coreSummary: string
     sourceChain: { role?: string; botName?: string }[]
     downstreamChatId: string | null
@@ -91,6 +94,7 @@ type PureApi = {
   decisionConflictIndexModel: (
     planKeys: string[],
     conflicts: unknown,
+    forms?: unknown[],
   ) => { mapped: Record<string, { code: string; message: string; currentVersion?: unknown }>; invalid: boolean }
   decisionDataVersionRegressedModel: (previousVersions: Record<string, unknown>, data: unknown) => boolean
   decisionSessionEvictableModel: (session: unknown) => boolean
@@ -134,7 +138,7 @@ function pureApi(): PureApi {
   assert.ok(start >= 0 && end > start, 'the pure-helper block markers exist')
   const block = source.slice(source.indexOf('\n', start) + 1, source.lastIndexOf('\n', end))
   const factory = new Function(
-    `${block}; return { botAvatarRef, botAvatarUrl, avatarIsNegative, activeParticipants, flattenActiveWorkers, participantDirectWorkers, participantDirectWorkerCount, formatDurationMs, sessionSwitcherModel, needsYouContextPath, needsYouNextLimit, workerTranscriptPath, formatWorkerTime, transcriptViewState, needsSpeakerLabel, normalizeNeedsText, isNeedsStructured, needsSourceHops, needsSpeakerModel, needsCoreModel, needsTimelineModel, decisionFormsModel, decisionSourceLabelModel, decisionSummaryIsLong, decisionCardStatusModel, decisionSubmitPlanModel, decisionBatchSignature, resolveDecisionClientRequestId, resolveDetailClosedModel, decisionWaitSettledModel, decisionFooterStateModel, decisionProgressModel, decisionSourceContextQueryModel, decisionSourceErrorModel, normalizeDecisionStatus, isNeedsYouStatusModel, decisionTextLimitError, decisionFormFingerprint, sourceBindingKey, reconcileSettledDecisionKeysModel, mergeDecisionDataModel, decisionConflictIndexModel, decisionDataVersionRegressedModel, decisionSessionEvictableModel, isNeedsReviewState, DECISION_TEXT_MAX_LENGTH, DECISION_SESSION_LIMIT }`,
+    `${block}; return { botAvatarRef, botAvatarUrl, avatarIsNegative, activeParticipants, flattenActiveWorkers, participantDirectWorkers, participantDirectWorkerCount, formatDurationMs, sessionSwitcherModel, needsYouContextPath, needsYouNextLimit, workerTranscriptPath, formatWorkerTime, transcriptViewState, needsSpeakerLabel, normalizeNeedsText, isNeedsStructured, needsSourceHops, needsSpeakerModel, needsCoreModel, needsTimelineModel, collectItemDecisionIds, decisionFormDecisionIds, decisionFormsModel, decisionSourceLabelModel, decisionSummaryIsLong, decisionCardStatusModel, decisionSubmitPlanModel, decisionBatchSignature, resolveDecisionClientRequestId, resolveDetailClosedModel, decisionWaitSettledModel, decisionFooterStateModel, decisionProgressModel, decisionSourceContextQueryModel, decisionSourceErrorModel, normalizeDecisionStatus, isNeedsYouStatusModel, decisionTextLimitError, decisionFormFingerprint, sourceBindingKey, reconcileSettledDecisionKeysModel, mergeDecisionDataModel, decisionConflictIndexModel, decisionDataVersionRegressedModel, decisionSessionEvictableModel, isNeedsReviewState, DECISION_TEXT_MAX_LENGTH, DECISION_SESSION_LIMIT }`,
   )
   return factory() as PureApi
 }
@@ -1361,7 +1365,8 @@ test('R1 P1-1: needs-you status normalization matches #62 and keeps hyphen/case 
   const js = read('app.js')
   assert.match(js, /function isNeedsYouStatusModel\(status\)/)
   assert.match(js, /if \(!isNeedsYouStatusModel\(item\.status\)\) continue/)
-  assert.match(js, /return !isNeedsYouStatusModel\(same\.status\)/)
+  assert.match(js, /if \(same && isNeedsYouStatusModel\(same\.status\)\) return false/)
+  assert.match(js, /return targetDecisionIds\.every\(\(id\) => !stillOpenIds\.has\(id\)\)/)
 })
 
 test('R1 P1-2: per-item merge preserves other card drafts while changed fingerprints clear stale option indexes', () => {
@@ -2099,4 +2104,821 @@ test('R4 P1-5: real poll tick detects A source binding change while B waits, cle
   assert.match(runtime.document.getElementById('needs-context-zone').innerHTML, /新绑定的原话内容/)
   assert.match(runtime.document.getElementById('needs-context-zone').innerHTML, /Bot A New/)
   api.stopDecisionPollForDecision(dec)
+})
+
+/* ------------------------------------------------------------------ #83 v0.16.1 multi-decision */
+
+function multiFullDecisionData() {
+  return {
+    chatId: 'chat-r2',
+    closed: false,
+    items: [
+      {
+        number: 1002,
+        title: '3 题全覆盖',
+        status: 'needs_you',
+        version: 1,
+        decisionId: undefined,
+        decisionIds: ['dec-a', 'dec-b', 'dec-c'],
+        coreSummary: '错挂的子题摘要不应整卡展示',
+        question: {
+          text: '3 题全覆盖卡片',
+          gist: '子题 A 各自的背景',
+          decisions: [
+            {
+              question: '子题 A',
+              options: [{ label: 'A1', recommended: true }, { label: 'A2' }],
+              multi: false,
+              decisionId: 'dec-a',
+              context: '子题 A 各自的背景',
+            },
+            {
+              question: '子题 B',
+              options: [{ label: 'B1' }, { label: 'B2', recommended: true }],
+              multi: false,
+              decisionId: 'dec-b',
+              context: '子题 B 背景 <b>需转义</b>',
+            },
+            {
+              question: '子题 C（可多选）',
+              options: [{ label: 'C1', recommended: true }, { label: 'C2' }],
+              multi: true,
+              decisionId: 'dec-c',
+              context: '子题 C 背景：需要确认最小必要能力集合。',
+            },
+          ],
+          imageCount: 0,
+        },
+      },
+    ],
+    storedDecisions: [
+      { decisionId: 'dec-a', ask: '重复 A', options: [{ label: 'A' }], status: 'open', context: '重复 A 上下文' },
+      { decisionId: 'dec-b', ask: '重复 B', options: [{ label: 'B' }], status: 'open', context: '重复 B 上下文' },
+      { decisionId: 'dec-c', ask: '重复 C', options: [{ label: 'C' }], status: 'open', context: '重复 C 上下文' },
+    ],
+  }
+}
+
+test('#83 collectItemDecisionIds merges/dedupes item.decisionIds, sub-question ids and item.decisionId in order', () => {
+  const api = pureApi()
+  assert.deepEqual(
+    api.collectItemDecisionIds({
+      decisionIds: ['dec-a', 'dec-b'],
+      decisionId: 'dec-c',
+      question: {
+        decisions: [{ decisionId: 'dec-b' }, { decisionId: 'dec-d' }],
+      },
+    }),
+    ['dec-a', 'dec-b', 'dec-d', 'dec-c'],
+  )
+  assert.deepEqual(api.collectItemDecisionIds({ decisionId: 'only-one' }), ['only-one'])
+  assert.deepEqual(api.collectItemDecisionIds(null), [])
+})
+
+test('#83 3-question merged full coverage renders one card, badge 1, per-question context and no duplicate stored card', async () => {
+  const api = pureApi()
+  const data = multiFullDecisionData()
+  const forms = api.decisionFormsModel(data)
+  assert.deepEqual(forms.map((form) => form.key), ['item:1002'])
+  assert.equal(forms[0]?.decisionId, null, 'multi form leaves single decisionId undefined/null')
+  assert.deepEqual(forms[0]?.decisionIds, ['dec-a', 'dec-b', 'dec-c'])
+  assert.equal(forms[0]?.coreSummary, '', 'multi card must not misattach a single sub-question summary or duplicate gist')
+  assert.deepEqual(
+    forms[0]?.question.decisions.map((entry) => [entry.decisionId, entry.context]),
+    [
+      ['dec-a', '子题 A 各自的背景'],
+      ['dec-b', '子题 B 背景 <b>需转义</b>'],
+      ['dec-c', '子题 C 背景：需要确认最小必要能力集合。'],
+    ],
+  )
+  assert.deepEqual(api.decisionSourceContextQueryModel(forms[0]), {
+    source: 'downstream',
+    limit: 10,
+    itemNumber: 1002,
+  })
+
+  const runtime = appRuntime()
+  const { api: runtimeApi } = runtime
+  const detail = r2Setup(runtime)
+  runtimeApi.applyDecisionData(detail, data, { replace: true })
+  const zoneHtml = runtime.document.getElementById('decision-zone').innerHTML
+  const headerHtml = runtime.document.getElementById('app-header').innerHTML
+  assert.match(headerHtml, /needs-header__badge">1</)
+  assert.equal((zoneHtml.match(/class="decision-card decision-form/g) || []).length, 1)
+  assert.doesNotMatch(zoneHtml, /错挂的子题摘要|重复 A 上下文|重复 B 上下文|重复 C 上下文/)
+  assert.doesNotMatch(zoneHtml, /data-form-key="stored:/, 'duplicate stored decisions must not render')
+  assert.match(zoneHtml, /decision-question-context">子题 A 各自的背景</)
+  assert.match(zoneHtml, /decision-question-context">子题 B 背景 &lt;b&gt;需转义&lt;\/b&gt;</)
+  assert.doesNotMatch(zoneHtml, /<b>需转义<\/b>/)
+  assert.match(zoneHtml, /decision-question-context">子题 C 背景：需要确认最小必要能力集合。</)
+  const css = read('app.css')
+  assert.match(css, /\.decision-question-context\s*\{[^}]*overflow-wrap:\s*anywhere/)
+  assert.match(css, /\.decision-question-context\s*\{[^}]*color:\s*var\(--tf-text-secondary\)/)
+})
+
+test('#83 2+1 mixed state renders two cards, badge 2, and submits merged decisionIds + per-answer decisionId + independent decisionId', async () => {
+  const api = pureApi()
+  const metadata = {
+    decisionIds: ['mix-a', 'mix-b'],
+    decisionId: undefined,
+    coreSummary: '错挂的合并摘要',
+    question: {
+      text: '合并卡片',
+      gist: '',
+      decisions: [
+        { question: '合并题 A', options: [{ label: 'A1', recommended: true }, { label: 'A2' }], multi: false, decisionId: 'mix-a', context: '合并题 A 背景' },
+        { question: '合并题 B', options: [{ label: 'B1' }, { label: 'B2', recommended: true }], multi: false, decisionId: 'mix-b', context: '合并题 B 背景' },
+      ],
+      imageCount: 0,
+    },
+  }
+  const data = {
+    chatId: 'chat-r2',
+    closed: false,
+    items: [{ number: 1003, title: '2 题合并', status: 'needs_you', version: 2, ...metadata }],
+    storedDecisions: [
+      {
+        decisionId: 'd3',
+        ask: '独立 D3',
+        options: [{ label: '启用', recommended: true }, { label: '暂不启用' }],
+        multi: false,
+        context: '独立 D3 背景',
+        status: 'open',
+      },
+    ],
+  }
+  const forms = api.decisionFormsModel(data)
+  assert.deepEqual(forms.map((form) => form.key), ['item:1003', 'stored:d3'])
+  assert.deepEqual(forms[0]?.decisionIds, ['mix-a', 'mix-b'])
+  assert.equal(forms[0]?.decisionId, null)
+  assert.equal(forms[1]?.decisionId, 'd3')
+
+  const runtime = appRuntime()
+  const { api: runtimeApi } = runtime
+  const detail = r2Setup(runtime)
+  runtimeApi.applyDecisionData(detail, data, { replace: true })
+  assert.match(runtime.document.getElementById('app-header').innerHTML, /needs-header__badge">2</)
+  const zoneHtml = runtime.document.getElementById('decision-zone').innerHTML
+  assert.equal((zoneHtml.match(/class="decision-card decision-form/g) || []).length, 2)
+  assert.match(zoneHtml, /decision-question-context">合并题 A 背景</)
+  assert.match(zoneHtml, /decision-question-context">合并题 B 背景</)
+  assert.doesNotMatch(zoneHtml, /独立 D3 背景[\s\S]*decision-question-context/)
+
+  const selections = {
+    'item:1003:0': [0],
+    'item:1003:1': [1],
+    'stored:d3:0': [0],
+  }
+  const plan = api.decisionSubmitPlanModel(forms, selections, {})
+  assert.deepEqual(plan.entries, [
+    {
+      itemNumber: 1003,
+      itemVersion: 2,
+      decisionIds: ['mix-a', 'mix-b'],
+      answers: [
+        { questionIndex: 0, optionIndexes: [0], decisionId: 'mix-a' },
+        { questionIndex: 1, optionIndexes: [1], decisionId: 'mix-b' },
+      ],
+    },
+    {
+      decisionId: 'd3',
+      answers: [{ questionIndex: 0, optionIndexes: [0] }],
+    },
+  ])
+  assert.equal(Object.prototype.hasOwnProperty.call(plan.entries[0], 'decisionId'), false, 'multi entry must not send a single decisionId')
+
+  const dec = detail.decision
+  Object.assign(dec.selections, selections)
+  runtime.fetchHandlers.push(runtime.jsonResponse({ ok: true, sent: 2, sentAt: Date.now(), requestId: 'req-mix' }))
+  await runtimeApi.submitDecision({})
+  await r2Flush()
+  const post = runtime.fetchCalls.find((call) => call.method === 'POST' && call.url.endsWith('/decision'))
+  assert.ok(post)
+  assert.deepEqual(post.body.entries, plan.entries)
+  assert.deepEqual(dec.waitingByKey['item:1003'].decisionIds, ['mix-a', 'mix-b'])
+  assert.equal(dec.waitingByKey['item:1003'].decisionId, null)
+  assert.deepEqual(dec.waitingByKey['stored:d3'].decisionIds, ['d3'])
+  assert.equal(dec.waitingByKey['stored:d3'].decisionId, 'd3')
+})
+
+test('#83 mergeDecisionDataModel + applyDecisionData physically purge absorbed stored:<id> and prevent resurrection on empty/partial polls', async () => {
+  const api = pureApi()
+  const previous = {
+    closed: false,
+    items: [],
+    storedDecisions: [
+      { decisionId: 'dec-a', ask: '旧 A', options: [{ label: 'A' }], status: 'open', context: '旧 A' },
+      { decisionId: 'dec-b', ask: '旧 B', options: [{ label: 'B' }], status: 'open', context: '旧 B' },
+    ],
+  }
+  const incoming = {
+    chatId: 'chat-r2',
+    closed: false,
+    items: [
+      {
+        number: 1004,
+        title: '吸收旧记录',
+        status: 'needs_you',
+        version: 1,
+        decisionIds: ['dec-a', 'dec-b'],
+        question: {
+          text: '吸收旧记录',
+          gist: '',
+          decisions: [
+            { question: 'A', options: [{ label: 'A1' }], multi: false, decisionId: 'dec-a', context: 'A 背景' },
+            { question: 'B', options: [{ label: 'B1' }], multi: false, decisionId: 'dec-b', context: 'B 背景' },
+          ],
+          imageCount: 0,
+        },
+      },
+    ],
+    storedDecisions: [
+      { decisionId: 'dec-a', ask: '旧 A', options: [{ label: 'A' }], status: 'open', context: '旧 A' },
+      { decisionId: 'dec-b', ask: '旧 B', options: [{ label: 'B' }], status: 'open', context: '旧 B' },
+    ],
+  }
+  const directMerged = api.mergeDecisionDataModel(previous, incoming)
+  assert.deepEqual(directMerged.storedDecisions, [])
+  assert.equal(api.decisionFormsModel(directMerged).some((form) => form.kind === 'stored'), false)
+
+  const runtime = appRuntime()
+  const detail = r2Setup(runtime)
+  runtime.api.applyDecisionData(detail, previous, { replace: true })
+  assert.deepEqual(
+    runtime.api.decisionFormsModel(detail.decision.data).map((form: any) => form.key),
+    ['stored:dec-a', 'stored:dec-b'],
+  )
+  runtime.api.applyDecisionData(detail, incoming, {})
+  assert.deepEqual(detail.decision.data.storedDecisions, [])
+  assert.deepEqual(
+    runtime.api.decisionFormsModel(detail.decision.data).map((form: any) => form.key),
+    ['item:1004'],
+  )
+
+  // Empty poll omits local fields: the physically purged stored rows must not come back from cache.
+  runtime.api.applyDecisionData(detail, { chatId: 'chat-r2', closed: false, items: [], storedDecisions: [] }, {})
+  assert.deepEqual(detail.decision.data.storedDecisions, [])
+  assert.deepEqual(
+    runtime.api.decisionFormsModel(detail.decision.data).map((form: any) => form.key),
+    ['item:1004'],
+  )
+
+  // Partial poll that still omits storedDecisions / decisionIds keeps the absorbed state and never revives old stored cards.
+  runtime.api.applyDecisionData(
+    detail,
+    {
+      chatId: 'chat-r2',
+      closed: false,
+      items: [{ number: 1004, title: '吸收旧记录', status: 'needs_you', version: 1, question: incoming.items[0].question }],
+      storedDecisions: [],
+    },
+    {},
+  )
+  assert.deepEqual(detail.decision.data.storedDecisions, [])
+  assert.doesNotMatch(runtime.document.getElementById('decision-zone').innerHTML, /data-form-key="stored:/)
+})
+
+test('#83 fingerprint tracks sorted decisionIds and per-question decisionId but ignores display-only context changes', async () => {
+  const api = pureApi()
+  const base = {
+    number: 1005,
+    title: '指纹',
+    status: 'needs_you',
+    version: 1,
+    decisionIds: ['fp-b', 'fp-a'],
+    question: {
+      text: '指纹',
+      gist: '',
+      decisions: [
+        { question: 'A', options: [{ label: 'A1' }], multi: false, decisionId: 'fp-a', context: '旧 A 背景' },
+        { question: 'B', options: [{ label: 'B1' }], multi: false, decisionId: 'fp-b', context: '旧 B 背景' },
+      ],
+      imageCount: 0,
+    },
+  }
+  const reordered = {
+    ...base,
+    decisionIds: ['fp-a', 'fp-b'],
+    question: {
+      ...base.question,
+      decisions: [
+        { ...base.question.decisions[0], context: '新 A 背景' },
+        { ...base.question.decisions[1], context: '新 B 背景' },
+      ],
+    },
+  }
+  const baseForm = api.decisionFormsModel({ items: [base], storedDecisions: [] })[0]
+  const reorderedForm = api.decisionFormsModel({ items: [reordered], storedDecisions: [] })[0]
+  assert.equal(api.decisionFormFingerprint(baseForm), api.decisionFormFingerprint(reorderedForm), 'sorted decisionIds + context excluded')
+  const changedBinding = api.decisionFormsModel({
+    items: [
+      {
+        ...reordered,
+        question: {
+          ...reordered.question,
+          decisions: [
+            reordered.question.decisions[0],
+            { ...reordered.question.decisions[1], decisionId: 'fp-c' },
+          ],
+        },
+      },
+    ],
+    storedDecisions: [],
+  })[0]
+  assert.notEqual(api.decisionFormFingerprint(reorderedForm), api.decisionFormFingerprint(changedBinding), 'per-question decisionId changes fingerprint')
+
+  const runtime = appRuntime()
+  const detail = r2Setup(runtime)
+  runtime.api.applyDecisionData(detail, { chatId: 'chat-r2', closed: false, items: [base], storedDecisions: [] }, { replace: true })
+  const dec = detail.decision
+  runtime.api.selectOption('item:1005', 0, 0, false)
+  dec.textByQuestion['item:1005:1'] = '用户已填草稿'
+  runtime.api.applyDecisionData(
+    detail,
+    { chatId: 'chat-r2', closed: false, items: [reordered], storedDecisions: [] },
+    { replace: true },
+  )
+  assert.deepEqual(dec.selections['item:1005:0'], [0], 'context-only change keeps selection')
+  assert.equal(dec.textByQuestion['item:1005:1'], '用户已填草稿', 'context-only change keeps free-text draft')
+  assert.equal(Object.keys(dec.staleForms).length, 0, 'context-only change is not stale')
+})
+
+test('#83 preview mock ships both multi-decision 390px scenarios and postDecision decisionIds validation', () => {
+  const mock = readFileSync(new URL('../../../sources/task-flow/preview/mobile-mock.js', import.meta.url), 'utf8')
+  assert.match(mock, /scenario === 'decision-multi-full'/)
+  assert.match(mock, /scenario === 'decision-multi-mixed'/)
+  assert.match(mock, /decisionIds: \['dec-1002-a', 'dec-1002-b', 'dec-1002-c'\]/)
+  assert.match(mock, /decisionIds: \['dec-1003-a', 'dec-1003-b'\]/)
+  assert.match(mock, /decisionId: 'dec-1003-d3'/)
+  assert.match(mock, /decisionId: undefined/)
+  assert.match(mock, /storedDecisionItems\.set\('chat-mobile-pwa', \[\]\)/)
+  assert.match(mock, /rawDecisionIds = Array\.isArray\(entry\.decisionIds\)/)
+  assert.match(mock, /answerDecisionId/)
+})
+
+test('#83 multi-decision waiting/settled and conflict matching handle partial close, full close and decisionIds metadata', () => {
+  const api = pureApi()
+  const target = { itemNumber: 1002, decisionIds: ['dec-a', 'dec-b', 'dec-c'] }
+  assert.equal(
+    api.decisionWaitSettledModel(
+      { items: [{ number: 1002, status: 'needs_you', decisionIds: ['dec-b', 'dec-c'] }], storedDecisions: [] },
+      target,
+    ),
+    false,
+    'one sub-question closed early while others stay open must not settle',
+  )
+  assert.equal(
+    api.decisionWaitSettledModel(
+      { items: [{ number: 1002, status: 'needs_you', decisionIds: ['dec-b'] }], storedDecisions: [] },
+      { itemNumber: 1002, decisionIds: ['dec-a', 'dec-c'] },
+    ),
+    false,
+    'same needs_you item never settles while it remains needs_you',
+  )
+  assert.equal(
+    api.decisionWaitSettledModel(
+      { items: [{ number: 1002, status: 'needs_you', decisionIds: [] }], storedDecisions: [] },
+      target,
+    ),
+    false,
+    'authoritative empty decisionIds on the same needs_you item still does not settle',
+  )
+  assert.equal(
+    api.decisionWaitSettledModel(
+      { items: [{ number: 1002, status: 'in_progress', decisionIds: ['dec-a'] }], storedDecisions: [] },
+      target,
+    ),
+    true,
+    'item leaving needs_you settles when none of target decisionIds remain open',
+  )
+  assert.equal(
+    api.decisionWaitSettledModel(
+      { items: [{ number: 1002, status: 'needs_you' }], storedDecisions: [] },
+      { itemNumber: 1002, decisionIds: ['dec-a', 'dec-b'] },
+    ),
+    false,
+    'legacy needs_you item without decision metadata stays fail-closed',
+  )
+
+  const forms = api.decisionFormsModel({
+    items: [
+      {
+        number: 1002,
+        title: '多决策',
+        status: 'needs_you',
+        version: 1,
+        decisionIds: ['dec-a', 'dec-b'],
+        question: {
+          text: '多决策',
+          gist: '',
+          decisions: [
+            { question: 'A', options: [{ label: 'A1' }], multi: false, decisionId: 'dec-a', context: 'A 上下文' },
+            { question: 'B', options: [{ label: 'B1' }], multi: false, decisionId: 'dec-b', context: 'B 上下文' },
+          ],
+          imageCount: 0,
+        },
+      },
+    ],
+    storedDecisions: [],
+  })
+  const byDecisionId = api.decisionConflictIndexModel(
+    ['item:1002'],
+    [{ code: 'item_changed', message: '变了', decisionId: 'dec-b' }],
+    forms,
+  )
+  assert.equal(byDecisionId.invalid, false)
+  assert.ok(byDecisionId.mapped['item:1002'])
+  const byItemNumber = api.decisionConflictIndexModel(
+    ['item:1002', 'stored:d3'],
+    [{ code: 'item_changed', message: '变了', itemNumber: 1002 }],
+    forms,
+  )
+  assert.equal(byItemNumber.invalid, false)
+  assert.deepEqual(Object.keys(byItemNumber.mapped), ['item:1002'])
+})
+
+test('R1 P1-3: mobile multi-decision card refuses partial answers, footer hints completion, and partial submit never locks waiting', async () => {
+  const api = pureApi()
+  const data = {
+    items: [
+      {
+        number: 1002,
+        title: '多决策',
+        status: 'needs_you',
+        version: 1,
+        decisionIds: ['dec-a', 'dec-b'],
+        question: {
+          text: '多决策',
+          gist: '',
+          decisions: [
+            { question: 'A', options: [{ label: 'A1' }, { label: 'A2' }], multi: false, decisionId: 'dec-a' },
+            { question: 'B', options: [{ label: 'B1' }, { label: 'B2' }], multi: false, decisionId: 'dec-b' },
+          ],
+          imageCount: 0,
+        },
+      },
+    ],
+    storedDecisions: [],
+  }
+  const forms = api.decisionFormsModel(data)
+  assert.equal(forms.length, 1)
+  const partialSelections = { 'item:1002:0': [0] }
+  const partialPlan = api.decisionSubmitPlanModel(forms, partialSelections, {})
+  assert.equal(partialPlan.entries.length, 0, 'multi-decision card with one missing answer is not submittable')
+  assert.equal(partialPlan.incomplete, 1)
+  const partialFooter = api.decisionFooterStateModel(forms, partialSelections, {}, [], {})
+  assert.equal(partialFooter.label, '请先完成全部待拍板子题再提交')
+  assert.equal(partialFooter.disabled, true)
+
+  const completeSelections = { 'item:1002:0': [0], 'item:1002:1': [1] }
+  const completePlan = api.decisionSubmitPlanModel(forms, completeSelections, {})
+  assert.equal(completePlan.entries.length, 1)
+  assert.equal(completePlan.incomplete, 0)
+  assert.deepEqual(completePlan.entries[0]?.decisionIds, ['dec-a', 'dec-b'])
+  assert.deepEqual(completePlan.entries[0]?.answers, [
+    { questionIndex: 0, optionIndexes: [0], decisionId: 'dec-a' },
+    { questionIndex: 1, optionIndexes: [1], decisionId: 'dec-b' },
+  ])
+  const completeFooter = api.decisionFooterStateModel(forms, completeSelections, {}, [], {})
+  assert.equal(completeFooter.label, '确认提交')
+  assert.equal(completeFooter.disabled, false)
+
+  const runtime = appRuntime()
+  const { api: app } = runtime
+  const detail = r2Setup(runtime)
+  app.applyDecisionData(detail, data, { replace: true })
+  app.selectOption('item:1002', 0, 0, false)
+  const beforeCalls = runtime.fetchCalls.length
+  await app.submitDecision()
+  assert.equal(runtime.fetchCalls.length, beforeCalls, 'partial multi-decision draft must not POST')
+  assert.equal(Object.keys(detail.decision.waitingByKey).length, 0, 'partial draft never enters waitingByKey')
+})
+
+test('R1 P1-5: wait settled stays false while any target decision is still open in items or storedDecisions', () => {
+  const api = pureApi()
+  assert.equal(
+    api.decisionWaitSettledModel(
+      {
+        items: [],
+        storedDecisions: [{ decisionId: 'dec-b', status: 'open' }],
+      },
+      { itemNumber: 1002, decisionIds: ['dec-a', 'dec-b'] },
+    ),
+    false,
+    'vanished item must not settle while a bound decision is still open in storedDecisions',
+  )
+  assert.equal(
+    api.decisionWaitSettledModel(
+      {
+        items: [],
+        storedDecisions: [{ decisionId: 'other', status: 'open' }],
+      },
+      { itemNumber: 1002, decisionIds: ['dec-a', 'dec-b'] },
+    ),
+    true,
+    'vanished item with all target decisions closed settles despite unrelated open stored decisions',
+  )
+  assert.equal(
+    api.decisionWaitSettledModel(
+      {
+        items: [{ number: 1002, status: 'in_progress', decisionIds: [] }],
+        storedDecisions: [{ decisionId: 'dec-b', status: 'open' }],
+      },
+      { itemNumber: 1002, decisionIds: ['dec-a', 'dec-b'] },
+    ),
+    false,
+    'leaving needs_you does not settle while a target decision is still open in storedDecisions',
+  )
+  assert.equal(
+    api.decisionWaitSettledModel(
+      {
+        items: [],
+        storedDecisions: [{ decisionId: 'dec-b', status: 'open' }],
+      },
+      { itemNumber: 1002, decisionId: 'dec-b' },
+    ),
+    false,
+    'singular target decisionId also checks stillOpenIds',
+  )
+})
+
+test('R1 P1-5: waiting lock survives decisionIds shrink on semantically unchanged same-version data', () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = r2Setup(runtime)
+  const decisionQuestion = (decisionId?: string) => ({
+    question: 'A',
+    options: [{ label: 'A1' }, { label: 'A2' }],
+    multi: false,
+    ...(decisionId ? { decisionId } : {}),
+  })
+  const multiItem = (decisionIds: string[], ids: Array<string | undefined>, status = 'needs_you') => ({
+    number: 1002,
+    title: '多决策',
+    status,
+    version: 1,
+    decisionIds,
+    question: {
+      text: '总题',
+      gist: '',
+      imageCount: 0,
+      decisions: [decisionQuestion(ids[0]), decisionQuestion(ids[1])],
+    },
+  })
+  api.applyDecisionData(
+    detail,
+    r2DecisionData([multiItem(['dec-a', 'dec-b'], ['dec-a', 'dec-b'])]),
+    { replace: true },
+  )
+  const dec = detail.decision
+  api.selectOption('item:1002', 0, 1, false)
+  dec.waitingByKey['item:1002'] = {
+    key: 'item:1002',
+    kind: 'item',
+    itemNumber: 1002,
+    itemVersion: 1,
+    decisionIds: ['dec-a', 'dec-b'],
+    decisionId: null,
+    sentAt: Date.now(),
+    timedOut: false,
+  }
+  api.applyDecisionData(
+    detail,
+    r2DecisionData([multiItem(['dec-b'], [undefined, 'dec-b'])]),
+    { replace: true },
+  )
+  const waiting = dec.waitingByKey['item:1002']
+  assert.ok(waiting, 'waiting lock kept when decisionIds shrink to a non-empty subset')
+  assert.deepEqual(waiting.decisionIds, ['dec-a', 'dec-b'], 'original waiting target set is preserved')
+  assert.equal(waiting.decisionId, null)
+  assert.equal(dec.staleForms['item:1002'], undefined, 'shrink is not treated as a content conflict')
+  assert.deepEqual(dec.selections['item:1002:0'], [1], 'draft selection preserved across shrink')
+  assert.equal(
+    pureApi().decisionWaitSettledModel(dec.data, waiting),
+    false,
+    'still waiting because the item remains needs_you',
+  )
+
+  // A non-subset decisionIds replacement still releases the waiting lock and marks stale.
+  dec.waitingByKey['item:1002'] = {
+    key: 'item:1002',
+    kind: 'item',
+    itemNumber: 1002,
+    itemVersion: 1,
+    decisionIds: ['dec-b'],
+    decisionId: 'dec-b',
+    sentAt: Date.now(),
+    timedOut: false,
+  }
+  api.applyDecisionData(
+    detail,
+    r2DecisionData([multiItem(['dec-c'], ['dec-c', undefined])]),
+    { replace: true },
+  )
+  assert.equal(dec.waitingByKey['item:1002'], undefined)
+  assert.ok(dec.staleForms['item:1002'], 'non-subset id replacement remains a stale change')
+})
+
+test('R1 P1-5: waiting lock is retained when the item vanishes but its bound decision stays open in storedDecisions', () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = r2Setup(runtime)
+  api.applyDecisionData(detail, r2SingleDecision(2), { replace: true })
+  const dec = detail.decision
+  dec.waitingByKey['item:142'] = {
+    key: 'item:142',
+    kind: 'item',
+    itemNumber: 142,
+    itemVersion: 2,
+    decisionIds: ['dec-open'],
+    decisionId: 'dec-open',
+    sentAt: Date.now(),
+    timedOut: false,
+  }
+  api.applyDecisionData(
+    detail,
+    {
+      chatId: 'chat-r2',
+      closed: false,
+      items: [],
+      storedDecisions: [{ decisionId: 'dec-open', ask: 'Q', options: [{ label: 'A' }], status: 'open' }],
+    },
+    { replace: true },
+  )
+  assert.ok(dec.waitingByKey['item:142'], 'waiting lock kept while bound decision is still open in storedDecisions')
+})
+
+test('R1 P2-3: multi-decision summary filters raw gist/coreSummary matching sub-question text and render omits it', () => {
+  const api = pureApi()
+  const multiData = (gist: string, coreSummary: string) => ({
+    items: [
+      {
+        number: 1003,
+        title: '总标题',
+        status: 'needs_you',
+        version: 1,
+        decisionIds: ['d1', 'd2'],
+        coreSummary,
+        question: {
+          text: '请逐题确认',
+          gist,
+          imageCount: 0,
+          decisions: [
+            { question: '子题一文本', context: '子题一背景', options: [{ label: '选项一' }], decisionId: 'd1' },
+            { question: '子题二文本', context: '子题二背景', options: [{ label: '选项二' }], decisionId: 'd2' },
+          ],
+        },
+      },
+    ],
+    storedDecisions: [],
+  })
+  const unsafe = api.decisionFormsModel(multiData('子题一文本', '子题二背景'))
+  assert.equal(unsafe[0]?.coreSummary, '', 'multi card ignores sub-question text/context gist or coreSummary')
+  const safe = api.decisionFormsModel(multiData('独立安全摘要', '子题二背景'))
+  assert.equal(safe[0]?.coreSummary, '独立安全摘要', 'safe distinct gist summary still usable')
+
+  const runtime = appRuntime()
+  const { api: app } = runtime
+  const detail = r2Setup(runtime)
+  app.applyDecisionData(detail, multiData('子题一文本', '子题二背景'), { replace: true })
+  const html = runtime.document.getElementById('decision-zone').innerHTML
+  assert.doesNotMatch(html, /decision-summary-wrap/, 'raw gist must not be rendered as card summary')
+})
+
+test('R2 P1-5: waiting lock survives same-version A+B -> B -> [] shrink without stale, clearing selections, or narrowing targets', () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = r2Setup(runtime)
+  const decisionQuestion = (decisionId?: string) => ({
+    question: 'A',
+    options: [{ label: 'A1' }, { label: 'A2' }],
+    multi: false,
+    ...(decisionId ? { decisionId } : {}),
+  })
+  const multiItem = (decisionIds: string[], ids: Array<string | undefined>, status = 'needs_you') => ({
+    number: 1002,
+    title: '多决策',
+    status,
+    version: 1,
+    decisionIds,
+    question: {
+      text: '总题',
+      gist: '',
+      imageCount: 0,
+      decisions: [decisionQuestion(ids[0]), decisionQuestion(ids[1])],
+    },
+  })
+  api.applyDecisionData(
+    detail,
+    r2DecisionData([multiItem(['dec-a', 'dec-b'], ['dec-a', 'dec-b'])]),
+    { replace: true },
+  )
+  const dec = detail.decision
+  api.selectOption('item:1002', 0, 1, false)
+  dec.waitingByKey['item:1002'] = {
+    key: 'item:1002',
+    kind: 'item',
+    itemNumber: 1002,
+    itemVersion: 1,
+    decisionIds: ['dec-a', 'dec-b'],
+    decisionId: null,
+    sentAt: Date.now(),
+    timedOut: false,
+  }
+
+  api.applyDecisionData(
+    detail,
+    r2DecisionData([multiItem(['dec-b'], [undefined, 'dec-b'])]),
+    { replace: true },
+  )
+  assert.ok(dec.waitingByKey['item:1002'], 'waiting lock kept after shrinking to B')
+  assert.deepEqual(dec.waitingByKey['item:1002']?.decisionIds, ['dec-a', 'dec-b'])
+  assert.equal(dec.staleForms['item:1002'], undefined)
+  assert.deepEqual(dec.selections['item:1002:0'], [1], 'submitted selection preserved after shrinking to B')
+
+  api.applyDecisionData(
+    detail,
+    r2DecisionData([multiItem([], [undefined, undefined])]),
+    { replace: true },
+  )
+  const waiting = dec.waitingByKey['item:1002']
+  assert.ok(waiting, 'waiting lock kept when binding shrinks to empty []')
+  assert.deepEqual(waiting.decisionIds, ['dec-a', 'dec-b'], 'original waiting target set is never narrowed')
+  assert.equal(waiting.decisionId, null)
+  assert.equal(dec.staleForms['item:1002'], undefined, 'empty shrink is not marked stale')
+  assert.deepEqual(dec.selections['item:1002:0'], [1], 'submitted state preserved when shrink reaches []')
+  assert.equal(dec.baselines['item:1002'] !== undefined, true)
+  const pure = pureApi()
+  assert.equal(
+    pure.decisionWaitSettledModel(
+      { items: [multiItem([], [undefined, undefined], 'needs_you')], storedDecisions: [] },
+      waiting,
+    ),
+    false,
+    'still waiting while the same needs_you item remains',
+  )
+  assert.equal(
+    pure.decisionWaitSettledModel(
+      {
+        items: [multiItem([], [undefined, undefined], 'in_progress')],
+        storedDecisions: [
+          { decisionId: 'dec-a', status: 'resolved' },
+          { decisionId: 'dec-b', status: 'resolved' },
+        ],
+      },
+      waiting,
+    ),
+    true,
+    'settles only after leaving needs_you and all original targets are closed',
+  )
+
+  api.applyDecisionData(
+    detail,
+    r2DecisionData([multiItem([], [undefined, undefined], 'in_progress')]),
+    { replace: true },
+  )
+  assert.equal(dec.waitingByKey['item:1002'], undefined, 'leaving needs_you settles and clears the waiting lock')
+})
+
+test('R2 P1-2: mobile submit plan requires every question.decisions[].decisionId bound slot answered even with one open slot', () => {
+  const api = pureApi()
+  const makeData = (decisionIds: string[]) => ({
+    items: [
+      {
+        number: 1004,
+        title: '多决策',
+        status: 'needs_you',
+        version: 1,
+        decisionIds,
+        question: {
+          text: '总题',
+          gist: '',
+          imageCount: 0,
+          decisions: [
+            { question: '已关闭子题', options: [{ label: 'A1' }, { label: 'A2' }], multi: false },
+            { question: '仍开放子题', options: [{ label: 'B1' }, { label: 'B2' }], multi: false, decisionId: 'dec-b' },
+          ],
+        },
+      },
+    ],
+    storedDecisions: [],
+  })
+  for (const decisionIds of [['dec-a', 'dec-b'], ['dec-b']]) {
+    const forms = api.decisionFormsModel(makeData(decisionIds))
+    assert.equal(forms.length, 1)
+    const closedOnlySelections = { 'item:1004:0': [0] }
+    const blocked = api.decisionSubmitPlanModel(forms, closedOnlySelections, {})
+    assert.equal(blocked.entries.length, 0, `only answering the closed slot cannot submit (${decisionIds.join(',')})`)
+    assert.equal(blocked.incomplete, 1)
+    const blockedFooter = api.decisionFooterStateModel(forms, closedOnlySelections, {}, [], {})
+    assert.equal(blockedFooter.disabled, true)
+    assert.equal(blockedFooter.label, '请先完成全部待拍板子题再提交')
+
+    const completeSelections = { 'item:1004:0': [0], 'item:1004:1': [1] }
+    const complete = api.decisionSubmitPlanModel(forms, completeSelections, {})
+    assert.equal(complete.entries.length, 1)
+    assert.equal(complete.incomplete, 0)
+    const entry = complete.entries[0] as { answers: { questionIndex: number; optionIndexes: number[] }[] }
+    assert.ok(entry.answers.some((answer) => answer.questionIndex === 1 && answer.optionIndexes[0] === 1))
+  }
 })

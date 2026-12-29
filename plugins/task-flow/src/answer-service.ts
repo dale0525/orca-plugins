@@ -37,45 +37,154 @@ export const needsYouDecisionMatchesItem = (decision: StoredDecision, item: RawI
   return ask.length > 0 && needsYouItemAsksOf(item).some((value) => value === ask)
 }
 
-/** An Item is answerable only when it is an open needs-you card with a real structured form. */
+/** An Item is answerable only when it is an open needs-you card with a question/form. */
 export const isAnswerableNeedsYouItem = (item: RawItem): boolean => {
   if (!isNeedsYouStatus(item.status)) return false
   const normalized = normalizeDecisionItem(item)
-  return Boolean(normalized.question && normalized.question.decisions.length > 0)
+  return Boolean(normalized.question)
+}
+
+export type DecisionSlot = {
+  questionIndex: number
+  decision: StoredDecision
 }
 
 export type DecisionAssignment = {
+  /** Backward-compatible first matched decision for each Item. */
   byItemNumber: Map<number, StoredDecision>
+  /** Every decision bound to the Item, ordered by sub-question index ascending. */
+  byItemNumberAll: Map<number, StoredDecision[]>
+  /** Bound slots with their sub-question index; `-1` marks the Item-level title/no-subquestion fallback. */
+  slotsByItemNumber: Map<number, DecisionSlot[]>
   unmatched: StoredDecision[]
 }
 
+/** Strip a trailing recommendation marker, collapse whitespace and fold case for semantic comparison. */
+const normalizeOptionLabel = (value: string): string =>
+  String(value ?? '')
+    .replace(/\s*(?:（推荐）|\(recommended\))\s*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+
+const normalizedOptionLabelSet = (options: readonly { label?: string }[] | undefined): string[] =>
+  [...new Set((options ?? []).map((option) => normalizeOptionLabel(option.label ?? '')).filter((label) => label.length > 0))]
+    .sort()
+
+const sameOptionLabelSet = (left: readonly string[], right: readonly string[]): boolean =>
+  left.length === right.length && left.every((label, index) => label === right[index])
+
 /**
- * The single pure one-to-one matcher shared by desktop and mobile: only answerable needs-you Items
- * participate, each decisionId is used at most once, each Item gets at most one decision, and every
- * unmatched open decision is left untouched so no card is swallowed and no id is reused.
+ * Deterministic unique assignment shared by desktop and mobile. Pass 1 matches a sub-question prompt
+ * plus its exact option label set (order-insensitive, recommendation suffix stripped). Pass 2 falls
+ * back to prompt-only sub-question matching. Pass 3 handles an Item with zero sub-question hits by its
+ * title/question text. Every decisionId belongs to at most one slot, and unmatched open decisions stay
+ * standalone.
  */
 export const assignDecisionsToItems = (
   items: readonly RawItem[],
   openDecisions: readonly StoredDecision[],
 ): DecisionAssignment => {
   const used = new Set<string>()
-  const byItemNumber = new Map<number, StoredDecision>()
+  const sortedOpen = openDecisions.slice().sort((left, right) => {
+    const createdDiff = Math.trunc(left.createdAt ?? 0) - Math.trunc(right.createdAt ?? 0)
+    if (createdDiff !== 0) return createdDiff
+    return left.decisionId < right.decisionId ? -1 : left.decisionId > right.decisionId ? 1 : 0
+  })
   const answerable = items
     .filter(isAnswerableNeedsYouItem)
     .slice()
     .sort((left, right) => Math.trunc(left.number ?? 0) - Math.trunc(right.number ?? 0))
+  type ItemPlan = {
+    item: RawItem
+    number: number
+    normalized: ReturnType<typeof normalizeDecisionItem>
+    decisions: MobileDecisionQuestion[]
+    slots: DecisionSlot[]
+  }
+  const plans: ItemPlan[] = []
+  const seenNumbers = new Set<number>()
   for (const item of answerable) {
     const number = Math.trunc(item.number ?? 0)
-    if (number <= 0 || byItemNumber.has(number)) continue
-    const match = openDecisions.find(
-      (decision) => !used.has(decision.decisionId) && needsYouDecisionMatchesItem(decision, item),
-    )
-    if (!match) continue
-    used.add(match.decisionId)
-    byItemNumber.set(number, match)
+    if (number <= 0 || seenNumbers.has(number)) continue
+    seenNumbers.add(number)
+    const normalized = normalizeDecisionItem(item)
+    plans.push({
+      item,
+      number,
+      normalized,
+      decisions: normalized.question?.decisions ?? [],
+      slots: [],
+    })
   }
-  const unmatched = openDecisions.filter((decision) => !used.has(decision.decisionId))
-  return { byItemNumber, unmatched }
+  const claim = (predicate: (decision: StoredDecision) => boolean): StoredDecision | undefined => {
+    for (const decision of sortedOpen) {
+      if (used.has(decision.decisionId)) continue
+      if (!predicate(decision)) continue
+      used.add(decision.decisionId)
+      return decision
+    }
+    return undefined
+  }
+
+  // Pass 1: sub-question prompt + normalized option-label set exact match (both sides have options).
+  for (const plan of plans) {
+    for (let questionIndex = 0; questionIndex < plan.decisions.length; questionIndex += 1) {
+      const question = plan.decisions[questionIndex]
+      if (!question) continue
+      const prompt = normalizeNeedsYouAsk(question.question)
+      const options = normalizedOptionLabelSet(question.options)
+      if (prompt.length === 0 || options.length === 0) continue
+      const match = claim((decision) => {
+        if (normalizeNeedsYouAsk(decision.ask) !== prompt) return false
+        const decisionOptions = normalizedOptionLabelSet(decision.options)
+        return decisionOptions.length > 0 && sameOptionLabelSet(options, decisionOptions)
+      })
+      if (match) plan.slots.push({ questionIndex, decision: match })
+    }
+  }
+
+  // Pass 2: prompt-only fallback for sub-questions still unbound after Pass 1.
+  for (const plan of plans) {
+    for (let questionIndex = 0; questionIndex < plan.decisions.length; questionIndex += 1) {
+      if (plan.slots.some((slot) => slot.questionIndex === questionIndex)) continue
+      const question = plan.decisions[questionIndex]
+      const prompt = normalizeNeedsYouAsk(question?.question ?? '')
+      if (prompt.length === 0) continue
+      const match = claim((decision) => normalizeNeedsYouAsk(decision.ask) === prompt)
+      if (match) plan.slots.push({ questionIndex, decision: match })
+    }
+  }
+
+  // Pass 3: Item-level title/question-text fallback, only for Items with zero sub-question hits.
+  for (const plan of plans) {
+    if (plan.slots.length > 0) continue
+    const title = normalizeNeedsYouAsk(plan.normalized.title)
+    const questionText = normalizeNeedsYouAsk(plan.normalized.question?.text ?? '')
+    const match = claim((decision) => {
+      const ask = normalizeNeedsYouAsk(decision.ask)
+      if (ask.length === 0) return false
+      return ask === title || (questionText.length > 0 && ask === questionText)
+    })
+    if (!match) continue
+    const questionIndex = plan.decisions.length === 1 ? 0 : -1
+    plan.slots.push({ questionIndex, decision: match })
+  }
+
+  const byItemNumber = new Map<number, StoredDecision>()
+  const byItemNumberAll = new Map<number, StoredDecision[]>()
+  const slotsByItemNumber = new Map<number, DecisionSlot[]>()
+  for (const plan of plans) {
+    if (plan.slots.length === 0) continue
+    const orderedSlots = plan.slots
+      .slice()
+      .sort((left, right) => left.questionIndex - right.questionIndex)
+    slotsByItemNumber.set(plan.number, orderedSlots)
+    byItemNumberAll.set(plan.number, orderedSlots.map((slot) => slot.decision))
+    byItemNumber.set(plan.number, orderedSlots[0]!.decision)
+  }
+  const unmatched = sortedOpen.filter((decision) => !used.has(decision.decisionId))
+  return { byItemNumber, byItemNumberAll, slotsByItemNumber, unmatched }
 }
 
 
@@ -84,10 +193,11 @@ export type SharedAnswerInput = {
   itemNumber: number | null
   itemVersion: number
   decisionId?: string
+  decisionIds?: string[]
   clientRequestId?: string
   /** Optional immediate interrupt (`--now`); false unless explicitly true. */
   now: boolean
-  answers: { questionIndex: number; optionIndexes: number[]; text?: string }[]
+  answers: { questionIndex: number; optionIndexes: number[]; text?: string; decisionId?: string }[]
 }
 
 export type SharedAnswerOutcome = {
@@ -99,6 +209,8 @@ export type SharedAnswerOutcome = {
   requestId?: string | null
   itemNumber?: number | null
   decisionId?: string
+  decisionIds?: string[]
+  skippedClosedDecisionIds?: string[]
   sentAt?: number
 }
 
@@ -125,6 +237,27 @@ export const parseSharedAnswerInput = (
     if (trimmed.length === 0 || trimmed.length > 128) return { ok: false, error: '待确认记录编号无效' }
     decisionId = trimmed
   }
+  let decisionIds: string[] | undefined
+  if (record.decisionIds !== undefined && record.decisionIds !== null) {
+    if (!Array.isArray(record.decisionIds) || record.decisionIds.length === 0) {
+      return { ok: false, error: '待确认记录编号无效' }
+    }
+    const parsedIds: string[] = []
+    const seenIds = new Set<string>()
+    for (const rawId of record.decisionIds) {
+      if (typeof rawId !== 'string') return { ok: false, error: '待确认记录编号无效' }
+      const trimmed = rawId.trim()
+      if (trimmed.length === 0 || trimmed.length > 128) return { ok: false, error: '待确认记录编号无效' }
+      if (seenIds.has(trimmed)) continue
+      seenIds.add(trimmed)
+      parsedIds.push(trimmed)
+    }
+    if (parsedIds.length === 0) return { ok: false, error: '待确认记录编号无效' }
+    decisionIds = parsedIds
+  }
+  if (decisionId && decisionIds && !decisionIds.includes(decisionId)) {
+    return { ok: false, error: '待确认记录编号冲突' }
+  }
   let clientRequestId: string | undefined
   if (record.clientRequestId !== undefined && record.clientRequestId !== null && record.clientRequestId !== '') {
     if (typeof record.clientRequestId !== 'string') return { ok: false, error: '请求标识无效' }
@@ -147,13 +280,14 @@ export const parseSharedAnswerInput = (
       return { ok: false, error: '拍板项版本无效' }
     }
     itemVersion = record.itemVersion
-  } else if (!decisionId) {
+  } else if (!decisionId && (!decisionIds || decisionIds.length === 0)) {
     return { ok: false, error: '缺少 decisionId' }
   }
   if (!Array.isArray(record.answers) || record.answers.length === 0) {
     return { ok: false, error: '请选择拍板选项' }
   }
   const answers: SharedAnswerInput['answers'] = []
+  const seenAnswerDecisionIds = new Set<string>()
   for (const rawEntry of record.answers) {
     if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
       return { ok: false, error: '拍板选项参数无效' }
@@ -183,7 +317,26 @@ export const parseSharedAnswerInput = (
     if (optionIndexes.length === 0 && text === undefined) {
       return { ok: false, error: '每个问题至少选择一个选项或填写补充说明' }
     }
-    answers.push({ questionIndex: entry.questionIndex, optionIndexes, ...(text !== undefined ? { text } : {}) })
+    let answerDecisionId: string | undefined
+    if (entry.decisionId !== undefined && entry.decisionId !== null) {
+      if (typeof entry.decisionId !== 'string') return { ok: false, error: '待确认记录编号无效' }
+      const trimmed = entry.decisionId.trim()
+      if (trimmed.length === 0 || trimmed.length > 128) return { ok: false, error: '待确认记录编号无效' }
+      const effectiveIds = decisionIds ?? (decisionId ? [decisionId] : [])
+      if (effectiveIds.length === 0) return { ok: false, error: '逐题 decisionId 缺少顶层绑定' }
+      if (!effectiveIds.includes(trimmed)) {
+        return { ok: false, error: '待确认记录编号冲突' }
+      }
+      if (seenAnswerDecisionIds.has(trimmed)) return { ok: false, error: '同一条目待确认记录编号重复' }
+      seenAnswerDecisionIds.add(trimmed)
+      answerDecisionId = trimmed
+    }
+    answers.push({
+      questionIndex: entry.questionIndex,
+      optionIndexes,
+      ...(text !== undefined ? { text } : {}),
+      ...(answerDecisionId ? { decisionId: answerDecisionId } : {}),
+    })
   }
   return {
     ok: true,
@@ -192,6 +345,7 @@ export const parseSharedAnswerInput = (
       itemNumber,
       itemVersion,
       ...(decisionId ? { decisionId } : {}),
+      ...(decisionIds ? { decisionIds } : {}),
       ...(clientRequestId ? { clientRequestId } : {}),
       now,
       answers,
@@ -223,6 +377,7 @@ export type ParsedBatchEntry = {
   itemNumber: number | null
   itemVersion: number
   decisionId?: string
+  decisionIds?: string[]
   answers: SharedAnswerInput['answers']
 }
 
@@ -275,14 +430,21 @@ export const parseBatchInput = (
       if (seenItemNumbers.has(entry.itemNumber)) return { ok: false, error: '同批拍板项编号重复' }
       seenItemNumbers.add(entry.itemNumber)
     }
-    if (entry.decisionId) {
-      if (seenDecisionIds.has(entry.decisionId)) return { ok: false, error: '同批待确认记录编号重复' }
-      seenDecisionIds.add(entry.decisionId)
+    const entryDecisionIds = new Set<string>()
+    if (entry.decisionId) entryDecisionIds.add(entry.decisionId)
+    for (const decisionId of entry.decisionIds ?? []) entryDecisionIds.add(decisionId)
+    for (const answer of entry.answers) {
+      if (answer.decisionId) entryDecisionIds.add(answer.decisionId)
+    }
+    for (const decisionId of entryDecisionIds) {
+      if (seenDecisionIds.has(decisionId)) return { ok: false, error: '同批待确认记录编号重复' }
+      seenDecisionIds.add(decisionId)
     }
     entries.push({
       itemNumber: entry.itemNumber,
       itemVersion: entry.itemVersion,
       ...(entry.decisionId ? { decisionId: entry.decisionId } : {}),
+      ...(entry.decisionIds ? { decisionIds: entry.decisionIds } : {}),
       answers: entry.answers,
     })
   }
@@ -291,27 +453,395 @@ export const parseBatchInput = (
 
 
 /** Canonical idempotency key: field/entry order and option order never change its meaning. */
+const canonicalDecisionIdsOfEntry = (entry: {
+  decisionId?: string
+  decisionIds?: string[]
+}): string[] => {
+  const ids = entry.decisionIds && entry.decisionIds.length > 0
+    ? entry.decisionIds.slice()
+    : entry.decisionId
+      ? [entry.decisionId]
+      : []
+  return [...new Set(ids)].sort()
+}
+
+const effectiveDecisionIdsOf = (input: {
+  decisionId?: string
+  decisionIds?: string[]
+}): string[] => {
+  const ids = input.decisionIds && input.decisionIds.length > 0
+    ? input.decisionIds
+    : input.decisionId
+      ? [input.decisionId]
+      : []
+  return [...new Set(ids)]
+}
+
+const decisionMatchesQuestionPrompt = (
+  decision: StoredDecision,
+  question: MobileDecisionQuestion | undefined,
+): boolean => {
+  if (!question) return false
+  const ask = normalizeNeedsYouAsk(decision.ask)
+  const prompt = normalizeNeedsYouAsk(question.question ?? '')
+  return ask.length > 0 && prompt.length > 0 && ask === prompt
+}
+
+const decisionMatchesQuestion = (
+  decision: StoredDecision,
+  question: MobileDecisionQuestion | undefined,
+): boolean => {
+  if (!question || !decisionMatchesQuestionPrompt(decision, question)) return false
+  const decisionOptions = normalizedOptionLabelSet(decision.options)
+  const questionOptions = normalizedOptionLabelSet(question.options)
+  if (decisionOptions.length > 0 && questionOptions.length > 0) {
+    return sameOptionLabelSet(decisionOptions, questionOptions)
+  }
+  return true
+}
+
+type ItemDecisionBindingFailure = {
+  kind: 'decision_not_found' | 'decision_closed' | 'decision_mismatch' | 'invalid_answers'
+  message: string
+  decisionId?: string
+}
+
+type ItemDecisionBindingResult =
+  | { ok: false; failure: ItemDecisionBindingFailure }
+  | {
+      ok: true
+      activeSlots: DecisionSlot[]
+      activeDecisionIds: string[]
+      skippedClosedDecisionIds: string[]
+      answers: SharedAnswerInput['answers']
+    }
+
+/**
+ * Single shared binding validator for item-scoped single and batch submits. It enforces same-chat
+ * ownership, full coverage of the server's current open bound decision set whenever the client
+ * supplies any decision id, locks early-closed explicit sub-question slots, validates per-answer
+ * decision ids against their bound question, and requires every open bound sub-question to be answered
+ * whenever a multi-decision binding set is involved.
+ */
+const validateItemDecisionBinding = (params: {
+  itemNumber: number
+  rawItem: RawItem
+  questions: readonly MobileDecisionQuestion[]
+  answers: SharedAnswerInput['answers']
+  submittedDecisionIds: readonly string[]
+  scopedDecisions: readonly StoredDecision[]
+  assignment: DecisionAssignment
+}): ItemDecisionBindingResult => {
+  const {
+    itemNumber,
+    rawItem,
+    questions,
+    answers,
+    submittedDecisionIds,
+    scopedDecisions,
+    assignment,
+  } = params
+  const serverOpenSlots = assignment.slotsByItemNumber.get(itemNumber) ?? []
+  const serverOpenIds = serverOpenSlots.map((slot) => slot.decision.decisionId)
+  const submittedIds = [...new Set(submittedDecisionIds)]
+  const multiSubmit = submittedIds.length >= 2
+  const skippedClosedDecisionIds: string[] = []
+  const activeSubmitted = new Set<string>()
+  const decisionById = new Map(scopedDecisions.map((decision) => [decision.decisionId, decision]))
+
+  if (submittedIds.length > 0) {
+    for (const id of submittedIds) {
+      const existing = decisionById.get(id)
+      if (!existing) {
+        return { ok: false, failure: { kind: 'decision_not_found', message: '找不到该待确认记录', decisionId: id } }
+      }
+      if (existing.status !== 'open') {
+        if (!multiSubmit) {
+          return { ok: false, failure: { kind: 'decision_closed', message: '该待确认记录已处理', decisionId: id } }
+        }
+        if (!skippedClosedDecisionIds.includes(id)) skippedClosedDecisionIds.push(id)
+        continue
+      }
+      if (!serverOpenIds.includes(id)) {
+        return { ok: false, failure: { kind: 'decision_mismatch', message: 'decisionId 与该拍板项不匹配', decisionId: id } }
+      }
+      activeSubmitted.add(id)
+    }
+    const missing = serverOpenIds.filter((id) => !activeSubmitted.has(id))
+    if (missing.length > 0) {
+      return {
+        ok: false,
+        failure: {
+          kind: 'decision_mismatch',
+          message: `该拍板项仍有未覆盖的待确认记录（缺少 ${missing.join(',')}），请刷新后重试`,
+        },
+      }
+    }
+  } else if (answers.some((answer) => Boolean(answer.decisionId && String(answer.decisionId).trim().length > 0))) {
+    // A per-answer decisionId is never trusted or promoted without a validated top-level binding.
+    return {
+      ok: false,
+      failure: { kind: 'invalid_answers', message: '逐题 decisionId 缺少顶层 decisionIds 绑定' },
+    }
+  } else if (serverOpenIds.length >= 2) {
+    // A pure item-only submit cannot safely identify which of several bound decisions it answers.
+    return {
+      ok: false,
+      failure: {
+        kind: 'decision_mismatch',
+        message: '该待确认项绑定多条决策，请刷新后重新提交',
+      },
+    }
+  }
+
+  const declaredByQuestion = new Map<number, string>()
+  const declaredByDecision = new Map<string, number>()
+  for (const answer of answers) {
+    const raw = typeof answer.decisionId === 'string' ? answer.decisionId.trim() : ''
+    if (!raw) continue
+    if (submittedIds.length === 0 || !submittedIds.includes(raw)) {
+      return {
+        ok: false,
+        failure: { kind: 'invalid_answers', message: '逐题 decisionId 必须属于本次提交的 decisionIds' },
+      }
+    }
+    if (declaredByDecision.has(raw)) {
+      return { ok: false, failure: { kind: 'invalid_answers', message: '同一条目待确认记录编号重复' } }
+    }
+    if (declaredByQuestion.has(answer.questionIndex)) {
+      return { ok: false, failure: { kind: 'invalid_answers', message: '同一子题不能绑定多个 decisionId' } }
+    }
+    declaredByQuestion.set(answer.questionIndex, raw)
+    declaredByDecision.set(raw, answer.questionIndex)
+  }
+
+  const hasAmbiguousPrompts = (() => {
+    const seen = new Set<string>()
+    for (const question of questions) {
+      const prompt = normalizeNeedsYouAsk(question.question ?? '')
+      if (prompt.length === 0) continue
+      if (seen.has(prompt)) return true
+      seen.add(prompt)
+    }
+    return false
+  })()
+  if (
+    skippedClosedDecisionIds.length > 0 &&
+    hasAmbiguousPrompts &&
+    [...activeSubmitted].some((id) => !declaredByDecision.has(id))
+  ) {
+    // Early close left identical-prompt sub-questions ambiguous; omitting per-answer decisionId could
+    // dispatch a closed question's answer to the wrong remaining open decision.
+    return {
+      ok: false,
+      failure: {
+        kind: 'decision_mismatch',
+        message: '该拍板项存在同名子题且已有决策提前关闭，请刷新后按最新题目逐题作答',
+      },
+    }
+  }
+
+  const serverSlotAt = (decisionId: string, questionIndex: number): DecisionSlot | undefined =>
+    serverOpenSlots.find(
+      (slot) => slot.decision.decisionId === decisionId && slot.questionIndex === questionIndex,
+    )
+
+  const originalSlots =
+    skippedClosedDecisionIds.length > 0
+      ? assignDecisionsToItems(
+          [rawItem],
+          [
+            ...scopedDecisions.filter((decision) => decision.status === 'open'),
+            ...skippedClosedDecisionIds.map((id) => decisionById.get(id)!),
+          ],
+        ).slotsByItemNumber.get(itemNumber) ?? []
+      : null
+
+  const validDeclaredQuestion = (decision: StoredDecision, questionIndex: number): boolean => {
+    if (questionIndex < 0) return false
+    if (questions.length === 0) return questionIndex === 0
+    if (questionIndex >= questions.length) return false
+    // Trust the server assignment's real slot (Pass 1/2/3), even when Pass 2 matched the same prompt
+    // with slightly different option labels.
+    if (serverSlotAt(decision.decisionId, questionIndex)) return true
+    // Only for an early-close re-layout that no longer hits the same server index, fall back to the
+    // normalized prompt semantics (again without rejecting legitimate Pass 2 option adjustments).
+    if (skippedClosedDecisionIds.length === 0) return false
+    return decisionMatchesQuestionPrompt(decision, questions[questionIndex])
+  }
+
+  const lockedQuestionIndexes = new Set<number>()
+  const activeSlotsByDecision = new Map<string, DecisionSlot>()
+  for (const [decisionId, questionIndex] of declaredByDecision) {
+    const existing = decisionById.get(decisionId)!
+    if (originalSlots) {
+      const originalAtQuestion = originalSlots.find((slot) => slot.questionIndex === questionIndex)
+      const originalForDecision = originalSlots.find(
+        (slot) => slot.decision.decisionId === decisionId,
+      )
+      if (
+        (originalAtQuestion && originalAtQuestion.decision.decisionId !== decisionId) ||
+        (originalForDecision && originalForDecision.questionIndex !== questionIndex)
+      ) {
+        return {
+          ok: false,
+          failure: { kind: 'decision_mismatch', message: '逐题 decisionId 与对应子题不匹配', decisionId },
+        }
+      }
+    }
+    if (!validDeclaredQuestion(existing, questionIndex)) {
+      return {
+        ok: false,
+        failure: { kind: 'decision_mismatch', message: '逐题 decisionId 与对应子题不匹配', decisionId },
+      }
+    }
+    if (existing.status !== 'open') {
+      lockedQuestionIndexes.add(questionIndex)
+      continue
+    }
+    activeSlotsByDecision.set(decisionId, { questionIndex, decision: existing })
+  }
+
+  const usedQuestionIndexes = new Set(lockedQuestionIndexes)
+  for (const slot of activeSlotsByDecision.values()) {
+    if (slot.questionIndex >= 0) usedQuestionIndexes.add(slot.questionIndex)
+  }
+
+  for (const id of activeSubmitted) {
+    if (activeSlotsByDecision.has(id)) continue
+    const decision = decisionById.get(id)!
+    const serverSlot = serverOpenSlots.find((slot) => slot.decision.decisionId === id)
+    let chosen: number | null = null
+    if (
+      serverSlot &&
+      serverSlot.questionIndex >= 0 &&
+      !usedQuestionIndexes.has(serverSlot.questionIndex)
+    ) {
+      chosen = serverSlot.questionIndex
+    } else {
+      for (let questionIndex = 0; questionIndex < questions.length; questionIndex += 1) {
+        if (usedQuestionIndexes.has(questionIndex)) continue
+        if (decisionMatchesQuestion(decision, questions[questionIndex])) {
+          chosen = questionIndex
+          break
+        }
+      }
+    }
+    if (chosen === null && serverSlot && serverSlot.questionIndex < 0) chosen = -1
+    if (chosen === null) {
+      return {
+        ok: false,
+        failure: { kind: 'decision_mismatch', message: 'decisionId 与该拍板项不匹配', decisionId: id },
+      }
+    }
+    activeSlotsByDecision.set(id, { questionIndex: chosen, decision })
+    if (chosen >= 0) usedQuestionIndexes.add(chosen)
+  }
+
+  const activeSlots = [...activeSlotsByDecision.values()].sort(
+    (left, right) => left.questionIndex - right.questionIndex,
+  )
+  const activeDecisionIds = activeSlots.map((slot) => slot.decision.decisionId)
+  const openSlotsForCompleteness = submittedIds.length > 0 ? activeSlots : serverOpenSlots
+  const openQuestionSlots = openSlotsForCompleteness.filter((slot) => slot.questionIndex >= 0)
+  const requiresPerSlotAnswers =
+    submittedIds.length >= 2 ||
+    skippedClosedDecisionIds.length > 0 ||
+    serverOpenSlots.some((slot) => slot.questionIndex >= 0)
+  if (requiresPerSlotAnswers) {
+    for (const slot of openQuestionSlots) {
+      const matching = answers.filter(
+        (answer) =>
+          answer.questionIndex === slot.questionIndex &&
+          (answer.optionIndexes.length > 0 ||
+            (typeof answer.text === 'string' && answer.text.trim().length > 0)),
+      )
+      if (matching.length !== 1) {
+        return {
+          ok: false,
+          failure: { kind: 'invalid_answers', message: '请先完成全部待拍板子题再提交' },
+        }
+      }
+    }
+  }
+
+  const attachAnswerDecisionIds = activeDecisionIds.length >= 2 || skippedClosedDecisionIds.length > 0
+  const boundAnswers: SharedAnswerInput['answers'] = attachAnswerDecisionIds
+    ? answers.map((answer) => {
+        const slot = activeSlots.find(
+          (candidate) => candidate.questionIndex >= 0 && candidate.questionIndex === answer.questionIndex,
+        )
+        const boundId = slot?.decision.decisionId
+        return {
+          questionIndex: answer.questionIndex,
+          optionIndexes: answer.optionIndexes,
+          ...(answer.text !== undefined ? { text: answer.text } : {}),
+          ...(boundId ? { decisionId: boundId } : {}),
+        }
+      })
+    : answers.map((answer) => ({
+        questionIndex: answer.questionIndex,
+        optionIndexes: answer.optionIndexes,
+        ...(answer.text !== undefined ? { text: answer.text } : {}),
+      }))
+
+  return {
+    ok: true,
+    activeSlots,
+    activeDecisionIds,
+    skippedClosedDecisionIds,
+    answers: boundAnswers,
+  }
+}
+
+const outcomeForBindingFailure = (failure: ItemDecisionBindingFailure): SharedAnswerOutcome => {
+  if (failure.kind === 'decision_not_found') {
+    return { ok: false, status: 404, code: 'decision_not_found', error: failure.message }
+  }
+  if (failure.kind === 'decision_closed') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'decision_closed',
+      conflict: 'decision_closed',
+      error: failure.message,
+    }
+  }
+  if (failure.kind === 'decision_mismatch') {
+    return { ok: false, status: 409, code: 'decision_mismatch', error: failure.message }
+  }
+  return { ok: false, status: 400, code: 'invalid_answers', error: failure.message }
+}
+
 export const batchIdempotencyKey = (input: ParsedBatchInput): string => {
   if (!input.clientRequestId) return ''
   const wanted = normalizeSessionId(input.chatId) ?? input.chatId.toLowerCase()
   const canonical = input.entries
-    .map((entry) => ({
-      itemNumber: entry.itemNumber,
-      itemVersion: entry.itemNumber !== null ? entry.itemVersion : null,
-      decisionId: entry.decisionId ?? null,
-      answers: [...entry.answers]
-        .map((answer) => ({
-          questionIndex: answer.questionIndex,
-          optionIndexes: [...answer.optionIndexes].sort((a, b) => a - b),
-          text: answer.text ?? null,
-        }))
-        .sort((a, b) => a.questionIndex - b.questionIndex),
-    }))
+    .map((entry) => {
+      const sortedIds = canonicalDecisionIdsOfEntry(entry)
+      const canonicalDecisionId = sortedIds.length === 1 ? (entry.decisionId ?? sortedIds[0]!) : null
+      return {
+        itemNumber: entry.itemNumber,
+        itemVersion: entry.itemNumber !== null ? entry.itemVersion : null,
+        decisionId: canonicalDecisionId,
+        ...(sortedIds.length > 1 ? { decisionIds: sortedIds } : {}),
+        answers: [...entry.answers]
+          .map((answer) => ({
+            questionIndex: answer.questionIndex,
+            optionIndexes: [...answer.optionIndexes].sort((a, b) => a - b),
+            text: answer.text ?? null,
+            ...(answer.decisionId ? { decisionId: answer.decisionId } : {}),
+          }))
+          .sort((a, b) => a.questionIndex - b.questionIndex),
+      }
+    })
     .sort((a, b) => {
       if (a.itemNumber !== null && b.itemNumber !== null) return a.itemNumber - b.itemNumber
       if (a.itemNumber !== null) return -1
       if (b.itemNumber !== null) return 1
-      return String(a.decisionId ?? '').localeCompare(String(b.decisionId ?? ''))
+      const keyOf = (entry: { decisionId: string | null; decisionIds?: string[] }): string =>
+        entry.decisionId ?? (entry.decisionIds ? JSON.stringify(entry.decisionIds) : '')
+      return keyOf(a).localeCompare(keyOf(b))
     })
   return `${wanted}:${input.clientRequestId}:${JSON.stringify(canonical)}`
 }
@@ -359,9 +889,10 @@ export function createAnswerService(deps: AnswerServiceDeps): AnswerService {
 
   const submitNeedsYouAnswer = async (input: SharedAnswerInput): Promise<SharedAnswerOutcome> => {
     const wantedChat = normalizeSessionId(input.chatId) ?? input.chatId.toLowerCase()
+    const sortedDecisionIds = [...new Set(effectiveDecisionIdsOf(input))].sort()
     const idempotencyKey = input.clientRequestId
       ? `${wantedChat}:${input.clientRequestId}:${input.itemNumber ?? ''}:${input.itemVersion}:${
-          input.decisionId ?? ''
+          JSON.stringify(sortedDecisionIds)
         }:${JSON.stringify(input.answers)}`
       : ''
     const at = deps.now()
@@ -432,57 +963,71 @@ export function createAnswerService(deps: AnswerServiceDeps): AnswerService {
           const decisions = normalizedItem.question?.decisions ?? []
           const invalid = validateSharedAnswers(decisions, input.answers)
           if (invalid) return { ok: false, status: 400, code: 'invalid_answers', error: invalid }
-          if (input.decisionId) {
-            // Same-chat ownership + open-state + one-to-one assignment, identical to the batch path, so
-            // a legacy single submit carrying `Item + cross-session decisionId` is rejected with no send
-            // instead of reaching the message (and its forced taskflow_answer_decision instruction).
-            const dualDecisionId = input.decisionId
-            const foundDual = deps.getDecisions().find(
-              (candidate) =>
-                candidate.decisionId === dualDecisionId &&
-                ((normalizeSessionId(candidate.sessionId) ?? '') === normalizedChat ||
-                  (normalizeSessionId(candidate.targetChatId) ?? '') === normalizedChat),
-            )
-            if (!foundDual) {
-              return { ok: false, status: 404, code: 'decision_not_found', error: '找不到该待确认记录' }
-            }
-            if (foundDual.status !== 'open') {
-              return {
-                ok: false,
-                status: 409,
-                code: 'decision_closed',
-                conflict: 'decision_closed',
-                error: '该待确认记录已处理',
-              }
-            }
-            const scopedOpenForDual = deps.getDecisions().filter((candidate) => {
-              if (candidate.status !== 'open') return false
-              const sessionId = normalizeSessionId(candidate.sessionId) ?? candidate.sessionId.toLowerCase()
-              const targetId = normalizeSessionId(candidate.targetChatId) ?? candidate.targetChatId.toLowerCase()
-              return sessionId === normalizedChat || targetId === normalizedChat
+          const submittedDecisionIds = effectiveDecisionIdsOf(input)
+          const scopedDecisions = deps.getDecisions().filter((candidate) => {
+            const sessionId = normalizeSessionId(candidate.sessionId) ?? candidate.sessionId.toLowerCase()
+            const targetId = normalizeSessionId(candidate.targetChatId) ?? candidate.targetChatId.toLowerCase()
+            return sessionId === normalizedChat || targetId === normalizedChat
+          })
+          const scopedOpen = scopedDecisions.filter((candidate) => candidate.status === 'open')
+          const chatItems = rawItems.filter(
+            (candidate) => (normalizeSessionId(candidate.chat?.id) ?? '') === normalizedChat,
+          )
+          const assignment = assignDecisionsToItems(chatItems, scopedOpen)
+          const binding = validateItemDecisionBinding({
+            itemNumber: input.itemNumber,
+            rawItem: item,
+            questions: decisions,
+            answers: input.answers,
+            submittedDecisionIds,
+            scopedDecisions,
+            assignment,
+          })
+          if (!binding.ok) return outcomeForBindingFailure(binding.failure)
+          const multiDecisionSubmit = submittedDecisionIds.length >= 2
+          if (multiDecisionSubmit) {
+            const message = buildOwnerAnswerMessage({
+              chatId: info.chatId,
+              itemNumber: input.itemNumber,
+              itemVersion: input.itemVersion,
+              itemTitle: normalizedItem.title,
+              ...(binding.activeDecisionIds.length > 0 ? { decisionIds: binding.activeDecisionIds } : {}),
+              ...(binding.skippedClosedDecisionIds.length > 0
+                ? { skippedClosedDecisionIds: binding.skippedClosedDecisionIds }
+                : {}),
+              questions: decisions,
+              answers: binding.answers,
             })
-            const chatItemsForDual = rawItems.filter(
-              (candidate) => (normalizeSessionId(candidate.chat?.id) ?? '') === normalizedChat,
-            )
-            const assignmentForDual = assignDecisionsToItems(chatItemsForDual, scopedOpenForDual)
-            const assigned = assignmentForDual.byItemNumber.get(input.itemNumber)
-            if (!assigned || assigned.decisionId !== dualDecisionId) {
+            const sent = await client.agentSend(info.chatId, message, input.now ? { now: true } : undefined)
+            if (!sent.ok) {
               return {
                 ok: false,
-                status: 409,
-                code: 'decision_mismatch',
-                error: 'decisionId 与该拍板项不匹配',
+                status: 502,
+                code: 'send_failed',
+                error: `发送拍板答复失败：${sent.error ?? '未知错误'}`,
               }
+            }
+            if (sent.requestId) deps.scheduleAgentWait?.(sent.requestId, info.chatId)
+            return {
+              ok: true,
+              requestId: sent.requestId ?? null,
+              itemNumber: input.itemNumber,
+              ...(binding.activeDecisionIds.length > 0 ? { decisionIds: binding.activeDecisionIds } : {}),
+              ...(binding.skippedClosedDecisionIds.length > 0
+                ? { skippedClosedDecisionIds: binding.skippedClosedDecisionIds }
+                : {}),
+              sentAt: deps.now(),
             }
           }
+          const singleDecisionId = submittedDecisionIds[0]
           const message = buildOwnerAnswerMessage({
             chatId: info.chatId,
             itemNumber: input.itemNumber,
             itemVersion: input.itemVersion,
             itemTitle: normalizedItem.title,
-            ...(input.decisionId ? { decisionId: input.decisionId } : {}),
+            ...(singleDecisionId ? { decisionId: singleDecisionId } : {}),
             questions: decisions,
-            answers: input.answers,
+            answers: binding.answers,
           })
           const sent = await client.agentSend(info.chatId, message, input.now ? { now: true } : undefined)
           if (!sent.ok) {
@@ -498,11 +1043,20 @@ export function createAnswerService(deps: AnswerServiceDeps): AnswerService {
             ok: true,
             requestId: sent.requestId ?? null,
             itemNumber: input.itemNumber,
-            ...(input.decisionId ? { decisionId: input.decisionId } : {}),
+            ...(singleDecisionId ? { decisionId: singleDecisionId } : {}),
             sentAt: deps.now(),
           }
         }
-        const decisionId = input.decisionId as string
+        const standaloneDecisionIds = effectiveDecisionIdsOf(input)
+        if (standaloneDecisionIds.length > 1) {
+          return {
+            ok: false,
+            status: 400,
+            code: 'invalid_answers',
+            error: '多决策提交必须指定拍板项',
+          }
+        }
+        const decisionId = standaloneDecisionIds[0] as string
         const found = deps.getDecisions().find(
           (candidate) =>
             candidate.decisionId === decisionId &&
@@ -517,6 +1071,19 @@ export function createAnswerService(deps: AnswerServiceDeps): AnswerService {
             code: 'decision_closed',
             conflict: 'decision_closed',
             error: '该待确认记录已处理',
+          }
+        }
+        if (
+          input.answers.some((answer) => {
+            const bound = typeof answer.decisionId === 'string' ? answer.decisionId.trim() : ''
+            return bound.length > 0 && bound !== decisionId
+          })
+        ) {
+          return {
+            ok: false,
+            status: 400,
+            code: 'invalid_answers',
+            error: '逐题 decisionId 必须属于本次提交的 decisionIds',
           }
         }
         const storedQuestion: MobileDecisionQuestion = {
@@ -619,18 +1186,26 @@ export function createAnswerService(deps: AnswerServiceDeps): AnswerService {
         const decisionsSnapshot = deps.getDecisions()
         // Reuse the SAME one-to-one assignment the decision list uses, so a dual-target entry can never
         // cross-wire two same-ask siblings and a formless Item can never absorb an open decision.
-        const batchScopedOpen = decisionsSnapshot.filter((decision) => {
-          if (decision.status !== 'open') return false
+        const batchScopedDecisions = decisionsSnapshot.filter((decision) => {
           const sessionId = normalizeSessionId(decision.sessionId) ?? decision.sessionId.toLowerCase()
           const targetId = normalizeSessionId(decision.targetChatId) ?? decision.targetChatId.toLowerCase()
           return sessionId === normalizedChat || targetId === normalizedChat
         })
+        const batchScopedOpen = batchScopedDecisions.filter((decision) => decision.status === 'open')
         const batchChatItems = rawItems.filter(
           (candidate) => (normalizeSessionId(candidate.chat?.id) ?? '') === normalizedChat,
         )
         const batchAssignment = assignDecisionsToItems(batchChatItems, batchScopedOpen)
         const conflicts: NeedsYouBatchConflict[] = []
-        const prepared: { entry: ParsedBatchEntry; itemTitle?: string; questions: MobileDecisionQuestion[] }[] = []
+        const prepared: {
+          entry: ParsedBatchEntry
+          itemTitle?: string
+          questions: MobileDecisionQuestion[]
+          decisionId?: string
+          decisionIds?: string[]
+          skippedClosedDecisionIds?: string[]
+          answers: SharedAnswerInput['answers']
+        }[] = []
         const storedQuestionFor = (decision: StoredDecision): MobileDecisionQuestion => ({
           question: decision.ask,
           options: decision.options.map((option) => ({
@@ -641,7 +1216,8 @@ export function createAnswerService(deps: AnswerServiceDeps): AnswerService {
         })
         input.entries.forEach((entry, index) => {
           const itemNumber = entry.itemNumber
-          const decisionId = entry.decisionId
+          const submittedDecisionIds = effectiveDecisionIdsOf(entry)
+          const multiDecisionEntry = submittedDecisionIds.length >= 2
           let item: RawItem | undefined
           let normalizedItem: ReturnType<typeof normalizeDecisionItem> | undefined
           if (itemNumber !== null) {
@@ -673,68 +1249,116 @@ export function createAnswerService(deps: AnswerServiceDeps): AnswerService {
               })
               return
             }
-            const invalid = validateSharedAnswers(normalizedItem.question?.decisions ?? [], entry.answers)
+            const questions = normalizedItem.question?.decisions ?? []
+            const invalid = validateSharedAnswers(questions, entry.answers)
             if (invalid) {
               conflicts.push({ index, itemNumber, code: 'invalid_entry', message: invalid })
               return
             }
-          }
-          let foundDecision: StoredDecision | undefined
-          if (decisionId) {
-            foundDecision = decisionsSnapshot.find(
-              (candidate) =>
-                candidate.decisionId === decisionId &&
-                ((normalizeSessionId(candidate.sessionId) ?? '') === normalizedChat ||
-                  (normalizeSessionId(candidate.targetChatId) ?? '') === normalizedChat),
-            )
-            if (!foundDecision) {
+            const binding = validateItemDecisionBinding({
+              itemNumber,
+              rawItem: item,
+              questions,
+              answers: entry.answers,
+              submittedDecisionIds,
+              scopedDecisions: batchScopedDecisions,
+              assignment: batchAssignment,
+            })
+            if (!binding.ok) {
+              const failure = binding.failure
               conflicts.push({
                 index,
-                ...(itemNumber !== null ? { itemNumber } : {}),
-                decisionId,
-                code: 'not_found',
-                message: '找不到该待确认记录',
+                itemNumber,
+                ...(failure.decisionId ? { decisionId: failure.decisionId } : {}),
+                code:
+                  failure.kind === 'decision_not_found'
+                    ? 'not_found'
+                    : failure.kind === 'decision_closed'
+                      ? 'decision_closed'
+                      : 'invalid_entry',
+                message: failure.message,
               })
               return
             }
-            if (foundDecision.status !== 'open') {
-              conflicts.push({
-                index,
-                ...(itemNumber !== null ? { itemNumber } : {}),
-                decisionId,
-                code: 'decision_closed',
-                message: '该待确认记录已处理',
-              })
-              return
-            }
-            if (itemNumber !== null) {
-              // Reuse the one-to-one assignment: the Item must be bound to exactly this decisionId.
-              const assigned = batchAssignment.byItemNumber.get(itemNumber)
-              if (!assigned || assigned.decisionId !== decisionId) {
-                conflicts.push({
-                  index,
-                  itemNumber,
-                  decisionId,
-                  code: 'invalid_entry',
-                  message: 'decisionId 与该拍板项不匹配',
-                })
-                return
-              }
-            } else {
-              const invalid = validateSharedAnswers([storedQuestionFor(foundDecision)], entry.answers)
-              if (invalid) {
-                conflicts.push({ index, decisionId, code: 'invalid_entry', message: invalid })
-                return
-              }
-            }
+            const singleDecisionId = multiDecisionEntry ? undefined : submittedDecisionIds[0]
+            prepared.push({
+              entry,
+              itemTitle: normalizedItem.title,
+              questions,
+              ...(multiDecisionEntry
+                ? binding.activeDecisionIds.length > 0
+                  ? { decisionIds: binding.activeDecisionIds }
+                  : {}
+                : singleDecisionId
+                  ? { decisionId: singleDecisionId }
+                  : {}),
+              ...(binding.skippedClosedDecisionIds.length > 0
+                ? { skippedClosedDecisionIds: binding.skippedClosedDecisionIds }
+                : {}),
+              answers: binding.answers,
+            })
+            return
           }
-          const questions = normalizedItem
-            ? (normalizedItem.question?.decisions ?? [])
-            : foundDecision
-              ? [storedQuestionFor(foundDecision)]
-              : []
-          const itemTitle = normalizedItem ? normalizedItem.title : foundDecision?.ask
-          prepared.push({ entry, itemTitle, questions })
+          if (multiDecisionEntry) {
+            conflicts.push({ index, code: 'invalid_entry', message: '多决策提交必须指定拍板项' })
+            return
+          }
+          const decisionId = submittedDecisionIds[0]
+          if (!decisionId) {
+            conflicts.push({ index, code: 'invalid_entry', message: '缺少待确认记录编号' })
+            return
+          }
+          const foundDecision = decisionsSnapshot.find(
+            (candidate) =>
+              candidate.decisionId === decisionId &&
+              ((normalizeSessionId(candidate.sessionId) ?? '') === normalizedChat ||
+                (normalizeSessionId(candidate.targetChatId) ?? '') === normalizedChat),
+          )
+          if (!foundDecision) {
+            conflicts.push({
+              index,
+              decisionId,
+              code: 'not_found',
+              message: '找不到该待确认记录',
+            })
+            return
+          }
+          if (foundDecision.status !== 'open') {
+            conflicts.push({
+              index,
+              decisionId,
+              code: 'decision_closed',
+              message: '该待确认记录已处理',
+            })
+            return
+          }
+          if (
+            entry.answers.some((answer) => {
+              const bound = typeof answer.decisionId === 'string' ? answer.decisionId.trim() : ''
+              return bound.length > 0 && bound !== decisionId
+            })
+          ) {
+            conflicts.push({
+              index,
+              decisionId,
+              code: 'invalid_entry',
+              message: '逐题 decisionId 必须属于本次提交的 decisionIds',
+            })
+            return
+          }
+          const storedQuestion = storedQuestionFor(foundDecision)
+          const invalid = validateSharedAnswers([storedQuestion], entry.answers)
+          if (invalid) {
+            conflicts.push({ index, decisionId, code: 'invalid_entry', message: invalid })
+            return
+          }
+          prepared.push({
+            entry,
+            itemTitle: foundDecision.ask,
+            questions: [storedQuestion],
+            decisionId,
+            answers: entry.answers,
+          })
         })
         if (conflicts.length > 0) {
           return {
@@ -748,13 +1372,25 @@ export function createAnswerService(deps: AnswerServiceDeps): AnswerService {
         }
         const message = buildOwnerAnswerMessage({
           chatId: info.chatId,
-          entries: prepared.map(({ entry, itemTitle, questions }) => ({
-            ...(entry.itemNumber !== null ? { itemNumber: entry.itemNumber, itemVersion: entry.itemVersion } : {}),
-            ...(entry.decisionId ? { decisionId: entry.decisionId } : {}),
-            ...(itemTitle ? { itemTitle } : {}),
-            questions,
-            answers: entry.answers,
-          })),
+          entries: prepared.map(
+            ({
+              entry,
+              itemTitle,
+              questions,
+              decisionId,
+              decisionIds,
+              skippedClosedDecisionIds,
+              answers,
+            }) => ({
+              ...(entry.itemNumber !== null ? { itemNumber: entry.itemNumber, itemVersion: entry.itemVersion } : {}),
+              ...(decisionId ? { decisionId } : {}),
+              ...(decisionIds ? { decisionIds } : {}),
+              ...(skippedClosedDecisionIds ? { skippedClosedDecisionIds } : {}),
+              ...(itemTitle ? { itemTitle } : {}),
+              questions,
+              answers,
+            }),
+          ),
         })
         const sent = await client.agentSend(info.chatId, message, input.now ? { now: true } : undefined)
         if (!sent.ok) {

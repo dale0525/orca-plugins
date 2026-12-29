@@ -1048,6 +1048,8 @@ export type NeedsYouQuestion = {
   question: string
   options: { label: string; detail?: string; recommended?: boolean }[]
   multi?: boolean
+  decisionId?: string
+  context?: string
 }
 
 /** One card in the flattened list (Orca Item or unmatched open stored Decision). */
@@ -1057,6 +1059,7 @@ export type NeedsYouCard = {
   itemNumber?: number
   itemVersion?: number
   decisionId?: string
+  decisionIds?: string[]
   title: string
   ask: string
   coreQuestion: string
@@ -1161,20 +1164,69 @@ export function needsYouSummaryLikelyLong(summary: string): boolean {
   return columns > 38 * 3
 }
 
+type NeedsYouRawQuestion = {
+  question: string
+  options?: ReadonlyArray<{ label: string; detail?: string; recommended?: boolean }>
+  multi?: boolean
+  decisionId?: string
+  context?: string
+}
+
+type NeedsYouDecisionIdentitySource = {
+  decisionId?: string
+  decisionIds?: readonly string[]
+  questions?: ReadonlyArray<{ decisionId?: string }>
+  question?: { decisions?: ReadonlyArray<{ decisionId?: string }> } | null
+}
+
+/** All non-empty decision ids bound to an Item/card, deduped in stable sub-question order. */
+export function cardDecisionIdsOf(itemOrCard: NeedsYouDecisionIdentitySource | null | undefined): string[] {
+  if (!itemOrCard) return []
+  const ids: string[] = []
+  const push = (value: unknown): void => {
+    if (typeof value !== 'string') return
+    const trimmed = value.trim()
+    if (trimmed.length === 0 || ids.includes(trimmed)) return
+    ids.push(trimmed)
+  }
+  const explicitIds = Array.isArray(itemOrCard.decisionIds) ? itemOrCard.decisionIds : []
+  if (explicitIds.length > 0) {
+    for (const id of explicitIds) push(id)
+  } else {
+    push(itemOrCard.decisionId)
+  }
+  const rawQuestions = Array.isArray(itemOrCard.questions)
+    ? itemOrCard.questions
+    : Array.isArray(itemOrCard.question?.decisions)
+      ? itemOrCard.question.decisions
+      : []
+  for (const entry of rawQuestions) {
+    if (entry && typeof entry === 'object') push((entry as { decisionId?: unknown }).decisionId)
+  }
+  return ids
+}
+
 function needsYouCardQuestionsFromRaw(
-  raw: NeedsYouContextResponse['question']['decisions'] | undefined,
+  raw: ReadonlyArray<NeedsYouRawQuestion> | undefined,
 ): NeedsYouQuestion[] {
   return (raw ?? [])
     .filter((entry) => entry && typeof entry.question === 'string')
-    .map((entry) => ({
-      question: entry.question.trim(),
-      options: (entry.options ?? []).map((option) => ({
-        label: String(option.label ?? ''),
-        ...(option.detail ? { detail: option.detail } : {}),
-        ...(option.recommended === true ? { recommended: true } : {}),
-      })),
-      multi: entry.multi === true,
-    }))
+    .map((entry) => {
+      const decisionId =
+        typeof entry.decisionId === 'string' && entry.decisionId.trim().length > 0 ? entry.decisionId.trim() : undefined
+      const context = typeof entry.context === 'string' && entry.context.trim().length > 0 ? entry.context.trim() : undefined
+      return {
+        question: entry.question.trim(),
+        options: (entry.options ?? []).map((option) => ({
+          label: String(option.label ?? ''),
+          ...(option.detail ? { detail: option.detail } : {}),
+          ...(option.recommended === true ? { recommended: true } : {}),
+        })),
+        multi: entry.multi === true,
+        ...(decisionId ? { decisionId } : {}),
+        ...(context ? { context } : {}),
+      }
+    })
 }
 
 function pickNeedsYouSummary(
@@ -1199,7 +1251,8 @@ function buildNeedsYouItemCard(
     typeof item.itemNumber === 'number' && Number.isFinite(item.itemNumber)
       ? Math.trunc(item.itemNumber)
       : undefined
-  const decisionId = typeof item.decisionId === 'string' && item.decisionId.trim().length > 0 ? item.decisionId.trim() : undefined
+  const ids = cardDecisionIdsOf(item)
+  const singleDecisionId = ids.length === 1 ? ids[0] : undefined
   const question = item.question
   const questions = needsYouCardQuestionsFromRaw(question?.decisions)
   const questionText = typeof question?.text === 'string' ? question.text.trim() : ''
@@ -1207,15 +1260,40 @@ function buildNeedsYouItemCard(
   const title = typeof item.title === 'string' ? item.title.trim() : ''
   const oneDecision = questions.length === 1 ? questions[0]?.question : ''
   const coreQuestion = oneDecision || questionText || ask || questions[0]?.question || title || '待确认'
-  const summary = pickNeedsYouSummary([item.coreSummary, question?.gist], [coreQuestion, ask, title])
+  const rawCoreSummary = typeof item.coreSummary === 'string' ? item.coreSummary.trim() : ''
+  const summary = pickNeedsYouSummary(
+    [rawCoreSummary, question?.gist],
+    [
+      coreQuestion,
+      questionText,
+      ask,
+      title,
+      ...questions.flatMap((entry) => [
+        entry.question,
+        entry.context,
+        ...entry.options.map((option) => option.label),
+      ]),
+    ],
+  )
   return {
-    key: itemNumber != null ? `item:${itemNumber}` : decisionId ? `item:${decisionId}` : 'item:synthetic',
+    key:
+      itemNumber != null
+        ? `item:${itemNumber}`
+        : singleDecisionId
+          ? `item:${singleDecisionId}`
+          : ids[0]
+            ? `item:${ids[0]}`
+            : 'item:synthetic',
     kind: 'item',
     ...(itemNumber != null ? { itemNumber } : {}),
     ...(typeof item.itemVersion === 'number' && Number.isFinite(item.itemVersion)
       ? { itemVersion: Math.trunc(item.itemVersion) }
       : {}),
-    ...(decisionId ? { decisionId } : {}),
+    ...(ids.length >= 2
+      ? { decisionIds: ids }
+      : singleDecisionId
+        ? { decisionId: singleDecisionId, decisionIds: [singleDecisionId] }
+        : {}),
     title: title || coreQuestion,
     ask,
     coreQuestion,
@@ -1286,10 +1364,9 @@ export function buildNeedsYouCards(context: NeedsYouContextResponse | null): Nee
       if (seenItemNumbers.has(card.itemNumber)) continue
       seenItemNumbers.add(card.itemNumber)
     }
-    if (card.decisionId) {
-      if (seenDecisionIds.has(card.decisionId)) continue
-      seenDecisionIds.add(card.decisionId)
-    }
+    const cardIds = cardDecisionIdsOf(card)
+    if (cardIds.some((id) => seenDecisionIds.has(id))) continue
+    for (const id of cardIds) seenDecisionIds.add(id)
     if (seenKeys.has(card.key)) continue
     seenKeys.add(card.key)
     cards.push(card)
@@ -1298,8 +1375,9 @@ export function buildNeedsYouCards(context: NeedsYouContextResponse | null): Nee
   for (const decision of context.storedDecisions ?? []) {
     const card = buildNeedsYouDecisionCard(decision, rootBotName)
     if (!card) continue
-    if (card.decisionId && seenDecisionIds.has(card.decisionId)) continue
-    if (card.decisionId) seenDecisionIds.add(card.decisionId)
+    const cardIds = cardDecisionIdsOf(card)
+    if (cardIds.some((id) => seenDecisionIds.has(id))) continue
+    for (const id of cardIds) seenDecisionIds.add(id)
     if (seenKeys.has(card.key)) continue
     seenKeys.add(card.key)
     cards.push(card)
@@ -1718,7 +1796,12 @@ export function needsYouCanSubmit(
   return slots.every((_, questionIndex) => needsYouQuestionAnswered(card, draft, questionIndex))
 }
 
-export type NeedsYouAnswerPayload = { questionIndex: number; optionIndexes: number[]; text?: string }
+export type NeedsYouAnswerPayload = {
+  questionIndex: number
+  optionIndexes: number[]
+  text?: string
+  decisionId?: string
+}
 
 /** Build per-question answers; `optionIndexes: []` + non-empty `text` is a valid free-text answer. */
 export function buildNeedsYouAnswers(
@@ -1726,6 +1809,7 @@ export function buildNeedsYouAnswers(
   draft: readonly NeedsYouAnswerDraft[],
 ): NeedsYouAnswerPayload[] {
   const slots = needsYouCardQuestions(card)
+  const multiDecision = cardDecisionIdsOf(card).length >= 2
   const answers: NeedsYouAnswerPayload[] = []
   for (let questionIndex = 0; questionIndex < slots.length; questionIndex += 1) {
     const entry = draft[questionIndex]
@@ -1733,7 +1817,13 @@ export function buildNeedsYouAnswers(
     const text = (entry?.text ?? '').trim()
     if (entry?.reconfirm === true) continue
     if (optionIndexes.length === 0 && text.length === 0) continue
-    answers.push({ questionIndex, optionIndexes, ...(text.length > 0 ? { text } : {}) })
+    const decisionId = multiDecision ? slots[questionIndex]?.decisionId : undefined
+    answers.push({
+      questionIndex,
+      optionIndexes,
+      ...(text.length > 0 ? { text } : {}),
+      ...(decisionId ? { decisionId } : {}),
+    })
   }
   return answers
 }
@@ -1750,16 +1840,18 @@ export function buildNeedsYouBatchEntries(states: readonly NeedsYouCardState[]):
     if (answers.length === 0) continue
     if (seenKeys.has(state.card.key)) continue
     if (state.card.itemNumber != null && seenItemNumbers.has(state.card.itemNumber)) continue
-    if (state.card.decisionId && seenDecisionIds.has(state.card.decisionId)) continue
+    const cardIds = cardDecisionIdsOf(state.card)
+    if (cardIds.some((id) => seenDecisionIds.has(id))) continue
     seenKeys.add(state.card.key)
     if (state.card.itemNumber != null) seenItemNumbers.add(state.card.itemNumber)
-    if (state.card.decisionId) seenDecisionIds.add(state.card.decisionId)
+    for (const id of cardIds) seenDecisionIds.add(id)
     const entry: NeedsYouBatchEntry = { answers }
     if (state.card.itemNumber != null) {
       entry.itemNumber = state.card.itemNumber
       entry.itemVersion = state.card.itemVersion ?? 0
     }
-    if (state.card.decisionId) entry.decisionId = state.card.decisionId
+    if (cardIds.length >= 2) entry.decisionIds = cardIds
+    else if (cardIds.length === 1) entry.decisionId = cardIds[0]
     entries.push(entry)
   }
   return entries
@@ -1779,21 +1871,26 @@ export function buildStrictNeedsYouBatch(
   const seenDecisionIds = new Set<string>()
   for (const state of targets) {
     if (!needsYouCanSubmit(state.card, state.draft, false)) return null
-    if (state.card.itemNumber == null && !(state.card.decisionId ?? '').trim()) return null
+    const cardIds = cardDecisionIdsOf(state.card)
+    if (state.card.itemNumber == null && state.card.kind === 'decision' && !(state.card.decisionId ?? '').trim()) {
+      return null
+    }
+    if (state.card.itemNumber == null && cardIds.length === 0) return null
     const answers = buildNeedsYouAnswers(state.card, state.draft)
     if (answers.length === 0) return null
     if (seenKeys.has(state.card.key)) return null
     if (state.card.itemNumber != null && seenItemNumbers.has(state.card.itemNumber)) return null
-    if (state.card.decisionId && seenDecisionIds.has(state.card.decisionId)) return null
+    if (cardIds.some((id) => seenDecisionIds.has(id))) return null
     seenKeys.add(state.card.key)
     if (state.card.itemNumber != null) seenItemNumbers.add(state.card.itemNumber)
-    if (state.card.decisionId) seenDecisionIds.add(state.card.decisionId)
+    for (const id of cardIds) seenDecisionIds.add(id)
     const entry: NeedsYouBatchEntry = { answers }
     if (state.card.itemNumber != null) {
       entry.itemNumber = state.card.itemNumber
       entry.itemVersion = state.card.itemVersion ?? 0
     }
-    if (state.card.decisionId) entry.decisionId = state.card.decisionId
+    if (cardIds.length >= 2) entry.decisionIds = cardIds
+    else if (cardIds.length === 1) entry.decisionId = cardIds[0]
     entries.push(entry)
   }
   return { targets: [...targets], entries }
@@ -2171,7 +2268,8 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
   function renderCard(card: NeedsYouCard, state: NeedsYouCardState): string {
     const status = needsYouCardStatusInfo(card, state.draft)
     const slots = needsYouCardQuestions(card)
-    const hasDownstream = needsYouCardHasDownstreamSource(card)
+    const hasDownstream =
+      needsYouCardHasDownstreamSource(card) && (slots.length <= 1 || Boolean(card.downstreamChatId?.trim()))
     const sourceOpen = state.sourceWords?.open === true
     const sourceLink = hasDownstream
       ? `<button class="tf-ny-source-link" type="button" data-ny-source="${escapeHtml(card.key)}" aria-expanded="${sourceOpen}">${sourceOpen ? '收起来源原话' : '查看来源原话'}</button>`
@@ -2224,8 +2322,14 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
           slots.length > 1
             ? `<p class="tf-ny-decision__question">${escapeHtml(slot.question)}${isMulti ? '<span class="tf-ny-decision__hint">可多选</span>' : ''}</p>`
             : ''
+        const contextText =
+          slots.length > 1 && typeof slot.context === 'string' ? slot.context.trim() : ''
+        const contextHtml = contextText
+          ? `<div class="tf-ny-question-context">${renderMarkdown(contextText)}</div>`
+          : ''
         return `<div class="tf-ny-question-block" data-question-index="${questionIndex}">
           ${subLabel}
+          ${contextHtml}
           ${optionsHtml}
           ${textarea}
         </div>`
@@ -2725,7 +2829,8 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
       limit: number
     } = { chatId: requestChatId, source: 'downstream', limit: NEEDS_YOU_INITIAL_LIMIT }
     if (cardSnapshot.itemNumber != null) request.itemNumber = cardSnapshot.itemNumber
-    if (cardSnapshot.decisionId) request.decisionId = cardSnapshot.decisionId
+    const sourceDecisionIds = cardDecisionIdsOf(cardSnapshot)
+    if (sourceDecisionIds.length === 1) request.decisionId = sourceDecisionIds[0]
     render()
     try {
       const answer = await orca.plugin.request('taskflow.getNeedsYouContext', request)
@@ -2803,6 +2908,33 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     void loadSourceWords(cardKey)
   }
 
+  function sameDecisionIdSet(left: readonly string[], right: readonly string[]): boolean {
+    if (left.length !== right.length) return false
+    return left.every((id) => right.includes(id))
+  }
+
+  function decisionIdBindingLabel(ids: readonly string[]): string {
+    return ids.join('、')
+  }
+
+  function stripDecisionIdsFromCard(card: NeedsYouCard, removedIds: readonly string[]): NeedsYouCard {
+    const remove = new Set(removedIds)
+    const remaining = cardDecisionIdsOf(card).filter((id) => !remove.has(id))
+    const nextQuestions = card.questions.map((question) => {
+      if (!question.decisionId || !remove.has(question.decisionId.trim())) return question
+      const { decisionId: _removedDecisionId, ...rest } = question
+      return rest
+    })
+    const { decisionId: _oldDecisionId, decisionIds: _oldDecisionIds, ...restCard } = card
+    const nextCard: NeedsYouCard = { ...restCard, questions: nextQuestions }
+    if (remaining.length >= 2) nextCard.decisionIds = remaining
+    else if (remaining.length === 1) {
+      nextCard.decisionId = remaining[0]
+      nextCard.decisionIds = [remaining[0]]
+    }
+    return nextCard
+  }
+
   function freshCardForExistingState(
     card: NeedsYouCard,
     freshCards: readonly NeedsYouCard[],
@@ -2818,16 +2950,27 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
         (candidate) => candidate.kind === 'decision' && candidate.decisionId === card.decisionId,
       )
     }
+    if (card.kind !== 'decision') {
+      const cardIds = cardDecisionIdsOf(card)
+      if (cardIds.length > 0) {
+        const byIds = freshCards.find((candidate) => {
+          const candidateIds = cardDecisionIdsOf(candidate)
+          return cardIds.some((id) => candidateIds.includes(id))
+        })
+        if (byIds) return byIds
+      }
+    }
     return undefined
   }
 
   function isSameFreshEntity(candidateFresh: NeedsYouCard, fresh: NeedsYouCard): boolean {
     if (candidateFresh.key === fresh.key) return true
     if (fresh.itemNumber != null) return candidateFresh.itemNumber === fresh.itemNumber
-    if (fresh.decisionId) {
-      return candidateFresh.kind === 'decision' && candidateFresh.decisionId === fresh.decisionId
-    }
-    return false
+    const freshIds = cardDecisionIdsOf(fresh)
+    if (freshIds.length === 0) return false
+    if (fresh.kind === 'decision' && candidateFresh.kind !== 'decision') return false
+    const candidateIds = cardDecisionIdsOf(candidateFresh)
+    return freshIds.some((id) => candidateIds.includes(id))
   }
 
   function refreshMergeStates(
@@ -2840,16 +2983,17 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     const decisionIds = new Set<string>()
     for (const card of [current.card, fresh]) {
       if (card.itemNumber != null) itemNumbers.add(card.itemNumber)
-      if (card.decisionId) decisionIds.add(card.decisionId)
+      for (const id of cardDecisionIdsOf(card)) decisionIds.add(id)
     }
     for (const itemNumber of itemNumbers) keys.add(`item:${itemNumber}`)
     for (const decisionId of decisionIds) keys.add(`dec:${decisionId}`)
+    const freshIds = cardDecisionIdsOf(fresh)
     const candidates = orderedStates().filter(
       (state) =>
         state === current ||
         keys.has(state.card.key) ||
         (state.card.itemNumber != null && itemNumbers.has(state.card.itemNumber)) ||
-        Boolean(state.card.decisionId && decisionIds.has(state.card.decisionId)),
+        cardDecisionIdsOf(state.card).some((id) => decisionIds.has(id)),
     )
     const mergeStates: NeedsYouCardState[] = []
     for (const candidate of candidates) {
@@ -2865,10 +3009,11 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
         if (isSameFreshEntity(candidateFresh, fresh)) mergeStates.push(candidate)
         continue
       }
+      const candidateIds = cardDecisionIdsOf(candidate.card)
       const sharesFreshIdentity =
         candidate.card.key === fresh.key ||
         (fresh.itemNumber != null && candidate.card.itemNumber === fresh.itemNumber) ||
-        Boolean(fresh.decisionId && candidate.card.decisionId === fresh.decisionId)
+        candidateIds.some((id) => freshIds.includes(id))
       if (sharesFreshIdentity) mergeStates.push(candidate)
     }
     if (!mergeStates.includes(current)) mergeStates.unshift(current)
@@ -2968,7 +3113,7 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     const applied = applyBindingChangeToDraft(
       reconciled.draft,
       oldDecisionId,
-      freshSnapshot.decisionId,
+      decisionIdBindingLabel(cardDecisionIdsOf(freshSnapshot)),
       noticeForReconciledState(sibling, reconciled),
     )
     const oldKey = findStateMapKey(sibling) ?? sibling.card.key
@@ -3085,9 +3230,13 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
       }
       if (answer.closed) closed = true
       const freshCards = buildNeedsYouCards(answer)
+      const currentDecisionIds = cardDecisionIdsOf(current.card)
       let fresh = freshCards.find((card) => card.key === cardKey)
-      if (!fresh && current.card.decisionId) {
-        fresh = freshCards.find((card) => card.decisionId === current.card.decisionId)
+      if (!fresh && currentDecisionIds.length > 0) {
+        fresh = freshCards.find((card) => {
+          const cardIds = cardDecisionIdsOf(card)
+          return currentDecisionIds.some((id) => cardIds.includes(id))
+        })
       }
       if (!fresh && current.card.itemNumber != null) {
         fresh = freshCards.find((card) => card.itemNumber === current.card.itemNumber)
@@ -3114,9 +3263,9 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
         if (mergeStateSet.has(state) && state !== activeState) continue
         const stateFresh = state === activeState ? fresh : freshCardForExistingState(state.card, freshCards)
         if (!stateFresh) continue
-        const oldId = (state.card.decisionId ?? '').trim()
-        const newId = (stateFresh.decisionId ?? '').trim()
-        if (oldId !== newId) bindingChanges.set(state, stateFresh)
+        const oldIds = cardDecisionIdsOf(state.card)
+        const newIds = cardDecisionIdsOf(stateFresh)
+        if (!sameDecisionIdSet(oldIds, newIds)) bindingChanges.set(state, stateFresh)
       }
       const changedItemNumbers = new Set<number>()
       for (const [state, stateFresh] of bindingChanges) {
@@ -3133,14 +3282,14 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
         .map((candidate) => sides.get(candidate)!)
       const merged = mergeNeedsYouDrafts(fresh, primarySide, secondarySides)
       const crossGuarded = applyCrossItemNumberMergeGuard(mergeStates, sides, fresh, merged)
-      const activeOldDecisionId = activeState.card.decisionId
+      const activeOldDecisionId = decisionIdBindingLabel(cardDecisionIdsOf(activeState.card))
       let activeDraft = crossGuarded.draft
       let activeNotice = crossGuarded.reconfirmNotice
       if (crossOpenItemMigration && bindingChanges.has(activeState)) {
         const applied = applyBindingChangeToDraft(
           activeDraft,
           activeOldDecisionId,
-          fresh.decisionId,
+          decisionIdBindingLabel(cardDecisionIdsOf(fresh)),
           activeNotice,
         )
         activeDraft = applied.draft
@@ -3180,46 +3329,59 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
       for (const [state, freshSnapshot] of bindingChanges) {
         if (state === activeState || mergeStateSet.has(state)) continue
         if (![...cardStates.values()].includes(state)) continue
-        const oldDecisionId = state.card.decisionId
+        const oldDecisionId = decisionIdBindingLabel(cardDecisionIdsOf(state.card))
         syncIndependentlyPresentSibling(state, freshSnapshot, oldDecisionId)
         invalidateEarlierSiblingRefresh(state, token)
       }
       const freshOwnerByDecisionId = new Map<string, NeedsYouCardState>()
       for (const freshCard of freshCards) {
-        const decisionId = (freshCard.decisionId ?? '').trim()
-        if (!decisionId) continue
-        const owner = orderedStates().find(
-          (state) =>
-            state.card.key === freshCard.key ||
-            (freshCard.itemNumber != null && state.card.itemNumber === freshCard.itemNumber) ||
-            (freshCard.kind === 'decision' &&
-              state.card.kind === 'decision' &&
-              (state.card.decisionId ?? '').trim() === decisionId),
-        )
-        if (owner) freshOwnerByDecisionId.set(decisionId, owner)
+        const freshCardIds = cardDecisionIdsOf(freshCard)
+        if (freshCardIds.length === 0) continue
+        const ordered = orderedStates()
+        const owner =
+          ordered.find((state) => state.card.key === freshCard.key) ??
+          (freshCard.itemNumber != null
+            ? ordered.find((state) => state.card.itemNumber === freshCard.itemNumber)
+            : undefined) ??
+          ordered.find((state) => {
+            const stateIds = cardDecisionIdsOf(state.card)
+            return freshCardIds.some((id) => stateIds.includes(id))
+          })
+        if (!owner) continue
+        for (const decisionId of freshCardIds) freshOwnerByDecisionId.set(decisionId, owner)
       }
       for (const state of orderedStates()) {
-        const decisionId = (state.card.decisionId ?? '').trim()
-        if (!decisionId) continue
-        const owner = freshOwnerByDecisionId.get(decisionId)
-        if (!owner || owner === state) continue
-        if (state.card.itemNumber == null) {
+        const stateIds = cardDecisionIdsOf(state.card)
+        if (stateIds.length === 0) continue
+        const ownedByOther = stateIds.some((id) => {
+          const owner = freshOwnerByDecisionId.get(id)
+          return Boolean(owner && owner !== state)
+        })
+        if (!ownedByOther) continue
+        if (state.card.itemNumber == null && state.card.kind === 'decision') {
           // A pure decision card must never lose its only identity; fold it into the new owner
           // through the normal merge path so drafts, reconfirm flags, and conflict text survive.
+          const owner = stateIds
+            .map((id) => freshOwnerByDecisionId.get(id))
+            .find((candidate): candidate is NeedsYouCardState => Boolean(candidate && candidate !== state))!
           invalidateRefresh(state)
           mergeDuplicateDecisionIntoOwner(state, owner)
           invalidateEarlierSiblingRefresh(owner, token)
           removeStateFromMaps(state)
           continue
         }
+        const removedIds = stateIds.filter((id) => {
+          const owner = freshOwnerByDecisionId.get(id)
+          return Boolean(owner && owner !== state)
+        })
+        if (removedIds.length === 0) continue
         invalidateEarlierSiblingRefresh(state, token)
-        const oldDecisionId = state.card.decisionId
-        const { decisionId: _removedDecisionId, ...cardWithoutDecision } = state.card
-        state.card = cardWithoutDecision as NeedsYouCard
+        const oldDecisionId = decisionIdBindingLabel(stateIds)
+        state.card = stripDecisionIdsFromCard(state.card, removedIds)
         const applied = applyBindingChangeToDraft(
           state.draft,
           oldDecisionId,
-          undefined,
+          decisionIdBindingLabel(cardDecisionIdsOf(state.card)),
           state.reconfirmNotice,
         )
         state.draft = applied.draft
@@ -3286,7 +3448,10 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
         target = targets[conflict.index]
       }
       if (!target && conflict.decisionId) {
-        target = targets.find((state) => state.card.decisionId === conflict.decisionId)
+        const conflictDecisionId = String(conflict.decisionId).trim()
+        if (conflictDecisionId.length > 0) {
+          target = targets.find((state) => cardDecisionIdsOf(state.card).includes(conflictDecisionId))
+        }
       }
       if (!target && conflict.itemNumber != null) {
         target = targets.find((state) => state.card.itemNumber === conflict.itemNumber)

@@ -647,6 +647,7 @@ export function buildDecisionHandoffBody(decision: {
     '```',
     '',
     '请在编排会话内创建标准「待你确认」卡片（不要在下游会话建 needs-you）：',
+    '每条 decisionId 必须单独新建 1 条独立 Item（1 decisionId = 1 Item）；严禁将多条决策合并为多个 --ask 写入已有主 Item。',
     `1. orca bot item add --title '${decision.ask.replace(/'/g, `'\\''`)}' --done-means 'owner 已拍板并回传下游' --status planned --json`,
     `2. orca bot item set <n> --status needs-you --comment '${(decision.context ?? decision.ask).replace(/'/g, `'\\''`).slice(0, 200)}' --ask '${decision.ask.replace(/'/g, `'\\''`)}'${optionArgs}`,
     '3. owner 拍板后调用 MCP 工具 taskflow_answer_decision，传入 decisionId 与 answer，把结果路由回原下游会话。',

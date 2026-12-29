@@ -18,6 +18,8 @@ import type {
   StoredDecision,
 } from '../src/protocol.ts'
 import { OWNER_ANSWER_MARKER, OWNER_ANSWER_PROTOCOL_MARKER } from '../src/protocol.ts'
+import { parseBatchInput } from '../src/answer-service.ts'
+import { decidePromptHook, detectOwnerAnswerPrompt } from '../src/prompt-hook.ts'
 
 type ChatState = {
   bots: RawBot[]
@@ -5221,6 +5223,646 @@ test('T4 mobile send --now is strict and only forwarded when explicitly true', a
     const falseNow = await postJson(port, '/api/chat/chat-root/send', { text: '默认排队', now: false })
     assert.equal(falseNow.status, 200)
     assert.equal(target.agentSendOptions.at(-1), undefined)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#83 /api/chat/:chatId/decision returns multi-decision items with fail-closed decisionId and per-question context', async () => {
+  const base = {
+    sessionId: 'chat-root',
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    status: 'open' as const,
+    createdAt: 1,
+    updatedAt: 1,
+  }
+  const { worker, target, port } = await mountChatRuntime({
+    decisions: [
+      {
+        ...base,
+        decisionId: 'dec-a',
+        ask: '是否灰度？',
+        options: [{ label: '切换' }, { label: '保持（推荐）' }],
+        context: '灰度背景 A',
+      },
+      {
+        ...base,
+        decisionId: 'dec-b',
+        ask: '通知渠道？',
+        options: [{ label: '邮件' }, { label: '短信' }],
+        context: '渠道背景 B',
+        createdAt: 2,
+        updatedAt: 2,
+      },
+      {
+        ...base,
+        decisionId: 'dec-x',
+        ask: '跨源一',
+        options: [{ label: '甲' }, { label: '乙' }],
+        context: '跨源背景 X',
+        createdAt: 3,
+        updatedAt: 3,
+      },
+      {
+        ...base,
+        decisionId: 'dec-y',
+        targetChatId: 'chat-other',
+        ask: '跨源二',
+        options: [{ label: '丙' }, { label: '丁' }],
+        context: '跨源背景 Y',
+        createdAt: 4,
+        updatedAt: 4,
+      },
+    ],
+  })
+  try {
+    target.itemsByBot['bot-orch']!.push(
+      {
+        uid: 'multi-same',
+        number: 5,
+        title: '合并卡',
+        status: 'needs_you',
+        version: 2,
+        chat: { id: 'chat-root' },
+        question: {
+          text: '请确认发布',
+          gist: '汇总背景',
+          decisions: [
+            { question: '是否灰度？', options: [{ label: '切换' }, { label: '保持' }] },
+            { question: '通知渠道？', options: [{ label: '邮件' }, { label: '短信' }] },
+          ],
+        },
+      },
+      {
+        uid: 'multi-cross',
+        number: 6,
+        title: '跨源卡',
+        status: 'needs_you',
+        version: 1,
+        chat: { id: 'chat-root' },
+        question: {
+          text: '请分别确认',
+          gist: '跨源概览',
+          decisions: [
+            { question: '跨源一', options: [{ label: '甲' }, { label: '乙' }] },
+            { question: '跨源二', options: [{ label: '丙' }, { label: '丁' }] },
+          ],
+        },
+      },
+    )
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+
+    const listed = await request(port, '/api/chat/chat-root/decision')
+    assert.equal(listed.status, 200)
+    const body = listed.json() as {
+      items: {
+        number: number
+        decisionId?: string
+        decisionIds?: string[]
+        coreSummary?: string
+        sourceChain?: { role: string; chatId?: string }[]
+        downstreamChatId?: string
+        downstreamBotName?: string
+        question?: { decisions: { decisionId?: string; context?: string }[] }
+      }[]
+      storedDecisions: unknown[]
+    }
+    const same = body.items.find((item) => item.number === 5)!
+    assert.equal(same.decisionId, undefined)
+    assert.deepEqual(same.decisionIds, ['dec-a', 'dec-b'])
+    assert.equal(same.coreSummary, '汇总背景')
+    assert.equal(same.downstreamChatId, 'chat-pm')
+    assert.equal(same.downstreamBotName, 'PM')
+    assert.deepEqual(same.sourceChain?.map((hop) => hop.role), ['originator', 'relay'])
+    assert.equal(same.question?.decisions[0]?.decisionId, 'dec-a')
+    assert.equal(same.question?.decisions[0]?.context, '灰度背景 A')
+    assert.equal(same.question?.decisions[1]?.decisionId, 'dec-b')
+    assert.equal(same.question?.decisions[1]?.context, '渠道背景 B')
+
+    const cross = body.items.find((item) => item.number === 6)!
+    assert.equal(cross.decisionId, undefined)
+    assert.deepEqual(cross.decisionIds, ['dec-x', 'dec-y'])
+    assert.equal(cross.coreSummary, '跨源概览')
+    assert.equal(cross.sourceChain, undefined)
+    assert.equal(cross.downstreamChatId, undefined)
+    assert.equal(cross.downstreamBotName, undefined)
+    assert.equal(cross.question?.decisions[0]?.decisionId, 'dec-x')
+    assert.equal(cross.question?.decisions[1]?.decisionId, 'dec-y')
+    assert.deepEqual(body.storedDecisions, [])
+
+    const submit = await postJson(port, '/api/chat/chat-root/decision', {
+      itemNumber: 5,
+      itemVersion: 2,
+      decisionIds: ['dec-a', 'dec-b'],
+      answers: [
+        { questionIndex: 0, optionIndexes: [0] },
+        { questionIndex: 1, optionIndexes: [1] },
+      ],
+    })
+    assert.equal(submit.status, 200)
+    const submitted = submit.json() as { ok: boolean; decisionId?: string | null; decisionIds?: string[] }
+    assert.equal(submitted.ok, true)
+    assert.equal(submitted.decisionId ?? null, null)
+    assert.deepEqual(submitted.decisionIds, ['dec-a', 'dec-b'])
+    const sent = target.agentSends[0]!.text
+    assert.match(sent, /decisionIds: dec-a,dec-b/)
+    assert.ok(sent.includes('- Q1：是否灰度？ [dec-a]'))
+    assert.ok(sent.includes('- Q2：通知渠道？ [dec-b]'))
+    const payload = JSON.parse(/```json\n(.+)\n```/.exec(sent)![1]!) as {
+      decisionIds: string[]
+      answers: { questionIndex: number; decisionId?: string }[]
+    }
+    assert.deepEqual(payload.decisionIds, ['dec-a', 'dec-b'])
+    assert.equal(payload.answers[0]?.decisionId, 'dec-a')
+    assert.equal(payload.answers[1]?.decisionId, 'dec-b')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#83 single + 2+1 mixed batch submission closes the loop through parseBatchInput, mobile-chat and prompt-hook', async () => {
+  const now = Date.now()
+  const make = (
+    decisionId: string,
+    ask: string,
+    options: { label: string }[],
+    over: Partial<StoredDecision> = {},
+  ): StoredDecision => ({
+    decisionId,
+    sessionId: 'chat-root',
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    ask,
+    options,
+    status: 'open',
+    createdAt: 1,
+    updatedAt: 1,
+    ...over,
+  })
+  const { worker, target, port } = await mountChatRuntime({
+    decisions: [
+      make('dec-single', '单题？', [{ label: '是' }, { label: '否' }], { createdAt: 1, updatedAt: 1 }),
+      make('dec-a', '是否灰度？', [{ label: '切换' }, { label: '保持' }], { createdAt: 2, updatedAt: 2 }),
+      make('dec-b', '通知渠道？', [{ label: '邮件' }, { label: '短信' }], { createdAt: 3, updatedAt: 3 }),
+      make('dec-closed', '已关闭', [{ label: 'X' }], {
+        status: 'resolved',
+        answer: 'X',
+        createdAt: 4,
+        updatedAt: now,
+        resolvedAt: now,
+      }),
+    ],
+  })
+  try {
+    target.itemsByBot['bot-orch']!.push(
+      {
+        uid: 'single-item',
+        number: 4,
+        title: '单题卡',
+        status: 'needs_you',
+        version: 1,
+        chat: { id: 'chat-root' },
+        question: {
+          text: '请确认',
+          decisions: [{ question: '单题？', options: [{ label: '是' }, { label: '否' }] }],
+        },
+      },
+      {
+        uid: 'multi-item',
+        number: 5,
+        title: '合并卡',
+        status: 'needs_you',
+        version: 2,
+        chat: { id: 'chat-root' },
+        question: {
+          text: '请逐题确认',
+          decisions: [
+            { question: '是否灰度？', options: [{ label: '切换' }, { label: '保持' }] },
+            { question: '通知渠道？', options: [{ label: '邮件' }, { label: '短信' }] },
+          ],
+        },
+      },
+    )
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+
+    const payload = {
+      clientRequestId: 'batch-83',
+      entries: [
+        {
+          itemNumber: 4,
+          itemVersion: 1,
+          decisionId: 'dec-single',
+          answers: [{ questionIndex: 0, optionIndexes: [0] }],
+        },
+        {
+          itemNumber: 5,
+          itemVersion: 2,
+          decisionIds: ['dec-a', 'dec-b', 'dec-closed'],
+          answers: [
+            { questionIndex: 0, optionIndexes: [1] },
+            { questionIndex: 1, optionIndexes: [0] },
+          ],
+        },
+      ],
+    }
+    const parsed = parseBatchInput('chat-root', payload)
+    assert.equal(parsed.ok, true)
+    if (parsed.ok) {
+      assert.deepEqual(parsed.value.entries[1]?.decisionIds, ['dec-a', 'dec-b', 'dec-closed'])
+    }
+
+    const response = await postJson(port, '/api/chat/chat-root/decision', payload)
+    assert.equal(response.status, 200)
+    const body = response.json() as { ok: boolean; sent: number; requestId?: string | null }
+    assert.equal(body.ok, true)
+    assert.equal(body.sent, 2)
+    assert.equal(target.agentSends.length, 1)
+    const sent = target.agentSends[0]!.text
+    assert.ok(sent.startsWith(`${OWNER_ANSWER_MARKER}\nbatchCount: 2\nmode: batch\n`))
+    assert.ok(sent.includes('[1/2]\nitemNumber: 4\nitemVersion: 1\ndecisionId: dec-single\n'))
+    assert.ok(sent.includes('[2/2]\nitemNumber: 5\nitemVersion: 2\ndecisionIds: dec-a,dec-b\n'))
+    assert.ok(sent.includes('- Q1：是否灰度？ [dec-a]'))
+    assert.ok(sent.includes('- Q2：通知渠道？ [dec-b]'))
+    assert.ok(sent.includes('已提前关闭（无需重复结算）：dec-closed'))
+    const rendered = JSON.parse(/```json\n(.+)\n```/.exec(sent)![1]!) as {
+      mode: string
+      batchCount: number
+      entries: {
+        decisionId?: string
+        decisionIds?: string[]
+        skippedClosedDecisionIds?: string[]
+        answers: { questionIndex: number; decisionId?: string }[]
+      }[]
+    }
+    assert.equal(rendered.mode, 'batch')
+    assert.equal(rendered.batchCount, 2)
+    assert.equal(rendered.entries[0]?.decisionId, 'dec-single')
+    assert.equal(rendered.entries[0]?.decisionIds, undefined)
+    assert.deepEqual(rendered.entries[1]?.decisionIds, ['dec-a', 'dec-b'])
+    assert.deepEqual(rendered.entries[1]?.skippedClosedDecisionIds, ['dec-closed'])
+    assert.deepEqual(rendered.entries[1]?.answers.map((answer) => answer.decisionId), ['dec-a', 'dec-b'])
+
+    const promptWithoutProtocol = sent.split(OWNER_ANSWER_PROTOCOL_MARKER)[0]!.trimEnd()
+    assert.equal(detectOwnerAnswerPrompt(promptWithoutProtocol), 'batch')
+    const hook = decidePromptHook(
+      { agent: 'pi', terminalId: 'term-test', prompt: promptWithoutProtocol, inputKind: 'driving' },
+      { enabled: true, orchestratorBot: 'Orch', orchestratorChatIds: ['chat-root'], chainChatIds: ['chat-pm'] },
+    )
+    assert.equal(hook.action, 'inject')
+    if (hook.action === 'inject') {
+      assert.equal(hook.kind, 'owner-answer')
+      assert.ok(hook.prompt.includes(OWNER_ANSWER_PROTOCOL_MARKER))
+      assert.match(hook.prompt, /skippedClosedDecisionIds/)
+    }
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R1 multi-decision HTTP validation rejects forged per-answer decisionId, missing subset and incomplete sub-question answers', async () => {
+  const { worker, target, port } = await mountChatRuntime({
+    decisions: [
+      openDecision({ decisionId: 'dec-a', ask: '题A', options: [{ label: 'A1' }, { label: 'A2' }], multi: false }),
+      openDecision({ decisionId: 'dec-b', ask: '题B', options: [{ label: 'B1' }, { label: 'B2' }], multi: false }),
+    ],
+  })
+  try {
+    target.itemsByBot['bot-orch']!.push(
+      needsYouItem({
+        uid: 'multi-r1',
+        number: 5,
+        title: '两题卡',
+        version: 2,
+        chat: { id: 'chat-root' },
+        question: {
+          text: '请逐题确认',
+          decisions: [
+            { question: '题A', options: [{ label: 'A1' }, { label: 'A2' }] },
+            { question: '题B', options: [{ label: 'B1' }, { label: 'B2' }] },
+          ],
+        },
+      }),
+    )
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+
+    const forged = await postJson(port, '/api/chat/chat-root/decision', {
+      itemNumber: 5,
+      itemVersion: 2,
+      decisionIds: ['dec-a', 'dec-b'],
+      answers: [
+        { questionIndex: 0, optionIndexes: [0], decisionId: 'forged' },
+        { questionIndex: 1, optionIndexes: [0], decisionId: 'dec-b' },
+      ],
+    })
+    assert.equal(forged.status, 400)
+    assert.equal((forged.json() as { error: string }).error, 'invalid_answers')
+
+    const wrongSlot = await postJson(port, '/api/chat/chat-root/decision', {
+      itemNumber: 5,
+      itemVersion: 2,
+      decisionIds: ['dec-a', 'dec-b'],
+      answers: [
+        { questionIndex: 0, optionIndexes: [0], decisionId: 'dec-b' },
+        { questionIndex: 1, optionIndexes: [0], decisionId: 'dec-a' },
+      ],
+    })
+    assert.equal(wrongSlot.status, 409)
+    assert.equal((wrongSlot.json() as { error: string }).error, 'decision_mismatch')
+
+    const missingSubset = await postJson(port, '/api/chat/chat-root/decision', {
+      itemNumber: 5,
+      itemVersion: 2,
+      decisionIds: ['dec-a'],
+      answers: [
+        { questionIndex: 0, optionIndexes: [0] },
+        { questionIndex: 1, optionIndexes: [0] },
+      ],
+    })
+    assert.equal(missingSubset.status, 409)
+    assert.equal((missingSubset.json() as { error: string }).error, 'decision_mismatch')
+
+    const incomplete = await postJson(port, '/api/chat/chat-root/decision', {
+      itemNumber: 5,
+      itemVersion: 2,
+      decisionIds: ['dec-a', 'dec-b'],
+      answers: [{ questionIndex: 0, optionIndexes: [0] }],
+    })
+    assert.equal(incomplete.status, 400)
+    const incompleteBody = incomplete.json() as { error: string; message?: string }
+    assert.equal(incompleteBody.error, 'invalid_answers')
+    assert.match(incompleteBody.message ?? '', /请先完成全部待拍板子题再提交/)
+
+    const batchMissing = await postJson(port, '/api/chat/chat-root/decision', {
+      entries: [
+        {
+          itemNumber: 5,
+          itemVersion: 2,
+          decisionIds: ['dec-a'],
+          answers: [
+            { questionIndex: 0, optionIndexes: [0] },
+            { questionIndex: 1, optionIndexes: [0] },
+          ],
+        },
+      ],
+    })
+    assert.equal(batchMissing.status, 409)
+    const batchMissingBody = batchMissing.json() as {
+      error: string
+      conflicts?: { code?: string; message?: string }[]
+    }
+    assert.equal(batchMissingBody.error, 'batch_conflict')
+    assert.equal(batchMissingBody.conflicts?.[0]?.code, 'invalid_entry')
+
+    const batchIncomplete = await postJson(port, '/api/chat/chat-root/decision', {
+      entries: [
+        {
+          itemNumber: 5,
+          itemVersion: 2,
+          decisionIds: ['dec-a', 'dec-b'],
+          answers: [{ questionIndex: 0, optionIndexes: [0] }],
+        },
+      ],
+    })
+    assert.equal(batchIncomplete.status, 409)
+    const batchIncompleteBody = batchIncomplete.json() as {
+      error: string
+      conflicts?: { code?: string; message?: string }[]
+    }
+    assert.equal(batchIncompleteBody.error, 'batch_conflict')
+    assert.equal(batchIncompleteBody.conflicts?.[0]?.code, 'invalid_entry')
+    assert.match(batchIncompleteBody.conflicts?.[0]?.message ?? '', /请先完成全部待拍板子题再提交/)
+    assert.equal(target.agentSends.length, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R2 #83 HTTP pure item-only submit against 3 bound open decisions rejects without decision ids', async () => {
+  const { worker, target, port } = await mountChatRuntime({
+    decisions: [
+      openDecision({ decisionId: 'dec-a', ask: '题A', options: [{ label: 'A1' }, { label: 'A2' }], multi: false, createdAt: 1 }),
+      openDecision({ decisionId: 'dec-b', ask: '题B', options: [{ label: 'B1' }, { label: 'B2' }], multi: false, createdAt: 2 }),
+      openDecision({ decisionId: 'dec-c', ask: '题C', options: [{ label: 'C1' }, { label: 'C2' }], multi: false, createdAt: 3 }),
+    ],
+  })
+  try {
+    target.itemsByBot['bot-orch']!.push(
+      needsYouItem({
+        uid: 'multi-three-http',
+        number: 5,
+        version: 2,
+        title: '三题卡',
+        question: {
+          text: '请逐题确认',
+          decisions: [
+            { question: '题A', options: [{ label: 'A1' }, { label: 'A2' }] },
+            { question: '题B', options: [{ label: 'B1' }, { label: 'B2' }] },
+            { question: '题C', options: [{ label: 'C1' }, { label: 'C2' }] },
+          ],
+        },
+      }),
+    )
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const payload = {
+      itemNumber: 5,
+      itemVersion: 2,
+      answers: [
+        { questionIndex: 0, optionIndexes: [0] },
+        { questionIndex: 1, optionIndexes: [0] },
+        { questionIndex: 2, optionIndexes: [0] },
+      ],
+    }
+    const single = await postJson(port, '/api/chat/chat-root/decision', payload)
+    assert.equal(single.status, 409)
+    const singleBody = single.json() as { error: string; message?: string }
+    assert.equal(singleBody.error, 'decision_mismatch')
+    assert.equal(singleBody.message, '该待确认项绑定多条决策，请刷新后重新提交')
+
+    const batch = await postJson(port, '/api/chat/chat-root/decision', { entries: [payload] })
+    assert.equal(batch.status, 409)
+    const batchBody = batch.json() as {
+      error: string
+      conflicts?: { code?: string; message?: string }[]
+    }
+    assert.equal(batchBody.error, 'batch_conflict')
+    assert.equal(batchBody.conflicts?.[0]?.code, 'invalid_entry')
+    assert.equal(batchBody.conflicts?.[0]?.message, '该待确认项绑定多条决策，请刷新后重新提交')
+    assert.equal(target.agentSends.length, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R2 #83 HTTP same-prompt swap/early-close rejection, single-slot coverage and Pass 2 acceptance', async () => {
+  const identicalOptions = [{ label: '合并' }, { label: '先观察' }]
+  const now = Date.now()
+  const { worker, target, port } = await mountChatRuntime({
+    decisions: [
+      openDecision({ decisionId: 'd-swap-0', ask: '相同子题？', options: identicalOptions, multi: false, createdAt: 1 }),
+      openDecision({ decisionId: 'd-swap-1', ask: '相同子题？', options: identicalOptions, multi: false, createdAt: 2 }),
+      openDecision({
+        decisionId: 'd-closed',
+        ask: '相同子题？',
+        options: identicalOptions,
+        multi: false,
+        status: 'resolved',
+        answer: '合并',
+        createdAt: 3,
+        updatedAt: now,
+        resolvedAt: now,
+      }),
+      openDecision({ decisionId: 'd-open', ask: '相同子题？', options: identicalOptions, multi: false, createdAt: 4 }),
+      openDecision({ decisionId: 'd-pass2', ask: '部署策略？', options: [{ label: '蓝绿' }, { label: '滚动' }], multi: false, createdAt: 5 }),
+      openDecision({ decisionId: 'd-closed-2', ask: '题A？', options: [{ label: 'A1' }, { label: 'A2' }], multi: false, status: 'resolved', answer: 'A1', createdAt: 6, updatedAt: now, resolvedAt: now }),
+      openDecision({ decisionId: 'd-open-2', ask: '题B？', options: [{ label: 'B1' }, { label: 'B2' }], multi: false, createdAt: 7 }),
+    ],
+  })
+  try {
+    target.itemsByBot['bot-orch']!.push(
+      needsYouItem({
+        uid: 'identical-swap',
+        number: 5,
+        version: 2,
+        title: '相同子题卡',
+        question: {
+          text: '请逐题确认',
+          decisions: [
+            { question: '相同子题？', options: identicalOptions },
+            { question: '相同子题？', options: identicalOptions },
+          ],
+        },
+      }),
+      needsYouItem({
+        uid: 'identical-early',
+        number: 6,
+        version: 2,
+        title: '早关相同子题卡',
+        question: {
+          text: '请逐题确认',
+          decisions: [
+            { question: '相同子题？', options: identicalOptions },
+            { question: '相同子题？', options: identicalOptions },
+          ],
+        },
+      }),
+      needsYouItem({
+        uid: 'pass2',
+        number: 7,
+        version: 2,
+        title: 'Pass2 卡',
+        question: {
+          text: '请确认',
+          decisions: [{ question: '部署策略？', options: [{ label: '立即' }, { label: '暂缓' }] }],
+        },
+      }),
+      needsYouItem({
+        uid: 'one-open-slot',
+        number: 8,
+        version: 2,
+        title: '单槽位卡',
+        question: {
+          text: '请逐题确认',
+          decisions: [
+            { question: '题A？', options: [{ label: 'A1' }, { label: 'A2' }] },
+            { question: '题B？', options: [{ label: 'B1' }, { label: 'B2' }] },
+          ],
+        },
+      }),
+    )
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+
+    // P1-3 A: forged swapped per-answer ids on identical prompt/options.
+    const swapPayload = {
+      itemNumber: 5,
+      itemVersion: 2,
+      decisionIds: ['d-swap-0', 'd-swap-1'],
+      answers: [
+        { questionIndex: 0, optionIndexes: [0], decisionId: 'd-swap-1' },
+        { questionIndex: 1, optionIndexes: [1], decisionId: 'd-swap-0' },
+      ],
+    }
+    const swapped = await postJson(port, '/api/chat/chat-root/decision', swapPayload)
+    assert.equal(swapped.status, 409)
+    assert.equal((swapped.json() as { error: string }).error, 'decision_mismatch')
+    const swappedBatch = await postJson(port, '/api/chat/chat-root/decision', { entries: [swapPayload] })
+    assert.equal(swappedBatch.status, 409)
+    const swappedBatchBody = swappedBatch.json() as { error: string; conflicts?: { code?: string }[] }
+    assert.equal(swappedBatchBody.error, 'batch_conflict')
+    assert.equal(swappedBatchBody.conflicts?.[0]?.code, 'invalid_entry')
+
+    // P1-3 B: identical prompt with early-closed decision and no per-answer decisionId must fail closed.
+    const earlyPayload = {
+      itemNumber: 6,
+      itemVersion: 2,
+      decisionIds: ['d-closed', 'd-open'],
+      answers: [{ questionIndex: 1, optionIndexes: [0] }],
+    }
+    const early = await postJson(port, '/api/chat/chat-root/decision', earlyPayload)
+    assert.equal(early.status, 409)
+    const earlyBody = early.json() as { error: string; message?: string }
+    assert.equal(earlyBody.error, 'decision_mismatch')
+    assert.match(earlyBody.message ?? '', /刷新后按最新题目逐题作答/)
+    const earlyBatch = await postJson(port, '/api/chat/chat-root/decision', { entries: [earlyPayload] })
+    assert.equal(earlyBatch.status, 409)
+    const earlyBatchBody = earlyBatch.json() as {
+      error: string
+      conflicts?: { code?: string; message?: string }[]
+    }
+    assert.equal(earlyBatchBody.error, 'batch_conflict')
+    assert.equal(earlyBatchBody.conflicts?.[0]?.code, 'invalid_entry')
+    assert.match(earlyBatchBody.conflicts?.[0]?.message ?? '', /刷新后按最新题目逐题作答/)
+
+    // P1-2: only the closed slot answered while one open bound slot remains.
+    const oneSlotPayload = {
+      itemNumber: 8,
+      itemVersion: 2,
+      decisionIds: ['d-closed-2', 'd-open-2'],
+      answers: [{ questionIndex: 0, optionIndexes: [0] }],
+    }
+    const oneSlot = await postJson(port, '/api/chat/chat-root/decision', oneSlotPayload)
+    assert.equal(oneSlot.status, 400)
+    const oneSlotBody = oneSlot.json() as { error: string; message?: string }
+    assert.equal(oneSlotBody.error, 'invalid_answers')
+    assert.match(oneSlotBody.message ?? '', /请先完成全部待拍板子题再提交/)
+    const oneSlotSingleId = await postJson(port, '/api/chat/chat-root/decision', {
+      itemNumber: 8,
+      itemVersion: 2,
+      decisionId: 'd-open-2',
+      answers: [{ questionIndex: 0, optionIndexes: [0] }],
+    })
+    assert.equal(oneSlotSingleId.status, 400)
+    assert.equal((oneSlotSingleId.json() as { error: string }).error, 'invalid_answers')
+    const oneSlotBatch = await postJson(port, '/api/chat/chat-root/decision', { entries: [oneSlotPayload] })
+    assert.equal(oneSlotBatch.status, 409)
+    const oneSlotBatchBody = oneSlotBatch.json() as { error: string; conflicts?: { code?: string }[] }
+    assert.equal(oneSlotBatchBody.error, 'batch_conflict')
+    assert.equal(oneSlotBatchBody.conflicts?.[0]?.code, 'invalid_entry')
+    assert.equal(target.agentSends.length, 0)
+
+    // P1-4: Pass 2 bound decision (same prompt, different option labels) accepts UI per-answer decisionId.
+    const pass2Payload = {
+      itemNumber: 7,
+      itemVersion: 2,
+      decisionIds: ['d-pass2'],
+      answers: [{ questionIndex: 0, optionIndexes: [0], decisionId: 'd-pass2' }],
+    }
+    const pass2 = await postJson(port, '/api/chat/chat-root/decision', pass2Payload)
+    assert.equal(pass2.status, 200)
+    assert.equal(target.agentSends.length, 1)
+    const pass2Text = target.agentSends[0]!.text
+    assert.match(pass2Text, /decisionId: d-pass2/)
+    assert.equal(pass2Text.includes('Q1：部署策略？ [d-pass2]'), false)
+    const pass2PayloadJson = JSON.parse(/```json\n(.+)\n```/.exec(pass2Text)![1]!) as {
+      decisionId: string
+      answers: { questionIndex: number; optionIndexes: number[]; decisionId?: string }[]
+    }
+    assert.equal(pass2PayloadJson.decisionId, 'd-pass2')
+    assert.deepEqual(pass2PayloadJson.answers, [{ questionIndex: 0, optionIndexes: [0] }])
+
+    const pass2Batch = await postJson(port, '/api/chat/chat-root/decision', { entries: [pass2Payload] })
+    assert.equal(pass2Batch.status, 200)
+    assert.equal(target.agentSends.length, 2)
   } finally {
     await worker.deactivate()
   }

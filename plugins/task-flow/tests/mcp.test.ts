@@ -687,3 +687,21 @@ test('v0.15.0 decision tools route valid calls to wired handlers without sending
     input: { decisionId: 'dec-1', reason: '已被替代', notifyDownstream: false },
   })
 })
+
+test('#83 decision handoff explicitly forbids merging multiple decisions into one existing item', () => {
+  const body = buildDecisionHandoffBody({
+    decisionId: 'dec-merge',
+    sessionId: 'chat-root',
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    ask: '要不要合并',
+    options: [{ label: '合并' }],
+  })
+  assert.ok(
+    body.includes(
+      '每条 decisionId 必须单独新建 1 条独立 Item（1 decisionId = 1 Item）；严禁将多条决策合并为多个 --ask 写入已有主 Item。',
+    ),
+  )
+  assert.match(body, /1 decisionId = 1 Item/)
+  assert.match(body, /严禁将多条决策合并为多个 --ask 写入已有主 Item/)
+})

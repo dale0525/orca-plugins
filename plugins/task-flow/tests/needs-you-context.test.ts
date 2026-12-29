@@ -596,3 +596,273 @@ test('#62 R3 dual itemNumber+decisionId is validated against the one-to-one assi
     await worker.deactivate()
   }
 })
+
+test('#83 needs-you context: multi-decision item is fail-closed per item/top-level with sub-question ids+contexts', async () => {
+  const mk = (
+    decisionId: string,
+    ask: string,
+    context: string,
+    createdAt: number,
+    targetChatId = 'chat-pm',
+  ): StoredDecision => ({
+    decisionId,
+    sessionId: 'chat-root',
+    targetChatId,
+    targetBot: 'PM',
+    ask,
+    options: [{ label: 'A' }, { label: 'B' }],
+    context,
+    status: 'open',
+    createdAt,
+    updatedAt: createdAt,
+  })
+  const { worker, target } = await mountContextWorker([
+    mk('dec-b', '通知渠道？', '渠道背景 B', 2),
+    mk('dec-a', '是否灰度？', '灰度背景 A', 1),
+  ])
+  try {
+    target.itemsByBot['bot-orch']!.push({
+      uid: 'item-multi',
+      number: 5,
+      title: '合并发布',
+      status: 'needs_you',
+      version: 2,
+      chat: { id: 'chat-root' },
+      question: {
+        text: '请确认发布',
+        gist: '汇总背景',
+        decisions: [
+          { question: '是否灰度？', options: [{ label: 'A' }, { label: 'B' }] },
+          { question: '通知渠道？', options: [{ label: 'A' }, { label: 'B' }] },
+        ],
+      },
+    })
+    target.agentReadEntries = [{ kind: 'message', role: 'assistant', text: '下游原话' }]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    target.agentReadCalls.length = 0
+
+    const context = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      itemNumber: 5,
+    })) as {
+      decisionId?: string
+      question: {
+        decisions: { question: string; decisionId?: string; context?: string }[]
+      }
+      items: {
+        itemNumber: number
+        decisionId?: string
+        decisionIds?: string[]
+        coreSummary?: string
+        sourceChain?: { role: string; chatId?: string }[]
+        downstreamChatId?: string
+        downstreamBotName?: string
+        question?: { decisions: { question: string; decisionId?: string; context?: string }[] }
+      }[]
+      explanation: {
+        coreSummary?: string
+        fallbackContext?: string
+        sourceChain?: { role: string; chatId?: string }[]
+      }
+      storedDecisions?: unknown[]
+    }
+    assert.equal(context.decisionId, undefined, 'no explicit decision targets a merged item: fail closed')
+    const item = context.items.find((entry) => entry.itemNumber === 5)!
+    assert.equal(item.decisionId, undefined)
+    assert.deepEqual(item.decisionIds, ['dec-a', 'dec-b'])
+    assert.equal(item.coreSummary, '汇总背景', 'core summary keeps only the distinct gist, never one sub-context')
+    assert.equal(item.downstreamChatId, 'chat-pm')
+    assert.equal(item.downstreamBotName, 'PM')
+    assert.deepEqual(item.sourceChain?.map((hop) => hop.role), ['originator', 'relay'])
+    assert.equal(item.question?.decisions[0]?.decisionId, 'dec-a')
+    assert.equal(item.question?.decisions[0]?.context, '灰度背景 A')
+    assert.equal(item.question?.decisions[1]?.decisionId, 'dec-b')
+    assert.equal(item.question?.decisions[1]?.context, '渠道背景 B')
+    assert.equal(context.question.decisions[0]?.decisionId, 'dec-a')
+    assert.equal(context.question.decisions[0]?.context, '灰度背景 A')
+    assert.equal(context.question.decisions[1]?.decisionId, 'dec-b')
+    assert.equal(context.question.decisions[1]?.context, '渠道背景 B')
+    assert.equal(context.explanation.coreSummary, '汇总背景')
+    assert.equal(context.explanation.fallbackContext, undefined)
+    assert.deepEqual(context.explanation.sourceChain?.map((hop) => hop.role), ['originator', 'relay'])
+    assert.deepEqual(context.storedDecisions, [])
+
+    const downstream = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      itemNumber: 5,
+      source: 'downstream',
+    })) as { explanation: { sourceChatId: string; entries: { markdown: string }[] } }
+    assert.equal(downstream.explanation.sourceChatId, 'chat-pm', 'same-source multi decisions still read the downstream words')
+    assert.deepEqual(downstream.explanation.entries.map((entry) => entry.markdown), ['下游原话'])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#83 needs-you context: cross-source multi decisions omit card-level source fields and equal gists are dropped', async () => {
+  const mk = (
+    decisionId: string,
+    ask: string,
+    targetChatId: string,
+    createdAt: number,
+  ): StoredDecision => ({
+    decisionId,
+    sessionId: 'chat-root',
+    targetChatId,
+    targetBot: 'PM',
+    ask,
+    options: [{ label: 'A' }, { label: 'B' }],
+    context: `context-${decisionId}`,
+    status: 'open',
+    createdAt,
+    updatedAt: createdAt,
+  })
+  const { worker, target } = await mountContextWorker([
+    mk('d-x', '问题X', 'chat-pm', 1),
+    mk('d-y', '问题Y', 'chat-other', 2),
+    mk('d-8a', '问题八A', 'chat-pm', 3),
+    mk('d-8b', '问题八B', 'chat-pm', 4),
+  ])
+  try {
+    target.itemsByBot['bot-orch']!.push(
+      {
+        uid: 'item-cross',
+        number: 7,
+        title: '跨源合并',
+        status: 'needs_you',
+        version: 1,
+        chat: { id: 'chat-root' },
+        question: {
+          text: '请确认',
+          gist: '跨源背景',
+          decisions: [
+            { question: '问题X', options: [{ label: 'A' }, { label: 'B' }] },
+            { question: '问题Y', options: [{ label: 'A' }, { label: 'B' }] },
+          ],
+        },
+      },
+      {
+        uid: 'item-same-gist',
+        number: 8,
+        title: '同源标题',
+        status: 'needs_you',
+        version: 1,
+        chat: { id: 'chat-root' },
+        question: {
+          text: '请确认',
+          gist: '同源标题',
+          decisions: [
+            { question: '问题八A', options: [{ label: 'A' }, { label: 'B' }] },
+            { question: '问题八B', options: [{ label: 'A' }, { label: 'B' }] },
+          ],
+        },
+      },
+    )
+    target.agentReadEntries = [{ kind: 'message', role: 'assistant', text: '铺垫' }]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+
+    const cross = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      itemNumber: 7,
+    })) as {
+      items: {
+        itemNumber: number
+        decisionId?: string
+        decisionIds?: string[]
+        coreSummary?: string
+        sourceChain?: unknown
+        downstreamChatId?: string
+        downstreamBotName?: string
+      }[]
+      explanation: { sourceChain?: unknown; fallbackContext?: string }
+      downstreamChatId?: string
+      downstreamBotName?: string
+    }
+    const crossItem = cross.items.find((entry) => entry.itemNumber === 7)!
+    assert.deepEqual(crossItem.decisionIds, ['d-x', 'd-y'])
+    assert.equal(crossItem.decisionId, undefined)
+    assert.equal(crossItem.coreSummary, '跨源背景')
+    assert.equal(crossItem.sourceChain, undefined)
+    assert.equal(crossItem.downstreamChatId, undefined)
+    assert.equal(crossItem.downstreamBotName, undefined)
+    assert.equal(cross.explanation.sourceChain, undefined)
+    assert.equal(cross.explanation.fallbackContext, undefined)
+    assert.equal(cross.downstreamChatId, undefined)
+    assert.equal(cross.downstreamBotName, undefined)
+    assert.equal(crossItem.decisionId === 'd-x' || crossItem.decisionId === 'd-y', false)
+
+    const sameGist = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      itemNumber: 8,
+    })) as {
+      items: { itemNumber: number; coreSummary?: string; decisionIds?: string[]; downstreamChatId?: string }[]
+    }
+    const item8 = sameGist.items.find((entry) => entry.itemNumber === 8)!
+    assert.deepEqual(item8.decisionIds, ['d-8a', 'd-8b'])
+    assert.equal(item8.coreSummary, undefined, 'a gist equal to the title is not surfaced as summary')
+    assert.equal(item8.downstreamChatId, 'chat-pm')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#83 dual itemNumber+decisionId uses the multi-decision assignment while single-resolution still works', async () => {
+  const mk = (decisionId: string, ask: string, createdAt: number): StoredDecision => ({
+    decisionId,
+    sessionId: 'chat-root',
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    ask,
+    options: [{ label: 'A' }, { label: 'B' }],
+    status: 'open',
+    createdAt,
+    updatedAt: createdAt,
+  })
+  const { worker, target } = await mountContextWorker([
+    mk('dec-one', '问题一', 1),
+    mk('dec-two', '问题二', 2),
+    mk('dec-extra', '问题三', 3),
+  ])
+  try {
+    target.itemsByBot['bot-orch']!.push({
+      uid: 'item-dual',
+      number: 9,
+      title: '双题卡',
+      status: 'needs_you',
+      version: 1,
+      chat: { id: 'chat-root' },
+      question: {
+        text: '请确认',
+        decisions: [
+          { question: '问题一', options: [{ label: 'A' }, { label: 'B' }] },
+          { question: '问题二', options: [{ label: 'A' }, { label: 'B' }] },
+        ],
+      },
+    })
+    target.agentReadEntries = [{ kind: 'message', role: 'assistant', text: '铺垫' }]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+
+    const explicit = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      itemNumber: 9,
+      decisionId: 'dec-two',
+    })) as { itemNumber?: number; decisionId?: string; explanation: { fallbackContext?: string } }
+    assert.equal(explicit.itemNumber, 9)
+    assert.equal(explicit.decisionId, 'dec-two')
+    assert.equal(explicit.explanation.fallbackContext, undefined)
+
+    let rejected = false
+    try {
+      await worker.request('taskflow.getNeedsYouContext', {
+        chatId: 'chat-root',
+        itemNumber: 9,
+        decisionId: 'dec-extra',
+      })
+    } catch {
+      rejected = true
+    }
+    assert.equal(rejected, true, 'a decision bound to another item is still rejected')
+  } finally {
+    await worker.deactivate()
+  }
+})

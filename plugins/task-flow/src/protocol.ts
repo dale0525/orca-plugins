@@ -1446,6 +1446,12 @@ export type NeedsYouContextResponse = {
     itemNumber?: number
     itemVersion?: number
     decisionId?: string
+    /**
+     * Every matched decision id in stable sub-question order (populated only when >= 1 hit). One hit
+     * keeps `decisionId` and `decisionIds: [id]`; >= 2 hits set `decisionIds` and leave
+     * `decisionId` undefined so old single-field callers fail closed instead of closing one decision.
+     */
+    decisionIds?: string[]
     title: string
     ask: string
     /** Live item status at fetch time (e.g. `needs_you` / `in_progress`). */
@@ -1505,10 +1511,12 @@ export type AnswerNeedsYouRequest = {
   itemNumber?: number
   itemVersion?: number
   decisionId?: string
+  /** All bound decision ids for a merged multi-decision item, submitted together. */
+  decisionIds?: string[]
   clientRequestId?: string
   /** Optional immediate interrupt (`--now`); omitted/false keeps the default queue behavior. */
   now?: boolean
-  answers: { questionIndex: number; optionIndexes: number[]; text?: string }[]
+  answers: { questionIndex: number; optionIndexes: number[]; text?: string; decisionId?: string }[]
 }
 
 export type AnswerNeedsYouResponse = {
@@ -1523,8 +1531,10 @@ export type NeedsYouBatchEntry = {
   itemNumber?: number
   itemVersion?: number
   decisionId?: string
+  /** All bound decision ids for a merged multi-decision item, submitted together. */
+  decisionIds?: string[]
   /** Per-question independent answers; `optionIndexes: []` + non-empty `text` is a valid free-text answer. */
-  answers: { questionIndex: number; optionIndexes: number[]; text?: string }[]
+  answers: { questionIndex: number; optionIndexes: number[]; text?: string; decisionId?: string }[]
 }
 
 /**
@@ -1841,6 +1851,10 @@ export type MobileDecisionQuestion = {
   question: string
   options: MobileDecisionOption[]
   multi?: boolean
+  /** The decision id bound to this exact sub-question. */
+  decisionId?: string
+  /** This sub-question's own decision context summary, decoupled from the item's `coreSummary`. */
+  context?: string
 }
 
 export type MobileDecisionItemQuestion = {
@@ -1858,6 +1872,12 @@ export type MobileDecisionItem = {
   question: MobileDecisionItemQuestion | null
   /** Matched open decision id, so the card submits it as-is. */
   decisionId?: string
+  /**
+   * Every matched decision id in stable sub-question order (populated only when >= 1 hit). One hit
+   * keeps `decisionId` and `decisionIds: [id]`; >= 2 hits set `decisionIds` and leave
+   * `decisionId` undefined so old single-field callers fail closed instead of closing one decision.
+   */
+  decisionIds?: string[]
   /** Matched open-decision context, else the item question gist. */
   coreSummary?: string
   /** Downstream originator → relay chain this decision came from. */
@@ -1885,7 +1905,7 @@ export const OWNER_ANSWER_MARKER = '[task-flow:owner-answer]'
 /** The idempotency marker of the protocol block appended to owner-answer messages. */
 export const OWNER_ANSWER_PROTOCOL_MARKER = '[task-flow:owner-answer-protocol:v1]'
 /** The plugin release version used for static asset version substitution. */
-export const TASK_FLOW_VERSION = '0.16.0'
+export const TASK_FLOW_VERSION = '0.16.1'
 
 export const PROTOCOL_MARKER = '[task-flow-protocol:v1]'
 export const CLEANUP_MARKER = '[task-flow:cleanup]'

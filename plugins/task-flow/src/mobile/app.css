@@ -1954,6 +1954,21 @@ html.dark .tf-avatar--tone-7 { background: #103a45; color: #14b8a6; }
   color: var(--tf-text-secondary);
 }
 
+.decision-question-context {
+  margin: 0;
+  min-width: 0;
+  max-width: 100%;
+  padding: 6px 9px;
+  border-left: 2px solid var(--tf-decision-border);
+  border-radius: 4px;
+  background: var(--tf-surface-raised);
+  color: var(--tf-text-secondary);
+  font-size: 12px;
+  line-height: 17px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 .decision-options {
   display: flex;
   flex-direction: column;

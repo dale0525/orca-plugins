@@ -6,6 +6,7 @@ import {
   buildNeedsYouBatchEntries,
   buildNeedsYouCards,
   buildStrictNeedsYouBatch,
+  cardDecisionIdsOf,
   emptyNeedsYouDraft,
   isStaleNeedsYouContextError,
   mountNeedsYouDrawer,
@@ -3399,4 +3400,478 @@ test('buildStrictNeedsYouBatch rejects identity-less orphan cards as a final def
   assert.ok(plan)
   assert.equal(plan.entries.length, 1)
   assert.equal(plan.entries[0]?.itemNumber, 405)
+})
+
+/* ------------------------------------------------------------------ v0.16.1 multi-decision (#83) */
+
+test('multi-decision full coverage absorbs stored decisions and renders each sub-question context', async () => {
+  const prevDocument = (globalThis as { document?: unknown }).document
+  const prevOrca = (globalThis as { orca?: unknown }).orca
+  const harness = makeFakeRoot()
+  const fullContext = context({
+    chatId: 'chat-ny-multi-full',
+    items: [
+      item(1002, {
+        itemVersion: 3,
+        decisionId: undefined,
+        decisionIds: ['D1', 'D2', 'D3'],
+        title: '三题合并决策',
+        ask: '请逐题确认三项决定',
+        question: {
+          text: '请逐题确认三项决定',
+          decisions: [
+            {
+              question: '第一题：导出排序？',
+              options: [{ label: '统一按更新时间倒序', recommended: true }, { label: '仅新建视图生效' }],
+              multi: false,
+              decisionId: 'D1',
+              context: '第一题背景：所有视图导出排序需统一。',
+            },
+            {
+              question: '第二题：发布缓存清理？',
+              options: [{ label: '自动清理旧键' }, { label: '保留双写过渡' }],
+              multi: false,
+              decisionId: 'D2',
+              context: '第二题背景：<script>alert(1)</script> 旧键需确认处理方式。',
+            },
+            {
+              question: '第三题：桌面审阅能力？',
+              options: [{ label: '逐题背景说明', recommended: true }, { label: '只显示题目' }],
+              multi: true,
+              decisionId: 'D3',
+              context: '第三题背景：紧凑布局里逐题展示背景与答案。',
+            },
+          ],
+          imageCount: 0,
+        },
+        coreSummary: undefined,
+      }),
+    ],
+    storedDecisions: [
+      { decisionId: 'D1', ask: '不应重复 D1？', options: [], multi: false, context: '不应出现', status: 'open' },
+      { decisionId: 'D2', ask: '不应重复 D2？', options: [], multi: false, context: '不应出现', status: 'open' },
+      { decisionId: 'D3', ask: '不应重复 D3？', options: [], multi: false, context: '不应出现', status: 'open' },
+    ],
+  })
+  const cards = buildNeedsYouCards(fullContext)
+  assert.equal(cards.length, 1)
+  assert.equal(cards[0]?.key, 'item:1002')
+  assert.equal(cards[0]?.decisionId, undefined)
+  assert.deepEqual(cards[0]?.decisionIds, ['D1', 'D2', 'D3'])
+  assert.deepEqual(cardDecisionIdsOf(cards[0]!), ['D1', 'D2', 'D3'])
+  assert.equal(cards[0]?.summary, '')
+  assert.deepEqual(cards[0]?.questions.map((slot) => slot.context), [
+    '第一题背景：所有视图导出排序需统一。',
+    '第二题背景：<script>alert(1)</script> 旧键需确认处理方式。',
+    '第三题背景：紧凑布局里逐题展示背景与答案。',
+  ])
+  ;(globalThis as { orca?: unknown }).orca = {
+    plugin: {
+      request: async (name: string) => {
+        if (name === 'taskflow.getNeedsYouContext') return fullContext
+        return { ok: true }
+      },
+    },
+  }
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {})
+    drawer.open({ chatId: 'chat-ny-multi-full' })
+    await tick()
+    const html = harness.getHtml()
+    assert.match(html, /1 项/)
+    assert.match(html, /data-ny-progress>0 \/ 1/)
+    assert.equal((html.match(/data-card-key="item:1002"/g) ?? []).length, 1)
+    assert.doesNotMatch(html, /data-card-key="dec:D1"/)
+    assert.doesNotMatch(html, /tf-ny-summary/)
+    assert.equal((html.match(/class="tf-ny-question-context"/g) ?? []).length, 3)
+    assert.match(html, /第一题背景：所有视图导出排序需统一。/)
+    assert.match(html, /第二题背景：/)
+    assert.match(html, /第三题背景：紧凑布局里逐题展示背景与答案。/)
+    assert.doesNotMatch(html, /<script>alert\(1\)<\/script>/)
+    assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/)
+    assert.doesNotMatch(html, /不应出现/)
+    assert.doesNotMatch(html, /data-ny-source=/)
+    assert.doesNotMatch(html, /tf-ny-option is-selected/)
+    assert.match(html, /<button class="tf-ny-submit"[^>]*disabled/)
+    drawer.close()
+  } finally {
+    ;(globalThis as { document?: unknown }).document = prevDocument
+    ;(globalThis as { orca?: unknown }).orca = prevOrca
+  }
+})
+
+test('mixed 2+1 submits decisionIds with per-answer decisionId and maps conflicts by bound decisionId', async () => {
+  const prevDocument = (globalThis as { document?: unknown }).document
+  const prevOrca = (globalThis as { orca?: unknown }).orca
+  const harness = makeFakeRoot()
+  const calls: { name: string; input: Record<string, unknown> }[] = []
+  let batchMode: 'conflict' | 'ok' = 'conflict'
+  const mixedContext = context({
+    chatId: 'chat-ny-multi-mixed',
+    items: [
+      item(1003, {
+        itemVersion: 2,
+        decisionId: undefined,
+        decisionIds: ['D1', 'D2'],
+        title: '两项合并 + 一项独立',
+        ask: '请分别确认合并的两项决定与独立事项 D3',
+        question: {
+          text: '请分别确认合并的两项决定与独立事项 D3',
+          decisions: [
+            {
+              question: '第一题：默认主题？',
+              options: [{ label: '跟随系统', recommended: true }, { label: '固定暗色' }],
+              multi: false,
+              decisionId: 'D1',
+              context: '第一题背景：桌面与手机端统一跟随系统。',
+            },
+            {
+              question: '第二题：手机端逐题背景？',
+              options: [{ label: '同步展示', recommended: true }, { label: '仅整卡摘要' }],
+              multi: false,
+              decisionId: 'D2',
+              context: '第二题背景：手机端也需逐题展示自身背景。',
+            },
+          ],
+          imageCount: 0,
+        },
+        coreSummary: '整卡背景：两项合并并附带独立事项。',
+      }),
+    ],
+    storedDecisions: [
+      {
+        decisionId: 'D3',
+        ask: '独立事项：归档日志是否启用 gzip 压缩？',
+        options: [{ label: '启用 gzip 压缩', recommended: true }, { label: '保持原始日志' }],
+        multi: false,
+        context: '独立事项背景：磁盘占用接近阈值。',
+        status: 'open',
+      },
+    ],
+  })
+  ;(globalThis as { orca?: unknown }).orca = {
+    plugin: {
+      request: async (name: string, input: Record<string, unknown>) => {
+        calls.push({ name, input })
+        if (name === 'taskflow.getNeedsYouContext') return mixedContext
+        if (name === 'taskflow.answerNeedsYouBatch') {
+          if (batchMode === 'conflict') {
+            return {
+              ok: false,
+              conflict: 'batch_conflict',
+              conflicts: [
+                {
+                  index: 0,
+                  decisionId: 'D2',
+                  code: 'item_changed',
+                  message: '该拍板项版本已变化，请刷新后重试',
+                },
+              ],
+              error: '部分拍板项已变化，请刷新后重试',
+            }
+          }
+          return { ok: true, sent: (input.entries as unknown[]).length }
+        }
+        return { ok: true }
+      },
+    },
+  }
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {})
+    drawer.open({ chatId: 'chat-ny-multi-mixed' })
+    await tick()
+    let html = harness.getHtml()
+    assert.match(html, /2 项/)
+    assert.match(html, /data-ny-progress>0 \/ 2/)
+    assert.match(html, /data-card-key="item:1003"/)
+    assert.match(html, /data-card-key="dec:D3"/)
+    assert.match(html, /第一题背景：桌面与手机端统一跟随系统。/)
+    assert.match(html, /第二题背景：手机端也需逐题展示自身背景。/)
+    assert.match(html, /独立事项背景：磁盘占用接近阈值。/)
+    assert.equal((html.match(/class="tf-ny-question-context"/g) ?? []).length, 2)
+    assert.equal((html.match(/tf-ny-option is-selected/g) ?? []).length, 0)
+
+    harness.handlers.click!({ target: actionTarget({ cardKey: 'item:1003', nyOption: 'item:1003|0:0' }) })
+    harness.handlers.click!({ target: actionTarget({ cardKey: 'item:1003', nyOption: 'item:1003|1:0' }) })
+    harness.handlers.click!({ target: actionTarget({ cardKey: 'dec:D3', nyOption: 'dec:D3|0:0' }) })
+    html = harness.getHtml()
+    assert.match(html, /data-ny-progress>2 \/ 2/)
+    harness.handlers.click!({ target: actionTarget({ ny: 'submit' }) })
+    await tick()
+    html = harness.getHtml()
+    const itemCard = cardMarkupForTest(html, 'item:1003')
+    const decisionCard = cardMarkupForTest(html, 'dec:D3')
+    assert.match(itemCard, /tf-ny-card-conflict/)
+    assert.doesNotMatch(decisionCard, /tf-ny-card-conflict/)
+
+    batchMode = 'ok'
+    harness.handlers.click!({ target: actionTarget({ ny: 'submit' }) })
+    await tick()
+    const batchCalls = calls.filter((call) => call.name === 'taskflow.answerNeedsYouBatch')
+    assert.equal(batchCalls.length, 2)
+    const entries = batchCalls[1]!.input.entries as Record<string, unknown>[]
+    assert.equal(entries.length, 2)
+    const itemEntry = entries.find((entry) => entry.itemNumber === 1003)!
+    const decisionEntry = entries.find((entry) => entry.decisionId === 'D3')!
+    assert.equal('decisionId' in itemEntry, false)
+    assert.deepEqual(itemEntry, {
+      itemNumber: 1003,
+      itemVersion: 2,
+      decisionIds: ['D1', 'D2'],
+      answers: [
+        { questionIndex: 0, optionIndexes: [0], decisionId: 'D1' },
+        { questionIndex: 1, optionIndexes: [0], decisionId: 'D2' },
+      ],
+    })
+    assert.deepEqual(decisionEntry, {
+      decisionId: 'D3',
+      answers: [{ questionIndex: 0, optionIndexes: [0] }],
+    })
+    assert.equal(drawer.isOpen(), false)
+    drawer.close()
+  } finally {
+    ;(globalThis as { document?: unknown }).document = prevDocument
+    ;(globalThis as { orca?: unknown }).orca = prevOrca
+  }
+})
+
+test('single-decision card keeps legacy summary placement and minimal batch shape', async () => {
+  const prevDocument = (globalThis as { document?: unknown }).document
+  const prevOrca = (globalThis as { orca?: unknown }).orca
+  const harness = makeFakeRoot()
+  const calls: { name: string; input: Record<string, unknown> }[] = []
+  const singleContext = context({
+    chatId: 'chat-ny-single',
+    items: [
+      item(405, {
+        itemVersion: 1,
+        decisionId: 'dec-405',
+        question: {
+          text: '选择落地策略？',
+          decisions: [
+            {
+              question: '选择落地策略？',
+              options: [{ label: '方案 A', recommended: true }, { label: '方案 B' }],
+              multi: false,
+              decisionId: 'dec-405',
+              context: '子题背景不应作为逐题块重复展示。',
+            },
+          ],
+          imageCount: 0,
+        },
+        coreSummary: '整卡背景说明：沿用现有摘要位置。',
+      }),
+    ],
+    storedDecisions: [],
+  })
+  ;(globalThis as { orca?: unknown }).orca = {
+    plugin: {
+      request: async (name: string, input: Record<string, unknown>) => {
+        calls.push({ name, input })
+        if (name === 'taskflow.getNeedsYouContext') return singleContext
+        if (name === 'taskflow.answerNeedsYouBatch') {
+          return { ok: true, sent: (input.entries as unknown[]).length }
+        }
+        return { ok: true }
+      },
+    },
+  }
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {})
+    drawer.open({ chatId: 'chat-ny-single' })
+    await tick()
+    let html = harness.getHtml()
+    assert.match(html, /1 项/)
+    assert.match(html, /tf-ny-summary__body/)
+    assert.match(html, /整卡背景说明：沿用现有摘要位置。/)
+    assert.equal((html.match(/class="tf-ny-question-context"/g) ?? []).length, 0)
+    assert.doesNotMatch(html, /子题背景不应作为逐题块重复展示。/)
+    assert.doesNotMatch(html, /tf-ny-option is-selected/)
+    assert.match(html, /<button class="tf-ny-submit"[^>]*disabled/)
+    harness.handlers.click!({ target: actionTarget({ cardKey: 'item:405', nyOption: 'item:405|0:0' }) })
+    harness.handlers.click!({ target: actionTarget({ ny: 'submit' }) })
+    await tick()
+    const batch = calls.filter((call) => call.name === 'taskflow.answerNeedsYouBatch').slice(-1)[0]!
+    const entries = batch.input.entries as Record<string, unknown>[]
+    assert.equal(entries.length, 1)
+    assert.deepEqual(entries[0], {
+      itemNumber: 405,
+      itemVersion: 1,
+      decisionId: 'dec-405',
+      answers: [{ questionIndex: 0, optionIndexes: [0] }],
+    })
+    assert.equal('decisionIds' in entries[0]!, false)
+    assert.equal(drawer.isOpen(), false)
+    drawer.close()
+  } finally {
+    ;(globalThis as { document?: unknown }).document = prevDocument
+    ;(globalThis as { orca?: unknown }).orca = prevOrca
+  }
+})
+
+test('refresh matches a multi-decision card without single decisionId by its id set and keeps drafts', async () => {
+  const prevDocument = (globalThis as { document?: unknown }).document
+  const prevOrca = (globalThis as { orca?: unknown }).orca
+  const harness = makeFakeRoot()
+  const calls: { name: string; input: Record<string, unknown> }[] = []
+  const questionPayload = {
+    text: '请分别确认两项决定',
+    decisions: [
+      {
+        question: '第一题：导出排序？',
+        options: [{ label: '统一按更新时间倒序', recommended: true }, { label: '仅新建视图生效' }],
+        multi: false,
+        decisionId: 'D1',
+        context: '第一题背景：导出排序统一。',
+      },
+      {
+        question: '第二题：缓存清理？',
+        options: [{ label: '自动清理旧键', recommended: true }, { label: '保留双写过渡' }],
+        multi: false,
+        decisionId: 'D2',
+        context: '第二题背景：旧缓存键处理。',
+      },
+    ],
+    imageCount: 0,
+  }
+  let returnContext = context({
+    chatId: 'chat-ny-multi-refresh',
+    items: [
+      item(1002, {
+        itemNumber: undefined,
+        itemVersion: 1,
+        decisionId: undefined,
+        decisionIds: ['D1', 'D2'],
+        title: '多决策刷新匹配',
+        ask: '请分别确认两项决定',
+        question: questionPayload,
+        coreSummary: undefined,
+      }),
+    ],
+    storedDecisions: [],
+  })
+  ;(globalThis as { orca?: unknown }).orca = {
+    plugin: {
+      request: async (name: string, input: Record<string, unknown>) => {
+        calls.push({ name, input })
+        if (name === 'taskflow.getNeedsYouContext') return returnContext
+        if (name === 'taskflow.answerNeedsYouBatch') {
+          return { ok: true, sent: (input.entries as unknown[]).length }
+        }
+        return { ok: true }
+      },
+    },
+  }
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {})
+    drawer.open({ chatId: 'chat-ny-multi-refresh' })
+    await tick()
+    assert.match(harness.getHtml(), /data-card-key="item:D1"/)
+    harness.handlers.input!({ target: inputTarget('item:D1', 0, '第一题草稿') })
+    harness.handlers.input!({ target: inputTarget('item:D1', 1, '第二题草稿') })
+    returnContext = context({
+      chatId: 'chat-ny-multi-refresh',
+      items: [
+        item(1002, {
+          itemVersion: 2,
+          decisionId: undefined,
+          decisionIds: ['D1', 'D2'],
+          title: '多决策刷新匹配',
+          ask: '请分别确认两项决定',
+          question: questionPayload,
+          coreSummary: undefined,
+        }),
+      ],
+      storedDecisions: [],
+    })
+    harness.handlers.click!({ target: actionTarget({ nyRefreshCard: 'item:D1' }) })
+    await tick()
+    const html = harness.getHtml()
+    assert.equal((html.match(/data-card-key="item:1002"/g) ?? []).length, 1)
+    assert.doesNotMatch(html, /data-card-key="item:D1"/)
+    assert.match(html, />第一题草稿<\/textarea>/)
+    assert.match(html, />第二题草稿<\/textarea>/)
+    assert.doesNotMatch(html, /tf-ny-pill--reconfirm/)
+    assert.match(html, /data-ny-progress>1 \/ 1/)
+    harness.handlers.click!({ target: actionTarget({ ny: 'submit' }) })
+    await tick()
+    const batch = calls.filter((call) => call.name === 'taskflow.answerNeedsYouBatch').slice(-1)[0]!
+    const entries = batch.input.entries as Record<string, unknown>[]
+    assert.equal(entries.length, 1)
+    assert.deepEqual(entries[0], {
+      itemNumber: 1002,
+      itemVersion: 2,
+      decisionIds: ['D1', 'D2'],
+      answers: [
+        { questionIndex: 0, optionIndexes: [], text: '第一题草稿', decisionId: 'D1' },
+        { questionIndex: 1, optionIndexes: [], text: '第二题草稿', decisionId: 'D2' },
+      ],
+    })
+    assert.equal('decisionId' in entries[0]!, false)
+    assert.equal(drawer.isOpen(), false)
+    drawer.close()
+  } finally {
+    ;(globalThis as { document?: unknown }).document = prevDocument
+    ;(globalThis as { orca?: unknown }).orca = prevOrca
+  }
+})
+
+test('R1 P2-3: multi-decision drawer card summary filters raw gist and coreSummary matching sub-questions', async () => {
+  const prevDocument = (globalThis as { document?: unknown }).document
+  const prevOrca = (globalThis as { orca?: unknown }).orca
+  const harness = makeFakeRoot()
+  const ctx = context({
+    chatId: 'chat-ny-multi-summary',
+    items: [
+      item(406, {
+        decisionId: undefined,
+        decisionIds: ['D1', 'D2'],
+        title: '多决策摘要过滤',
+        ask: '请逐题确认',
+        coreSummary: '第二题背景',
+        question: {
+          text: '请逐题确认',
+          gist: '第一题：导出排序？',
+          imageCount: 0,
+          decisions: [
+            {
+              question: '第一题：导出排序？',
+              options: [{ label: '统一按更新时间倒序', recommended: true }, { label: '仅新建视图生效' }],
+              multi: false,
+              decisionId: 'D1',
+              context: '第一题背景',
+            },
+            {
+              question: '第二题：缓存清理？',
+              options: [{ label: '自动清理旧键', recommended: true }, { label: '保留双写过渡' }],
+              multi: false,
+              decisionId: 'D2',
+              context: '第二题背景',
+            },
+          ],
+        },
+      }),
+    ],
+    storedDecisions: [],
+  })
+  ;(globalThis as { orca?: unknown }).orca = {
+    plugin: {
+      request: async (name: string) => {
+        if (name === 'taskflow.getNeedsYouContext') return ctx
+        return { ok: true }
+      },
+    },
+  }
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {})
+    drawer.open({ chatId: 'chat-ny-multi-summary' })
+    await tick()
+    const html = harness.getHtml()
+    assert.match(html, /data-card-key="item:406"/)
+    assert.doesNotMatch(html, /tf-ny-summary__body/, 'raw gist/coreSummary matching sub-question text must not render as summary')
+    drawer.close()
+  } finally {
+    ;(globalThis as { document?: unknown }).document = prevDocument
+    ;(globalThis as { orca?: unknown }).orca = prevOrca
+  }
 })

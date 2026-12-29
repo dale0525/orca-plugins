@@ -319,7 +319,78 @@ function decisionTextLimitError(text) {
   return trimmed.length > DECISION_TEXT_MAX_LENGTH ? '补充说明过长（最多 2000 字）' : ''
 }
 
+function collectItemDecisionIds(item) {
+  const ids = []
+  const seen = new Set()
+  const add = (raw) => {
+    const value = typeof raw === 'string' ? raw.trim() : ''
+    if (!value || seen.has(value)) return
+    seen.add(value)
+    ids.push(value)
+  }
+  if (!item || typeof item !== 'object') return ids
+  if (Array.isArray(item.decisionIds)) {
+    for (const id of item.decisionIds) add(id)
+  }
+  const rawQuestion = item.question && typeof item.question === 'object' ? item.question : null
+  if (rawQuestion && Array.isArray(rawQuestion.decisions)) {
+    for (const entry of rawQuestion.decisions) {
+      if (entry && typeof entry === 'object') add(entry.decisionId)
+    }
+  }
+  add(item.decisionId)
+  if (ids.length === 0 && rawQuestion) add(rawQuestion.decisionId)
+  return ids
+}
+
+function decisionFormDecisionIds(form) {
+  if (!form || typeof form !== 'object') return []
+  const ids = []
+  const seen = new Set()
+  const add = (raw) => {
+    const value = typeof raw === 'string' ? raw.trim() : ''
+    if (!value || seen.has(value)) return
+    seen.add(value)
+    ids.push(value)
+  }
+  if (Array.isArray(form.decisionIds)) {
+    for (const id of form.decisionIds) add(id)
+  }
+  if (form.decisionId) add(form.decisionId)
+  const questions = decisionFormQuestions(form)
+  for (const q of questions) {
+    if (q && typeof q === 'object') add(q.decisionId)
+  }
+  return ids
+}
+
 function decisionFormFingerprint(form) {
+  if (!form || typeof form !== 'object') return ''
+  const questions = decisionFormQuestions(form).map((q) => ({
+    question: String((q && q.question) || ''),
+    multi: Boolean(q && q.multi),
+    decisionId: String((q && q.decisionId) || ''),
+    options: (Array.isArray(q && q.options) ? q.options : []).map((opt) => ({
+      label: String((opt && opt.label) || ''),
+      detail: String((opt && opt.detail) || ''),
+      recommended: Boolean(opt && opt.recommended === true),
+    })),
+  }))
+  const decisionIds = Array.from(new Set(decisionFormDecisionIds(form))).sort()
+  return JSON.stringify({
+    kind: form.kind,
+    itemNumber: form.itemNumber,
+    itemVersion: form.itemVersion,
+    decisionId: form.decisionId,
+    decisionIds,
+    title: String((form.question && form.question.text) || ''),
+    gist: String((form.question && form.question.gist) || ''),
+    imageCount: Number((form.question && form.question.imageCount) || 0),
+    questions,
+  })
+}
+
+function decisionFormSemanticFingerprint(form) {
   if (!form || typeof form !== 'object') return ''
   const questions = decisionFormQuestions(form).map((q) => ({
     question: String((q && q.question) || ''),
@@ -332,14 +403,63 @@ function decisionFormFingerprint(form) {
   }))
   return JSON.stringify({
     kind: form.kind,
-    itemNumber: form.itemNumber,
-    itemVersion: form.itemVersion,
-    decisionId: form.decisionId,
+    itemNumber: form.itemNumber ?? null,
+    itemVersion: form.itemVersion ?? null,
     title: String((form.question && form.question.text) || ''),
     gist: String((form.question && form.question.gist) || ''),
     imageCount: Number((form.question && form.question.imageCount) || 0),
     questions,
   })
+}
+
+function decisionSemanticFingerprintFromBaseline(previousFingerprint) {
+  let parsed
+  try {
+    parsed = JSON.parse(previousFingerprint)
+  } catch {
+    return ''
+  }
+  if (!parsed || typeof parsed !== 'object') return ''
+  const questions = (Array.isArray(parsed.questions) ? parsed.questions : []).map((q) => ({
+    question: String((q && q.question) || ''),
+    multi: Boolean(q && q.multi),
+    options: (Array.isArray(q && q.options) ? q.options : []).map((opt) => ({
+      label: String((opt && opt.label) || ''),
+      detail: String((opt && opt.detail) || ''),
+      recommended: Boolean(opt && opt.recommended === true),
+    })),
+  }))
+  return JSON.stringify({
+    kind: parsed.kind,
+    itemNumber: parsed.itemNumber ?? null,
+    itemVersion: parsed.itemVersion ?? null,
+    title: String(parsed.title || ''),
+    gist: String(parsed.gist || ''),
+    imageCount: Number(parsed.imageCount) || 0,
+    questions,
+  })
+}
+
+/** Keep a waiting lock when only its bound decisionIds shrank (partial early close) with same semantics. */
+function decisionWaitingShrinkCompatible(waiting, form, previousFingerprint) {
+  if (!waiting || typeof waiting !== 'object' || !form || typeof form !== 'object') return false
+  const normalizeVersion = (value) =>
+    value === null || value === undefined
+      ? null
+      : Number.isFinite(Number(value))
+        ? Number(value)
+        : null
+  if (normalizeVersion(waiting.itemVersion) !== normalizeVersion(form.itemVersion)) return false
+  if (decisionFormSemanticFingerprint(form) !== decisionSemanticFingerprintFromBaseline(previousFingerprint)) {
+    return false
+  }
+  const waitingIds = Array.isArray(waiting.decisionIds)
+    ? waiting.decisionIds.map((id) => String(id || '').trim()).filter(Boolean)
+    : []
+  const nextIds = decisionFormDecisionIds(form)
+  if (waitingIds.length === 0) return false
+  if (!nextIds.every((id) => waitingIds.includes(id))) return false
+  return true
 }
 
 function sourceBindingKey(form) {
@@ -415,6 +535,10 @@ function mergeDecisionDataModel(previousData, incomingData, options) {
   const incomingStored = Array.isArray(incoming.storedDecisions) ? incoming.storedDecisions : []
   const prevItems = Array.isArray(previous.items) ? previous.items : []
   const prevStored = Array.isArray(previous.storedDecisions) ? previous.storedDecisions : []
+  const absorbedStoredKeys = new Set()
+  for (const item of incomingItems) {
+    for (const id of collectItemDecisionIds(item)) absorbedStoredKeys.add(`stored:${id}`)
+  }
 
   const items = []
   const storedDecisions = []
@@ -431,7 +555,7 @@ function mergeDecisionDataModel(previousData, incomingData, options) {
   for (const stored of incomingStored) {
     const key = decisionRawStoredKey(stored)
     if (!key) continue
-    if (dropKeys.has(key)) continue
+    if (dropKeys.has(key) || absorbedStoredKeys.has(key)) continue
     if (seenStored.has(key)) continue
     seenStored.add(key)
     storedDecisions.push(stored)
@@ -445,11 +569,19 @@ function mergeDecisionDataModel(previousData, incomingData, options) {
     }
     for (const stored of prevStored) {
       const key = decisionRawStoredKey(stored)
-      if (!key || seenStored.has(key) || dropKeys.has(key)) continue
+      if (!key || seenStored.has(key) || dropKeys.has(key) || absorbedStoredKeys.has(key)) continue
       seenStored.add(key)
       storedDecisions.push(stored)
     }
   }
+  const boundItemIds = new Set()
+  for (const item of items) {
+    for (const id of collectItemDecisionIds(item)) boundItemIds.add(id)
+  }
+  const storedAfterAbsorb = storedDecisions.filter((stored) => {
+    const id = typeof stored?.decisionId === 'string' ? stored.decisionId.trim() : ''
+    return !id || !boundItemIds.has(id)
+  })
   const closed =
     typeof incoming.closed === 'boolean'
       ? incoming.closed
@@ -459,29 +591,69 @@ function mergeDecisionDataModel(previousData, incomingData, options) {
   return {
     ...(typeof closed === 'boolean' ? { closed } : {}),
     items,
-    storedDecisions,
+    storedDecisions: storedAfterAbsorb,
   }
 }
 
-function decisionConflictIndexModel(planKeys, conflicts) {
+function decisionConflictIndexModel(planKeys, conflicts, forms) {
   const keys = Array.isArray(planKeys) ? planKeys.map(String) : []
   const list = Array.isArray(conflicts) ? conflicts : []
+  const formList = Array.isArray(forms) ? forms : []
   const mapped = {}
   let invalid = false
   if (list.length === 0) invalid = true
-  for (const conflict of list) {
+  const matchPlanKey = (conflict) => {
     const rawIndex = conflict && typeof conflict === 'object' ? conflict.index : undefined
     if (
-      typeof rawIndex !== 'number' ||
-      !Number.isInteger(rawIndex) ||
-      rawIndex < 0 ||
-      rawIndex >= keys.length ||
-      !keys[rawIndex]
+      typeof rawIndex === 'number' &&
+      Number.isInteger(rawIndex) &&
+      rawIndex >= 0 &&
+      rawIndex < keys.length &&
+      keys[rawIndex]
     ) {
+      return keys[rawIndex]
+    }
+    if (!conflict || typeof conflict !== 'object') return ''
+    const rawItem = Number(conflict.itemNumber)
+    const conflictItemNumber =
+      conflict.itemNumber !== undefined &&
+      conflict.itemNumber !== null &&
+      conflict.itemNumber !== '' &&
+      Number.isFinite(rawItem)
+        ? Math.trunc(rawItem)
+        : null
+    const conflictDecisionId = typeof conflict.decisionId === 'string' ? conflict.decisionId.trim() : ''
+    if (conflictItemNumber === null && !conflictDecisionId) return ''
+    for (const key of keys) {
+      const form = formList.find((entry) => entry && String(entry.key) === key)
+      if (form) {
+        const formItemNumber =
+          form.itemNumber !== null && form.itemNumber !== undefined && Number.isFinite(Number(form.itemNumber))
+            ? Number(form.itemNumber)
+            : null
+        const formDecisionIds = decisionFormDecisionIds(form)
+        if (conflictItemNumber !== null && formItemNumber !== null && formItemNumber === conflictItemNumber) {
+          return key
+        }
+        if (
+          conflictDecisionId &&
+          (formDecisionIds.includes(conflictDecisionId) || String(form.decisionId || '') === conflictDecisionId)
+        ) {
+          return key
+        }
+      }
+      if (conflictItemNumber !== null && key === `item:${conflictItemNumber}`) return key
+      if (conflictDecisionId && key === `stored:${conflictDecisionId}`) return key
+    }
+    return ''
+  }
+  for (const conflict of list) {
+    const key = matchPlanKey(conflict)
+    if (!key) {
       invalid = true
       continue
     }
-    mapped[keys[rawIndex]] = {
+    mapped[key] = {
       code: String((conflict && conflict.code) || 'item_changed'),
       message: String((conflict && conflict.message) || '该待确认项已更新，请刷新后重试'),
       currentVersion: conflict && conflict.currentVersion,
@@ -698,6 +870,7 @@ function decisionFormsModel(data) {
   const items = Array.isArray(source.items) ? source.items : []
   for (const item of items) {
     if (!item || typeof item !== 'object') continue
+    for (const id of collectItemDecisionIds(item)) usedDecisionIds.add(id)
     if (!isNeedsYouStatusModel(item.status)) continue
     const rawNumber = Number(item.number)
     const rawVersion = Number(item.version)
@@ -711,20 +884,19 @@ function decisionFormsModel(data) {
         if (!entry || typeof entry !== 'object') continue
         const questionText = typeof entry.question === 'string' ? entry.question.trim() : ''
         if (!questionText) continue
+        const entryDecisionId = typeof entry.decisionId === 'string' ? entry.decisionId.trim() : ''
+        const entryContext = typeof entry.context === 'string' ? entry.context.trim() : ''
         decisions.push({
           question: questionText,
           options: decisionNormalizeOptions(entry.options),
           multi: entry.multi === true,
+          ...(entryDecisionId ? { decisionId: entryDecisionId } : {}),
+          ...(entryContext ? { context: entryContext } : {}),
         })
       }
     }
-    const decisionId =
-      typeof item.decisionId === 'string' && item.decisionId.trim()
-        ? item.decisionId.trim()
-        : rawQuestion && typeof rawQuestion.decisionId === 'string' && rawQuestion.decisionId.trim()
-          ? rawQuestion.decisionId.trim()
-          : null
-    if (decisionId) usedDecisionIds.add(decisionId)
+    const decisionIds = collectItemDecisionIds(item)
+    const decisionId = decisionIds.length === 1 ? decisionIds[0] : null
     const text = String(
       (rawQuestion && rawQuestion.text) || item.title || (decisions[0] && decisions[0].question) || '待确认',
     ).trim()
@@ -744,14 +916,39 @@ function decisionFormsModel(data) {
         : null
     const downstreamBotName =
       typeof item.downstreamBotName === 'string' ? item.downstreamBotName.trim() : ''
+    const rawCoreSummary = typeof item.coreSummary === 'string' ? item.coreSummary.trim() : ''
+    const normalizeSummaryText = (value) =>
+      String(value || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase()
+    const excludedSummaryTexts = new Set(
+      [
+        item.title,
+        text,
+        ...decisions.flatMap((entry) => [
+          entry.question,
+          entry.context,
+          ...(Array.isArray(entry.options) ? entry.options.map((option) => option && option.label) : []),
+        ]),
+      ]
+        .map(normalizeSummaryText)
+        .filter((value) => value.length > 0),
+    )
+    const normalizedGist = normalizeSummaryText(gist)
     const coreSummary =
-      typeof item.coreSummary === 'string' && item.coreSummary.trim() ? item.coreSummary.trim() : gist
+      decisionIds.length >= 2
+        ? gist && !excludedSummaryTexts.has(normalizedGist)
+          ? gist
+          : ''
+        : rawCoreSummary || gist
     forms.push({
       key: `item:${itemNumber}`,
       kind: 'item',
       itemNumber,
       itemVersion,
       decisionId,
+      ...(decisionIds.length > 0 ? { decisionIds } : {}),
       item: { number: itemNumber, title: String(item.title || text), status: 'needs_you', version: itemVersion },
       question,
       coreSummary,
@@ -779,6 +976,7 @@ function decisionFormsModel(data) {
       itemNumber: null,
       itemVersion: null,
       decisionId,
+      decisionIds: [decisionId],
       item: { number: null, title: ask, status: 'needs_you', version: 0 },
       question: {
         text: ask,
@@ -867,9 +1065,25 @@ function decisionSubmitPlanModel(forms, selections, textByQuestion) {
   const list = Array.isArray(forms) ? forms : []
   const entries = []
   const formKeys = []
+  let incomplete = 0
   for (const form of list) {
     const questions = decisionFormQuestions(form)
+    const boundIds = decisionFormDecisionIds(form)
+    const multiDecision = boundIds.length >= 2
+    const singleDecisionId = multiDecision
+      ? ''
+      : form.decisionId || (boundIds.length === 1 ? boundIds[0] : '')
+    const boundQuestionIndexes = []
+    for (let qi = 0; qi < questions.length; qi += 1) {
+      const q = questions[qi] || {}
+      const qid = typeof q.decisionId === 'string' ? q.decisionId.trim() : ''
+      if (qid && boundIds.includes(qid)) boundQuestionIndexes.push(qi)
+    }
+    if (boundQuestionIndexes.length === 0 && multiDecision && questions.length >= 2) {
+      for (let qi = 0; qi < questions.length; qi += 1) boundQuestionIndexes.push(qi)
+    }
     const answers = []
+    let allBoundAnswered = true
     for (let qi = 0; qi < questions.length; qi += 1) {
       const q = questions[qi] || {}
       const options = Array.isArray(q.options) ? q.options : []
@@ -881,14 +1095,23 @@ function decisionSubmitPlanModel(forms, selections, textByQuestion) {
       const selected = q.multi ? unique : unique.slice(0, 1)
       const rawText = textByQuestion ? textByQuestion[key] : ''
       const text = typeof rawText === 'string' ? rawText.trim() : ''
-      if (selected.length === 0 && !text) continue
+      const answered = selected.length > 0 || Boolean(text)
+      if (boundQuestionIndexes.includes(qi) && !answered) allBoundAnswered = false
+      if (!answered) continue
+      const answerDecisionId =
+        multiDecision && q && typeof q.decisionId === 'string' ? q.decisionId.trim() : ''
       answers.push({
         questionIndex: qi,
         optionIndexes: selected,
         ...(text ? { text } : {}),
+        ...(answerDecisionId ? { decisionId: answerDecisionId } : {}),
       })
     }
     if (answers.length === 0) continue
+    if (boundQuestionIndexes.length > 0 && !allBoundAnswered) {
+      incomplete += 1
+      continue
+    }
     if (form.kind === 'item' && form.itemNumber !== null && form.itemNumber !== undefined) {
       const number = Number(form.itemNumber)
       if (!Number.isInteger(number)) continue
@@ -897,19 +1120,25 @@ function decisionSubmitPlanModel(forms, selections, textByQuestion) {
       entries.push({
         itemNumber: number,
         itemVersion: version,
-        ...(form.decisionId ? { decisionId: form.decisionId } : {}),
+        ...(multiDecision ? { decisionIds: boundIds } : singleDecisionId ? { decisionId: singleDecisionId } : {}),
         answers,
       })
       formKeys.push(form.key)
-    } else if (form.decisionId) {
+    } else if (multiDecision) {
       entries.push({
-        decisionId: form.decisionId,
+        decisionIds: boundIds,
+        answers,
+      })
+      formKeys.push(form.key)
+    } else if (singleDecisionId) {
+      entries.push({
+        decisionId: singleDecisionId,
         answers,
       })
       formKeys.push(form.key)
     }
   }
-  return { entries, formKeys, filled: entries.length, total: list.length }
+  return { entries, formKeys, filled: entries.length, total: list.length, incomplete }
 }
 
 function decisionBatchSignature(entries) {
@@ -975,18 +1204,43 @@ function decisionSessionEvictableModel(session) {
 
 function decisionWaitSettledModel(data, target) {
   if (!data || !target) return false
+  const items = Array.isArray(data.items) ? data.items : []
+  const storedDecisions = Array.isArray(data.storedDecisions) ? data.storedDecisions : []
+  const targetDecisionIds = []
+  const seenTargetIds = new Set()
+  const addTargetId = (raw) => {
+    const value = typeof raw === 'string' ? raw.trim() : ''
+    if (!value || seenTargetIds.has(value)) return
+    seenTargetIds.add(value)
+    targetDecisionIds.push(value)
+  }
+  if (Array.isArray(target.decisionIds)) {
+    for (const id of target.decisionIds) addTargetId(id)
+  }
+  if (target.decisionId) addTargetId(target.decisionId)
+  const stillOpenIds = new Set()
+  for (const item of items) {
+    if (!item || !isNeedsYouStatusModel(item.status)) continue
+    for (const id of collectItemDecisionIds(item)) stillOpenIds.add(id)
+  }
+  for (const stored of storedDecisions) {
+    if (
+      stored &&
+      stored.status === 'open' &&
+      typeof stored.decisionId === 'string' &&
+      stored.decisionId.trim()
+    ) {
+      stillOpenIds.add(stored.decisionId.trim())
+    }
+  }
   if (target.itemNumber !== null && target.itemNumber !== undefined) {
-    const items = Array.isArray(data.items) ? data.items : []
     const same = items.find((item) => item && Number(item.number) === Number(target.itemNumber))
-    if (!same) return true
-    return !isNeedsYouStatusModel(same.status)
+    if (same && isNeedsYouStatusModel(same.status)) return false
+    if (targetDecisionIds.length === 0) return true
+    return targetDecisionIds.every((id) => !stillOpenIds.has(id))
   }
-  if (target.decisionId) {
-    const storedDecisions = Array.isArray(data.storedDecisions) ? data.storedDecisions : []
-    const stored = storedDecisions.find((entry) => entry && entry.decisionId === target.decisionId)
-    return !stored || stored.status !== 'open'
-  }
-  return true
+  if (targetDecisionIds.length === 0) return true
+  return targetDecisionIds.every((id) => !stillOpenIds.has(id))
 }
 
 function decisionFooterStateModel(forms, selections, textByQuestion, waitingKeys, flags) {
@@ -1019,7 +1273,7 @@ function decisionFooterStateModel(forms, selections, textByQuestion, waitingKeys
     label = '等待确认同步…'
     disabled = true
   } else if (plan.filled === 0) {
-    label = '请至少填写 1 项'
+    label = plan.incomplete > 0 ? '请先完成全部待拍板子题再提交' : '请至少填写 1 项'
     disabled = true
   } else if (plan.filled === 1) {
     label = '确认提交'
@@ -1054,7 +1308,9 @@ function decisionProgressModel(forms, selections, textByQuestion, waitingKeys, s
 
 function decisionSourceContextQueryModel(form) {
   const query = { source: 'downstream', limit: 10 }
-  if (form && form.decisionId) query.decisionId = String(form.decisionId)
+  const decisionIds = decisionFormDecisionIds(form)
+  const multiDecision = decisionIds.length >= 2
+  if (!multiDecision && form && form.decisionId) query.decisionId = String(form.decisionId)
   if (form && form.itemNumber !== null && form.itemNumber !== undefined) {
     query.itemNumber = Number(form.itemNumber)
   }
@@ -2425,7 +2681,8 @@ function renderDecisionForm(form, card, dec) {
   const stale = dec.staleForms && dec.staleForms[form.key]
   const status = decisionCardStatusModel(form, dec.selections, dec.textByQuestion)
   const sourceLabel = decisionSourceLabelModel(form, orchestratorName())
-  const summary = form.coreSummary || question.gist || ''
+  const multiDecisionCard = decisionFormDecisionIds(form).length >= 2
+  const summary = form.coreSummary || (multiDecisionCard ? '' : question.gist || '')
   const summaryLong = decisionSummaryIsLong(summary)
   const summaryExpanded = Boolean(dec.expandedSummaries && dec.expandedSummaries.has(form.key))
   const itemNumberAttr =
@@ -2455,6 +2712,8 @@ function renderDecisionForm(form, card, dec) {
       const showQuestionLabel =
         questions.length > 1 ||
         (q.question && q.question !== question.text && q.question !== form.item.title)
+      const questionContext =
+        questions.length > 1 && typeof q.context === 'string' ? q.context.trim() : ''
       const optionsHtml = options
         .map((opt, oi) => {
           const isSelected = selected.includes(oi)
@@ -2476,6 +2735,7 @@ function renderDecisionForm(form, card, dec) {
       return `<div class="decision-question-block" data-q="${qi}">
         ${showQuestionLabel ? `<p class="decision-question">${esc(q.question || '请选择')}${multi ? '（可多选）' : ''}</p>` : ''}
         ${multi && !showQuestionLabel ? '<p class="decision-question">可多选</p>' : ''}
+        ${questionContext ? `<p class="decision-question-context">${esc(questionContext)}</p>` : ''}
         ${
           optionsHtml
             ? `<div class="decision-options" role="${multi ? 'group' : 'radiogroup'}" aria-label="${esc(q.question || '选项')}">${optionsHtml}</div>`
@@ -3609,6 +3869,12 @@ function applyDecisionData(detail, data, options) {
     dropKeys.delete(key)
   }
   for (const key of settledReconcile.dropKeys) dropKeys.add(key)
+  const incomingItems = data && Array.isArray(data.items) ? data.items : []
+  for (const item of incomingItems) {
+    for (const decisionId of collectItemDecisionIds(item)) {
+      dropKeys.add(`stored:${decisionId}`)
+    }
+  }
   const merged = mergeDecisionDataModel(previous, data, { ...opts, dropKeys: Array.from(dropKeys) })
   const forms = decisionFormsModel(merged)
   const formKeySet = new Set(forms.map((form) => form.key))
@@ -3642,6 +3908,17 @@ function applyDecisionData(detail, data, options) {
     const fingerprint = decisionFormFingerprint(form)
     const previousFingerprint = oldBaselines[form.key]
     if (previousFingerprint && previousFingerprint !== fingerprint) {
+      const waitingEntry = dec.waitingByKey && dec.waitingByKey[form.key]
+      if (
+        waitingEntry &&
+        decisionWaitingShrinkCompatible(waitingEntry, form, previousFingerprint)
+      ) {
+        // Partial early close shrank only the bound decisionIds set (possibly to []): keep the
+        // waiting lock and its original target set intact, preserving submitted state and avoiding
+        // a false stale state until the item itself settles.
+        nextBaselines[form.key] = fingerprint
+        continue
+      }
       changedKeys.add(form.key)
       // A waiting card whose server version/question/options changed must not stay interlocked:
       // release its old waiting lock (without touching other waiting cards), keep stale notice
@@ -3678,6 +3955,8 @@ function applyDecisionData(detail, data, options) {
   let waitingPruned = false
   for (const key of Object.keys(dec.waitingByKey)) {
     if (!formKeySet.has(key)) {
+      const waitingEntry = dec.waitingByKey[key]
+      if (waitingEntry && !decisionWaitSettledModel(merged, waitingEntry)) continue
       delete dec.waitingByKey[key]
       waitingPruned = true
     }
@@ -4122,7 +4401,7 @@ async function submitDecision(target = {}) {
   }
   const plan = decisionSubmitPlanModel(formsForPlan, dec.selections, dec.textByQuestion)
   if (plan.entries.length === 0) {
-    showToast('请至少填写 1 项')
+    showToast(plan.incomplete > 0 ? '请先完成全部待拍板子题再提交' : '请至少填写 1 项')
     return
   }
   const chatId = String(detail.chatId || '')
@@ -4199,12 +4478,14 @@ async function submitDecision(target = {}) {
         continue
       }
       if (dec.waitingByKey[key]) continue
+      const waitingDecisionIds = decisionFormDecisionIds(currentForm)
       dec.waitingByKey[key] = {
         key,
         kind: currentForm.kind,
         itemNumber: currentForm.itemNumber !== undefined ? currentForm.itemNumber : null,
         itemVersion: currentForm.itemVersion !== undefined ? currentForm.itemVersion : null,
-        decisionId: currentForm.decisionId || null,
+        decisionId: waitingDecisionIds.length === 1 ? waitingDecisionIds[0] : null,
+        decisionIds: waitingDecisionIds,
         sentAt,
         timedOut: false,
       }
@@ -4225,7 +4506,18 @@ async function submitDecision(target = {}) {
     if (error.status === 0) noteFailure()
     const body = error.data && typeof error.data === 'object' ? error.data : null
     if (error.status === 409 && (error.code === 'batch_conflict' || (body && body.conflict === 'batch_conflict'))) {
-      const conflicts = Array.isArray(body && body.conflicts) ? body.conflicts : []
+      const rawConflicts = Array.isArray(body && body.conflicts) ? body.conflicts : []
+      const conflicts = rawConflicts.map((conflict) => {
+        if (!conflict || typeof conflict !== 'object') return conflict
+        if (conflict.itemNumber !== undefined && conflict.itemNumber !== null && conflict.itemNumber !== '') {
+          return conflict
+        }
+        const conflictDecisionId = typeof conflict.decisionId === 'string' ? conflict.decisionId.trim() : ''
+        if (!conflictDecisionId) return conflict
+        const owner = formsForPlan.find((form) => decisionFormDecisionIds(form).includes(conflictDecisionId))
+        if (!owner || owner.itemNumber === null || owner.itemNumber === undefined) return conflict
+        return { ...conflict, itemNumber: owner.itemNumber }
+      })
       const model = decisionConflictIndexModel(plan.formKeys, conflicts)
       if (model.invalid) {
         // Invalid/out-of-range/missing conflict indexes fall back to a batch-level red bar

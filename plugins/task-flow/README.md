@@ -6,6 +6,14 @@
 
 0.7.0 落地 **设置抽屉双 Tab 的 Agent CLI 管理器（视图 F）**。0.8.0 新增 **手机网页版看板（PWA）**：默认关闭的局域网/Tailscale 免密直连服务、固定端口自动顺延、桌面设置抽屉手机分区（地址/复制/纯地址二维码）、移动端单列 5 泳道全功能操控（待办、看对话与追问、拍板、完成收尾、巡检转交）与离线壳/PWA 资产。0.8.1 把手机网页版聊天升级为**安全 Markdown 渲染**：纯 JS 渲染器只放行 http/https/mailto 链接（`target=_blank rel=noopener noreferrer`）、XSS fail-closed，代码块/表格内部横向滚动、气泡 `min-width:0`，明暗主题 token，PWA/SW 登记 `markdown.js`。0.8.3 修复看板交付态被 0-Item 协助子会话拖累与清理指令卡死发送方关闭的问题。
 
+## 0.16.1 · 单卡片多问题 `needs-you` 子题级去重、分题背景与联动关闭（#83）
+
+- **子题级 1:N 绑定与唯一归属**：`assignDecisionsToItems` 升级为确定性三阶段匹配（剥离选项末尾 `（推荐）` / `(recommended)`，按 `(createdAt asc, decisionId asc)` 顺序无关，优先子题 prompt + 选项语义集合，次之 prompt-only，最后仅对零命中 Item 做标题/正文兜底），同一 `decisionId` 全会话至多归属 1 张 Item，彻底消除多 `--ask` 合并 Item 重复弹出 `storedDecisions` 卡。
+- **协议 fail-closed 与分题背景**：单命中保留 `decisionId` 与 `decisionIds: [id]`；多命中填充 `decisionIds` 并将单数 `decisionId` 置空（fail-closed），每道子题携带自身 `decisionId` 与 `context` 且严禁将单子题背景错挂整卡 `coreSummary`；同下游会话保留 `sourceChain` / `downstreamChatId`，跨下游会话省略单一来源字段。
+- **单次提交全量闭环与提前关闭容错**：桌面抽屉与手机审阅页（含 `mergeDecisionDataModel` / `applyDecisionData` 物理剔除已吸收旧卡防轮询复活）均支持多 `decisionIds` 展示与提交；服务端共享 `validateItemDecisionBinding` 强制全量覆盖与逐槽必填、重建原始确定性槽位防同名同选项互换串答、将已提前关闭的决策记入 `skippedClosedDecisionIds` 不整单卡死；`mobile-chat` 与 `prompt-hook` 严格对齐 `decisionIds:` 协议头（畸形直返 `null`），单决策输出与 `0.16.0` 逐字一致。
+- **派发模板防合并**：`buildDecisionHandoffBody` 显式写明「`1 decisionId = 1 Item`，严禁多条决策合并为多个 `--ask` 写入已有主 Item」。
+- **兼容性与权限**：零新增权限（维持原 6 项 `capabilities`）、零存储结构变更，升级后无需清数据即可对存量多 `--ask` 会话自动去重收敛。
+
 ## 0.16.0 · 前置契约、可靠性与双端交互增强
 
 - **前置契约与统一上限（#73 / PR #78）**：补齐 `lastTurn` / `choices` / `followedBy` 等宿主数据契约；桌面、手机与 MCP 共享 `DECISION_TEXT_MAX_LENGTH = 2000` 码点统一上限（按 Unicode 码点计数与截断，不拆代理对）；`bindings` 存储分片采用 240 KiB 软预算 + 256 KiB 硬上限双层封装预算（先剥离可选字段，仍超限再淘汰最旧核心行）；`orca-cli` 结构化失败信封对 `error.code` / `error.message` / `error.data` 做脱敏（凭据与本地路径替换为固定标记、文本截断至 300 字符；`error.data` 递归处理并限制深度 6 / 每个数组或对象最多 50 项 / 总计 500 节点与循环保护）；结构化信封缺 `message` 时也优先使用脱敏后的 `stderr`，其次才回退脱敏后的错误码或兜底文案，`stdout` 回退仅限非结构化输出（脱敏基于模式匹配，不等同于对任意自由文本命令的绝对隔离）。

@@ -169,7 +169,15 @@
   function needsYouContextSample(chatId, url) {
     const source = url.searchParams.get('source') === 'downstream' ? 'downstream' : 'orchestrator'
     const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 10))
-    const richScenarios = ['v090-needs-you', 'v090-needs-you-closed', 'decision-batch-conflict', 'decision-source-stale', 'decision-r1-stale-conflict']
+    const richScenarios = [
+      'v090-needs-you',
+      'v090-needs-you-closed',
+      'decision-batch-conflict',
+      'decision-source-stale',
+      'decision-r1-stale-conflict',
+      'decision-multi-full',
+      'decision-multi-mixed',
+    ]
     const rich = richScenarios.includes(scenario)
     const hasItemParam = url.searchParams.has('itemNumber')
     const queryItemNumber = Number(url.searchParams.get('itemNumber'))
@@ -1350,6 +1358,112 @@
       context: '离线壳缓存可提升弱网打开速度，同时不改变 /api 的网络请求行为；需确认首期是否启用，并作为未匹配到拍板项的独立待确认卡片展示。',
       status: 'open',
     }
+    const multiFullItem = {
+      number: 1002,
+      title: '移动端离线同步与通知策略确认（3 题全覆盖）',
+      status: 'needs_you',
+      version: 1,
+      decisionId: undefined,
+      decisionIds: ['dec-1002-a', 'dec-1002-b', 'dec-1002-c'],
+      sourceChain: [
+        { role: 'originator', kind: 'bot', botName: 'Coordinator Bot', botId: 'bot-pm', chatId: 'chat-pm' },
+        { role: 'relay', kind: 'bot', botName: '编排助手', botId: 'bot-orchestrator', chatId: 'chat-mobile-pwa' },
+      ],
+      question: {
+        text: '移动端离线同步与通知策略确认',
+        gist: '',
+        decisions: [
+          {
+            question: '首次同步冲突时采用哪种重试策略？',
+            options: [
+              { label: '客户端指数退避重试', detail: '最多 5 次，每次带 If-Match 版本号', recommended: true },
+              { label: '直接提示用户手动刷新', detail: '不自动重试，避免覆盖远端修改' },
+              { label: '服务端合并后覆盖本地', detail: '以服务端版本为准' },
+            ],
+            multi: false,
+            decisionId: 'dec-1002-a',
+            context: '子题 A 背景：断点续传接口已按 If-Match 校验，冲突返回 409，需要确定客户端遇到 409 时的默认重试策略。',
+          },
+          {
+            question: '离线壳缓存应采用哪种失效策略？',
+            options: [
+              { label: '按版本号原子切换', detail: '新壳安装完成后下一次启动生效', recommended: true },
+              { label: '每次启动重新校验', detail: '弱网友好但增加首屏等待' },
+            ],
+            multi: false,
+            decisionId: 'dec-1002-b',
+            context: '子题 B 背景：离线壳与 /api 请求解耦，旧缓存不能串到新版本，需要确认壳资源更新时的生效时机。',
+          },
+          {
+            question: '首期需要启用哪些通知能力？（可多选）',
+            options: [
+              { label: '拍板结果通知', detail: '手机端提交后回到桌面仍可看到状态', recommended: true },
+              { label: 'Worker 阻塞告警', detail: '等待权限或失败时推送' },
+              { label: '每日摘要', detail: '汇总当天待确认项' },
+            ],
+            multi: true,
+            decisionId: 'dec-1002-c',
+            context: '子题 C 背景：推送能力会影响权限申请与后台保活成本，首期只确认最小必要集合，其余能力后续迭代。',
+          },
+        ],
+        imageCount: 0,
+      },
+    }
+    const multiMixedItem = {
+      number: 1003,
+      title: '移动端缓存与主题合并确认（2 题合并）',
+      status: 'needs_you',
+      version: 2,
+      decisionId: undefined,
+      decisionIds: ['dec-1003-a', 'dec-1003-b'],
+      coreSummary: '旧后端错挂的子题摘要（不应整卡展示）',
+      sourceChain: [
+        { role: 'originator', kind: 'bot', botName: 'Coordinator Bot', botId: 'bot-pm', chatId: 'chat-pm' },
+        { role: 'relay', kind: 'bot', botName: '编排助手', botId: 'bot-orchestrator', chatId: 'chat-mobile-pwa' },
+      ],
+      downstreamChatId: 'chat-pm',
+      downstreamBotName: 'Coordinator Bot',
+      question: {
+        text: '移动端缓存与主题设置确认',
+        gist: '',
+        decisions: [
+          {
+            question: '暗色主题是否跟随系统？',
+            options: [
+              { label: '跟随系统主题', detail: 'system / light / dark 自动切换', recommended: true },
+              { label: '固定使用浅色主题', detail: '避免暗色下个别元素对比度下降' },
+            ],
+            multi: false,
+            decisionId: 'dec-1003-a',
+            context: '合并子题 A 背景：主题偏好会影响壳页面与内嵌页面的首屏绘制，需要确认默认跟随系统还是固定浅色。',
+          },
+          {
+            question: '静态壳缓存何时失效？',
+            options: [
+              { label: '版本号变化时原子切换', detail: '新壳安装完成后下一次启动生效', recommended: true },
+              { label: '服务端下发失效指令时清理', detail: '由接口主动触发清理' },
+            ],
+            multi: false,
+            decisionId: 'dec-1003-b',
+            context: '合并子题 B 背景：壳资源与 /api 网络请求分离，需要确定静态缓存更新的触发时机。',
+          },
+        ],
+        imageCount: 0,
+      },
+    }
+    const mixedIndependentStored = {
+      decisionId: 'dec-1003-d3',
+      ask: '是否启用独立待确认的通知开关？',
+      options: [
+        { label: '启用', detail: '拍板完成时推送一次', recommended: true },
+        { label: '暂不启用' },
+      ],
+      multi: false,
+      context: '独立 D3 背景：这条待确认未匹配到任何拍板 Item，应作为独立 storedDecision 卡片单独提交。',
+      status: 'open',
+      downstreamChatId: 'chat-mobile-pwa',
+      downstreamBotName: 'Coordinator Bot',
+    }
     const mixedScenarios = [
       'v090-needs-you',
       'v090-needs-you-closed',
@@ -1359,7 +1473,23 @@
       'decision-source-stale',
       'decision-r1-stale-conflict',
     ]
-    if (mixedScenarios.includes(scenario)) {
+    if (scenario === 'decision-multi-full') {
+      decisionItems.set('chat-mobile-pwa', [multiFullItem])
+      storedDecisionItems.set('chat-mobile-pwa', [])
+      const multiCard = sessionCards.find((candidate) => candidate.orchestratorChatId === 'chat-mobile-pwa')
+      if (multiCard) {
+        multiCard.confirmSummary = '移动端离线同步与通知策略确认（3 题全覆盖）'
+        multiCard.activityText = '3 道子题均已评估完成，等待你逐题确认'
+      }
+    } else if (scenario === 'decision-multi-mixed') {
+      decisionItems.set('chat-mobile-pwa', [multiMixedItem])
+      storedDecisionItems.set('chat-mobile-pwa', [mixedIndependentStored])
+      const multiCard = sessionCards.find((candidate) => candidate.orchestratorChatId === 'chat-mobile-pwa')
+      if (multiCard) {
+        multiCard.confirmSummary = '移动端缓存与主题合并确认（2 题合并）+ 独立确认'
+        multiCard.activityText = '合并卡片与独立 storedDecision 混合等待拍板'
+      }
+    } else if (mixedScenarios.includes(scenario)) {
       decisionItems.set('chat-mobile-pwa', [baseItem, item143])
       storedDecisionItems.set('chat-mobile-pwa', [storedDecision])
     } else if (scenario === 'decision-multi' || scenario === 'v090-blocked-decision') {
@@ -1828,11 +1958,19 @@
             item.question = null
             item.version += 1
           }
-        } else if (entry.decisionId) {
-          const stored = storedDecisions.find((candidate) => candidate && candidate.decisionId === entry.decisionId)
-          if (stored) {
-            stored.status = 'resolved'
-            stored.answer = entry.answer || ''
+        } else {
+          const storedIds =
+            Array.isArray(entry.decisionIds) && entry.decisionIds.length > 0
+              ? entry.decisionIds
+              : entry.decisionId
+                ? [entry.decisionId]
+                : []
+          for (const storedId of storedIds) {
+            const stored = storedDecisions.find((candidate) => candidate && candidate.decisionId === storedId)
+            if (stored) {
+              stored.status = 'resolved'
+              stored.answer = entry.answer || ''
+            }
           }
         }
       }
@@ -1874,12 +2012,16 @@
     const merged = new Map()
     for (const entry of Array.isArray(existingEntries) ? existingEntries : []) {
       if (!entry) continue
-      const key = entry.hasItem ? `item:${entry.itemNumber}` : `stored:${entry.decisionId || ''}`
+      const key = entry.hasItem
+        ? `item:${entry.itemNumber}`
+        : `stored:${entry.decisionId || (Array.isArray(entry.decisionIds) ? entry.decisionIds[0] : '') || ''}`
       merged.set(key, entry)
     }
     for (const entry of Array.isArray(nextEntries) ? nextEntries : []) {
       if (!entry) continue
-      const key = entry.hasItem ? `item:${entry.itemNumber}` : `stored:${entry.decisionId || ''}`
+      const key = entry.hasItem
+        ? `item:${entry.itemNumber}`
+        : `stored:${entry.decisionId || (Array.isArray(entry.decisionIds) ? entry.decisionIds[0] : '') || ''}`
       merged.set(key, entry)
     }
     return Array.from(merged.values())
@@ -1905,7 +2047,25 @@
         return json({ error: 'invalid_entries', message: '拍板项编号无效' }, 400)
       }
       const decisionId = typeof entry.decisionId === 'string' ? entry.decisionId.trim() : ''
-      if (!hasItem && !decisionId) {
+      const rawDecisionIds = Array.isArray(entry.decisionIds) ? entry.decisionIds : null
+      const entryDecisionIds = []
+      if (rawDecisionIds) {
+        if (rawDecisionIds.length === 0) {
+          return json({ error: 'invalid_entries', message: '待确认项编号列表不能为空' }, 400)
+        }
+        for (const rawId of rawDecisionIds) {
+          const id = typeof rawId === 'string' ? rawId.trim() : ''
+          if (!id || entryDecisionIds.includes(id)) {
+            return json({ error: 'invalid_entries', message: '待确认项编号列表无效或重复' }, 400)
+          }
+          entryDecisionIds.push(id)
+        }
+      }
+      if (rawDecisionIds && decisionId) {
+        return json({ error: 'invalid_entries', message: '不能同时提交 decisionId 与 decisionIds' }, 400)
+      }
+      const boundDecisionIds = entryDecisionIds.length > 0 ? entryDecisionIds : decisionId ? [decisionId] : []
+      if (!hasItem && boundDecisionIds.length === 0) {
         return json({ error: 'invalid_entries', message: '缺少拍板项编号或待确认记录编号' }, 400)
       }
       if (hasItem) {
@@ -1919,11 +2079,11 @@
           return json({ error: 'invalid_entries', message: '拍板项版本无效' }, 400)
         }
       }
-      if (decisionId) {
-        if (seenDecisions.has(decisionId)) {
+      for (const boundId of boundDecisionIds) {
+        if (seenDecisions.has(boundId)) {
           return json({ error: 'invalid_entries', message: '待确认记录编号重复' }, 400)
         }
-        seenDecisions.add(decisionId)
+        seenDecisions.add(boundId)
       }
       if (!Array.isArray(entry.answers) || entry.answers.length === 0) {
         return json({ error: 'invalid_entries', message: '每一项至少填写一个回答' }, 400)
@@ -1938,6 +2098,16 @@
           !Array.isArray(answer.optionIndexes)
         ) {
           return json({ error: 'invalid_entries', message: '回答格式无效' }, 400)
+        }
+        if (answer.decisionId !== undefined && typeof answer.decisionId !== 'string') {
+          return json({ error: 'invalid_entries', message: '回答的待确认编号无效' }, 400)
+        }
+        const answerDecisionId = typeof answer.decisionId === 'string' ? answer.decisionId.trim() : ''
+        if (answer.decisionId !== undefined && !answerDecisionId) {
+          return json({ error: 'invalid_entries', message: '回答的待确认编号无效' }, 400)
+        }
+        if (answerDecisionId && boundDecisionIds.length > 0 && !boundDecisionIds.includes(answerDecisionId)) {
+          return json({ error: 'invalid_entries', message: '回答的待确认编号与提交项不匹配' }, 400)
         }
         const seenOptions = new Set()
         const optionIndexes = []
@@ -1963,13 +2133,15 @@
           questionIndex: answer.questionIndex,
           optionIndexes,
           ...(text ? { text: answer.text } : {}),
+          ...(answerDecisionId ? { decisionId: answerDecisionId } : {}),
         })
       }
       normalized.push({
         hasItem,
         itemNumber: hasItem ? itemNumber : null,
         itemVersion: hasItem ? Number(entry.itemVersion) : null,
-        decisionId: decisionId || null,
+        decisionId: boundDecisionIds.length === 1 ? boundDecisionIds[0] : null,
+        decisionIds: boundDecisionIds,
         answers,
       })
     }
@@ -1990,7 +2162,11 @@
       (scenario === 'decision-r1-stale-conflict' && normalized.some((entry) => !entry.hasItem))
     if (conflictScenario && !decisionConflictRefreshed) {
       const first = normalized[0]
-      decisionConflictPending = { itemNumber: first.itemNumber, decisionId: first.decisionId }
+      decisionConflictPending = {
+        itemNumber: first.itemNumber,
+        decisionId:
+          first.decisionId || (Array.isArray(first.decisionIds) && first.decisionIds.length === 1 ? first.decisionIds[0] : null),
+      }
       let currentVersion
       if (first.hasItem) {
         const item = (decisionItems.get(chatId) || []).find((candidate) => candidate.number === first.itemNumber)
@@ -2009,7 +2185,11 @@
         {
           index: 0,
           ...(first.itemNumber !== null ? { itemNumber: first.itemNumber } : {}),
-          ...(first.decisionId ? { decisionId: first.decisionId } : {}),
+          ...(first.decisionId
+            ? { decisionId: first.decisionId }
+            : Array.isArray(first.decisionIds) && first.decisionIds.length === 1
+              ? { decisionId: first.decisionIds[0] }
+              : {}),
           code: 'item_changed',
           message: '该待确认项已更新，请刷新后重试',
           ...(currentVersion !== undefined ? { currentVersion } : {}),
@@ -2046,14 +2226,46 @@
           conflicts.push({
             index,
             itemNumber: entry.itemNumber,
-            ...(entry.decisionId ? { decisionId: entry.decisionId } : {}),
+            ...(entry.decisionId
+              ? { decisionId: entry.decisionId }
+              : Array.isArray(entry.decisionIds) && entry.decisionIds.length === 1
+                ? { decisionId: entry.decisionIds[0] }
+                : {}),
             code: 'item_changed',
             message: '该拍板项已被更新，请刷新后重试',
             currentVersion: item.version,
           })
           return
         }
-        if (entry.decisionId && item.decisionId && entry.decisionId !== item.decisionId) {
+        const itemDecisionIds = Array.isArray(item.decisionIds)
+          ? item.decisionIds.map((id) => String(id || '').trim()).filter(Boolean)
+          : []
+        const itemSingleDecisionId = typeof item.decisionId === 'string' ? item.decisionId.trim() : ''
+        const submittedIds = Array.isArray(entry.decisionIds) ? entry.decisionIds : []
+        if (itemDecisionIds.length >= 2) {
+          if (
+            submittedIds.length !== itemDecisionIds.length ||
+            submittedIds.some((id) => !itemDecisionIds.includes(id))
+          ) {
+            conflicts.push({
+              index,
+              itemNumber: entry.itemNumber,
+              code: 'item_changed',
+              message: '多子题待确认项需携带完整 decisionIds 一并提交',
+              currentVersion: item.version,
+            })
+            return
+          }
+        } else if (submittedIds.length >= 2) {
+          conflicts.push({
+            index,
+            itemNumber: entry.itemNumber,
+            code: 'item_changed',
+            message: '该拍板项不支持多决策提交',
+            currentVersion: item.version,
+          })
+          return
+        } else if (entry.decisionId && itemSingleDecisionId && entry.decisionId !== itemSingleDecisionId) {
           conflicts.push({
             index,
             itemNumber: entry.itemNumber,
@@ -2062,25 +2274,47 @@
             message: '待确认记录与拍板项不匹配，请刷新后重试',
             currentVersion: item.version,
           })
+        } else if (
+          submittedIds.length === 1 &&
+          (itemSingleDecisionId || itemDecisionIds.length === 1) &&
+          !(itemSingleDecisionId ? itemSingleDecisionId === submittedIds[0] : itemDecisionIds.includes(submittedIds[0]))
+        ) {
+          conflicts.push({
+            index,
+            itemNumber: entry.itemNumber,
+            decisionId: submittedIds[0],
+            code: 'item_changed',
+            message: '待确认记录与拍板项不匹配，请刷新后重试',
+            currentVersion: item.version,
+          })
         }
       } else {
-        const stored = storedDecisions.find((candidate) => candidate && candidate.decisionId === entry.decisionId)
-        if (!stored) {
-          conflicts.push({
-            index,
-            decisionId: entry.decisionId,
-            code: 'not_found',
-            message: '找不到该待确认记录',
-          })
-          return
-        }
-        if (stored.status !== 'open') {
-          conflicts.push({
-            index,
-            decisionId: entry.decisionId,
-            code: 'decision_closed',
-            message: '该待确认记录已处理或关闭',
-          })
+        const storedIds =
+          Array.isArray(entry.decisionIds) && entry.decisionIds.length > 0
+            ? entry.decisionIds
+            : entry.decisionId
+              ? [entry.decisionId]
+              : []
+        for (const storedId of storedIds) {
+          const stored = storedDecisions.find((candidate) => candidate && candidate.decisionId === storedId)
+          if (!stored) {
+            conflicts.push({
+              index,
+              decisionId: storedId,
+              code: 'not_found',
+              message: '找不到该待确认记录',
+            })
+            return
+          }
+          if (stored.status !== 'open') {
+            conflicts.push({
+              index,
+              decisionId: storedId,
+              code: 'decision_closed',
+              message: '该待确认记录已处理或关闭',
+            })
+            return
+          }
         }
       }
     })
