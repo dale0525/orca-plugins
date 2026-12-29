@@ -36,17 +36,18 @@ import {
 import type { WorkerReleaseResult } from '../src/protocol.ts'
 import { buildReturnCommandHint } from '../src/protocol.ts'
 
-type Call = { file: string; args: string[] }
+type CallOptions = { timeoutMs: number; maxBuffer?: number; env?: Record<string, string | undefined> }
+type Call = { file: string; args: string[]; options: CallOptions }
 
 function fakeExec(
-  handler: (file: string, args: string[]) => ExecFileResult | Promise<ExecFileResult>,
+  handler: (file: string, args: string[], options: CallOptions) => ExecFileResult | Promise<ExecFileResult>,
 ): { execFile: ExecFileFn; calls: Call[] } {
   const calls: Call[] = []
   return {
     calls,
-    execFile: async (file, args) => {
-      calls.push({ file, args })
-      return handler(file, args)
+    execFile: async (file, args, options) => {
+      calls.push({ file, args, options })
+      return handler(file, args, options)
     },
   }
 }
@@ -334,6 +335,100 @@ test('agentSend probe failure falls back to try-then-fallback and caches the pro
   }
 })
 
+test('concurrent first agentSend calls spawn the --help probe only once', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-agent-send-'))
+  let helpCalls = 0
+  let releaseHelp: () => void = () => undefined
+  const helpGate = new Promise<void>((resolve) => {
+    releaseHelp = resolve
+  })
+  const { execFile, calls } = fakeExec(async (_file, args) => {
+    if (args.includes('--help')) {
+      helpCalls += 1
+      await helpGate
+      return ok('Usage: orca agent send <id> <text>\nOptions:\n  --text-file <path>\n  --json')
+    }
+    if (args.includes('--text-file')) {
+      return ok(JSON.stringify({ ok: true, result: { requestId: 'req-c', delivery: 'admitted_queued' } }))
+    }
+    return fail('unexpected')
+  })
+  const cli = createOrcaCli({ execFile, tmpDir: root })
+  try {
+    const first = cli.agentSend('chat-1234', 'one')
+    const second = cli.agentSend('chat-1234', 'two')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    assert.equal(helpCalls, 1, 'the in-flight probe promise is shared by concurrent first sends')
+    releaseHelp()
+    const [firstResult, secondResult] = await Promise.all([first, second])
+    assert.equal(firstResult.ok, true)
+    assert.equal(secondResult.ok, true)
+    assert.equal(helpCalls, 1)
+    assert.equal(calls.filter((call) => call.args.includes('--help')).length, 1)
+  } finally {
+    releaseHelp()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('structuredFailureOf falls back to redacted non-empty stdout when stderr is empty', async () => {
+  const { execFile } = fakeExec(() => ({ stdout: 'backend exploded at /Users/alice/private token=SECRET', stderr: '', code: 1 }))
+  const cli = createOrcaCli({ execFile })
+  const failed = await cli.agentRead('chat-1234')
+  assert.equal(failed.ok, false)
+  assert.match(failed.error ?? '', /backend exploded/)
+  assert.equal((failed.error ?? '').includes('/Users/alice'), false, 'stdout fallback is redacted')
+  assert.equal((failed.error ?? '').includes('SECRET'), false, 'credentials in stdout fallback are redacted')
+  assert.equal(failed.errorCode, undefined)
+
+  const plain = createOrcaCli({
+    execFile: fakeExec(() => ({ stdout: 'plain backend failure', stderr: '', code: 2 })).execFile,
+  })
+  const plainRead = await plain.agentRead('chat-1234')
+  assert.equal(plainRead.error, 'plain backend failure', 'stdout text beats bare exit code')
+})
+
+test('agentWait clamps timeout to the CLI bounds and matches the subprocess timeout', async () => {
+  const { execFile, calls } = fakeExec(() =>
+    ok(JSON.stringify({ ok: true, result: { requestId: 'req-x', status: 'done', outcome: 'succeeded' } })),
+  )
+  const cli = createOrcaCli({ execFile })
+  await cli.agentWait('req-x', { timeout: 9999 })
+  assert.deepEqual(calls[0]?.args, ['agent', 'wait', 'req-x', '--timeout', '600', '--json'])
+  assert.equal(calls[0]?.options.timeoutMs, 615_000)
+  await cli.agentWait('req-x', { timeout: 0 })
+  assert.deepEqual(calls[1]?.args, ['agent', 'wait', 'req-x', '--timeout', '1', '--json'])
+  assert.equal(calls[1]?.options.timeoutMs, 16_000)
+})
+
+test('orchestrationDeny rejects empty or confirmation-less receipts instead of reporting success', async () => {
+  const { execFile, calls } = fakeExec((_file, args) => {
+    const dispatch = args[args.indexOf('--dispatch') + 1]
+    if (dispatch === 'ctx_ok') {
+      return ok(JSON.stringify({ ok: true, result: { denied: true, approvalId: 'apr_1' } }))
+    }
+    if (dispatch === 'ctx_empty') return ok('')
+    if (dispatch === 'ctx_no_result') return ok(JSON.stringify({ ok: true }))
+    if (dispatch === 'ctx_empty_result') return ok(JSON.stringify({ ok: true, result: {} }))
+    if (dispatch === 'ctx_null_result') return ok(JSON.stringify({ ok: true, result: null }))
+    if (dispatch === 'ctx_top_level') return ok(JSON.stringify({ ok: true, denied: true, approvalId: 'apr_2' }))
+    return ok(JSON.stringify({ ok: true }))
+  })
+  const cli = createOrcaCli({ execFile })
+  const accepted = await cli.orchestrationDeny({ dispatchId: 'ctx_ok', promptId: 'apr_1', reason: '改用别的方案' })
+  assert.equal(accepted.ok, true)
+  assert.deepEqual(accepted.result, { denied: true, approvalId: 'apr_1' })
+  const topLevel = await cli.orchestrationDeny({ dispatchId: 'ctx_top_level', promptId: 'apr_1', reason: '改用别的方案' })
+  assert.equal(topLevel.ok, true)
+  assert.deepEqual(topLevel.result, { ok: true, denied: true, approvalId: 'apr_2' })
+  for (const dispatchId of ['ctx_empty', 'ctx_no_result', 'ctx_empty_result', 'ctx_null_result']) {
+    const denied = await cli.orchestrationDeny({ dispatchId, promptId: 'apr_1', reason: '改用别的方案' })
+    assert.equal(denied.ok, false, `${dispatchId} must not look successful`)
+    assert.ok(denied.error)
+  }
+  assert.equal(calls.length, 6)
+})
+
 test('agentRead and agentSend reject malformed chat ids without invoking the CLI', async () => {
   const root = mkdtempSync(join(tmpdir(), 'task-flow-agent-send-'))
   const { execFile, calls } = fakeExec(() => ok(JSON.stringify({ ok: true, result: {} })))
@@ -455,12 +550,14 @@ test('agentWait, orchestrationDeny and orchestrationRequestShow parse structured
     reason: null,
   })
   assert.deepEqual(calls[0]?.args, ['agent', 'wait', 'req-done', '--timeout', '30', '--json'])
+  assert.equal(calls[0]?.options.timeoutMs, 45_000, 'subprocess timeout covers the 30s wait plus margin')
 
   const unproven = await cli.agentWait('req-unproven')
   assert.equal(unproven.ok, false)
   assert.equal(unproven.status, 'unproven')
   assert.equal(unproven.reason, 'receipt_unavailable')
   assert.equal(unproven.requestId, 'req-unproven')
+  assert.equal(calls[1]?.options.timeoutMs, 75_000, 'default 60s wait gets a 15s spawn margin')
 
   const denied = await cli.orchestrationDeny({ dispatchId: 'ctx_1', promptId: 'apr_1', reason: '不需要' })
   assert.equal(denied.ok, false)
@@ -531,19 +628,13 @@ test('sendHandoff and worker mutations pass requestId/payload and reject structu
     chat: 'chat-pm',
     subject: 's',
     body: 'b',
-    type: 'worker_done',
-    taskId: 'task_1',
-    dispatchId: 'ctx_1',
-    outcome: 'succeeded',
+    type: 'handoff',
     requestId: 'req-1',
   })
   assert.equal(sent.ok, true)
   const sendArgs = calls[0]?.args ?? []
-  assert.equal(sendArgs.includes('--retry-request'), true)
   assert.equal(sendArgs[sendArgs.indexOf('--retry-request') + 1], 'req-1')
-  assert.equal(sendArgs[sendArgs.indexOf('--task-id') + 1], 'task_1')
-  assert.equal(sendArgs[sendArgs.indexOf('--dispatch-id') + 1], 'ctx_1')
-  assert.equal(sendArgs[sendArgs.indexOf('--outcome') + 1], 'succeeded')
+  assert.equal(sendArgs[sendArgs.indexOf('--type') + 1], 'handoff')
 
   const payloadSent = await cli.sendHandoff({
     bot: 'PM',
@@ -557,6 +648,23 @@ test('sendHandoff and worker mutations pass requestId/payload and reject structu
   assert.equal(payloadArgs[payloadArgs.indexOf('--payload') + 1], '{"kind":"status"}')
   assert.equal(payloadArgs.includes('--task-id'), false)
 
+  const structuredSent = await cli.sendHandoff({
+    bot: 'PM',
+    chat: 'chat-pm',
+    subject: 's',
+    body: 'b',
+    type: 'handoff',
+    taskId: 'task_1',
+    dispatchId: 'ctx_1',
+    requestId: 'req-2',
+  })
+  assert.equal(structuredSent.ok, true)
+  const structuredArgs = calls[2]?.args ?? []
+  assert.equal(structuredArgs[structuredArgs.indexOf('--task-id') + 1], 'task_1')
+  assert.equal(structuredArgs[structuredArgs.indexOf('--dispatch-id') + 1], 'ctx_1')
+  assert.equal(structuredArgs[structuredArgs.indexOf('--retry-request') + 1], 'req-2')
+  assert.equal(structuredArgs.includes('--outcome'), false, 'bot-target handoff does not send worker-only --outcome')
+
   const before = calls.length
   for (const conflict of [{ taskId: 'task_1' }, { dispatchId: 'ctx_1' }, { outcome: 'failed' as const }]) {
     await assert.rejects(
@@ -566,15 +674,27 @@ test('sendHandoff and worker mutations pass requestId/payload and reject structu
   }
   assert.equal(calls.length, before, 'conflicting payload never spawns the CLI')
 
-  assert.equal(await cli.stopWorker('ctx_1', { requestId: 'req-s', payload: '{"a":1}' }), true)
-  assert.equal(await cli.abandonWorker('ctx_2', { payload: '{"a":2}' }), true)
+  assert.equal(await cli.stopWorker('ctx_1', { requestId: 'req-s' }), true)
+  assert.equal(await cli.abandonWorker('ctx_2', { requestId: 'req-a' }), true)
   const released = await cli.releaseWorker('ctx_3', { requestId: 'req-r' })
   assert.equal(released.ok, true)
-  const stopArgs = calls[before]?.args ?? []
-  assert.equal(stopArgs[stopArgs.indexOf('--retry-request') + 1], 'req-s')
-  assert.equal(stopArgs[stopArgs.indexOf('--payload') + 1], '{"a":1}')
-  assert.equal(calls[before + 1]?.args.includes('--payload'), true)
+  assert.equal(calls[before]?.args[calls[before]!.args.indexOf('--retry-request') + 1], 'req-s')
+  assert.equal(calls[before + 1]?.args[calls[before + 1]!.args.indexOf('--retry-request') + 1], 'req-a')
   assert.equal(calls[before + 2]?.args[calls[before + 2]!.args.indexOf('--retry-request') + 1], 'req-r')
+
+  const beforeReject = calls.length
+  for (const call of [
+    () => cli.stopWorker('ctx_1', { payload: '{"a":1}' }),
+    () => cli.abandonWorker('ctx_2', { payload: '{"a":2}' }),
+    () => cli.releaseWorker('ctx_3', { payload: '{"a":3}' }),
+  ]) {
+    await assert.rejects(call, (error: unknown) => {
+      assert.equal((error as { errorCode?: string }).errorCode, 'capability_unsupported')
+      assert.match((error as Error).message, /不支持 --payload/)
+      return true
+    })
+  }
+  assert.equal(calls.length, beforeReject, 'payload on worker mutations never spawns the CLI')
 })
 
 test('a dirty worktree reports every changed file, the branch and the unpushed count', async () => {

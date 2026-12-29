@@ -7,16 +7,19 @@ import { mockHost, mountWorker, type MockHost, type TestWorker } from 'orca/test
 import workerActivate, { deactivate as workerDeactivate } from '../src/worker.ts'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { OrcaCli } from '../src/orca-cli.ts'
-import type { Snapshot, StoredDecision } from '../src/protocol.ts'
+import type { Snapshot, StoredBinding, StoredDecision } from '../src/protocol.ts'
 import {
   LEGACY_STORAGE_KEY,
   MAX_CLOSED_STORED_DECISIONS,
+  MAX_STORED_BINDINGS,
+  MAX_STORED_BINDINGS_BYTES,
   MAX_STORED_DECISIONS_BYTES,
   STORAGE_SHARD_KEYS,
   createWorkerRuntime,
   sanitizeBindings,
   sanitizeDecisions,
   sanitizeSnapshotForLan,
+  trimBindings,
   trimDecisions,
   type RuntimeDeps,
   type WorkerRuntime,
@@ -1772,7 +1775,7 @@ test('sanitizeBindings preserves a valid lastRequestId and drops invalid ones', 
   assert.equal(out[3]?.lastRequestId, 'r'.repeat(128))
 })
 
-test('sanitizeDecisions caps context and answer at 2000 chars while keeping legacy 1000-char samples intact', () => {
+test('sanitizeDecisions caps context and answer at 2000 code points while keeping legacy 1000-char samples intact', () => {
   const base = {
     sessionId: 's',
     targetChatId: 'c',
@@ -1786,9 +1789,280 @@ test('sanitizeDecisions caps context and answer at 2000 chars while keeping lega
   const out = sanitizeDecisions([
     { ...base, decisionId: 'd-2000', context: 'c'.repeat(2000), answer: 'a'.repeat(2000) },
     { ...base, decisionId: 'd-2001', context: 'c'.repeat(2001), answer: 'a'.repeat(2001) },
+    { ...base, decisionId: 'd-emoji-2000', context: '😀'.repeat(2000), answer: '😀'.repeat(2000) },
+    { ...base, decisionId: 'd-emoji-2001', context: '😀'.repeat(2001), answer: '😀'.repeat(2001) },
   ])
   assert.equal(out[0]?.context?.length, 2000)
   assert.equal(out[0]?.answer?.length, 2000)
   assert.equal(out[1]?.context?.length, 2000)
   assert.equal(out[1]?.answer?.length, 2000)
+  assert.equal(out[2]?.context, '😀'.repeat(2000))
+  assert.equal(out[2]?.answer, '😀'.repeat(2000))
+  assert.equal(out[3]?.context, '😀'.repeat(2000), '2001 emoji truncate to 2000 whole code points')
+  assert.equal(out[3]?.answer, '😀'.repeat(2000), 'no lone surrogate is produced')
+  assert.equal(out[3]?.context?.length, 4000)
+})
+
+function fullBindingsWithLastRequestId(): Record<string, unknown>[] {
+  return Array.from({ length: MAX_STORED_BINDINGS }, (_, index) => ({
+    sessionId: `s${String(index).padStart(3, '0')}`.padEnd(128, 'a'),
+    targetChatId: `c${String(index).padStart(3, '0')}`.padEnd(128, 'b'),
+    targetBot: `bot-${index}`.padEnd(128, 'c'),
+    status: 'active',
+    roleTopic: 'R'.repeat(200),
+    currentAction: 'A'.repeat(300),
+    deliveredAt: index + 1,
+    deliveredMessageId: 'M'.repeat(128),
+    deliveredKind: 'K'.repeat(32),
+    updatedAt: index + 1,
+    lastRequestId: `req-${index}`.padEnd(128, 'x'),
+  }))
+}
+
+test('sanitizeBindings and trimBindings enforce the 256 KiB UTF-8 budget by stripping oldest lastRequestId first', () => {
+  const raw = fullBindingsWithLastRequestId()
+  assert.ok(Buffer.byteLength(JSON.stringify(raw), 'utf8') > MAX_STORED_BINDINGS_BYTES)
+  const sanitized = sanitizeBindings(raw)
+  assert.equal(sanitized.length, MAX_STORED_BINDINGS, 'core binding rows are never dropped')
+  assert.ok(Buffer.byteLength(JSON.stringify(sanitized), 'utf8') <= MAX_STORED_BINDINGS_BYTES)
+  const newest = sanitized.find((binding) => binding.updatedAt === MAX_STORED_BINDINGS)
+  const oldest = sanitized.find((binding) => binding.updatedAt === 1)
+  assert.equal(newest?.lastRequestId, `req-${MAX_STORED_BINDINGS - 1}`.padEnd(128, 'x'))
+  assert.equal('lastRequestId' in (oldest as object), false, 'oldest optional lastRequestId is stripped first')
+  assert.ok(sanitized.some((binding) => binding.lastRequestId), 'newest rows keep lastRequestId within budget')
+
+  const trimmed = trimBindings(raw as unknown as StoredBinding[])
+  assert.equal(trimmed.length, MAX_STORED_BINDINGS)
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= MAX_STORED_BINDINGS_BYTES)
+  assert.equal(trimmed[0]?.updatedAt, MAX_STORED_BINDINGS)
+  assert.equal(trimmed[0]?.lastRequestId, `req-${MAX_STORED_BINDINGS - 1}`.padEnd(128, 'x'))
+})
+
+function roundtripCli(): OrcaCli {
+  return {
+    ...emptyCli(),
+    async botList() {
+      return [
+        { id: 'bot-orch', name: 'Orch', agent: 'pi' },
+        { id: 'bot-pm', name: 'PM', agent: 'pi' },
+      ]
+    },
+    async botChats(botId: string) {
+      if (botId === 'bot-orch') {
+        return [{ id: 'chat-root', title: '根任务', closed: false, home: false }]
+      }
+      return [{ id: 'chat-pm', title: 'PM 会话', closed: false, home: false }]
+    },
+    async sendHandoff(input: { chat?: string }) {
+      return {
+        ok: true,
+        message: input.chat === 'new' ? 'chat-new' : input.chat ?? 'chat-pm',
+        messageId: 'msg-roundtrip',
+      }
+    },
+  } as unknown as OrcaCli
+}
+
+test('v2 storage roundtrip persists lastRequestId, 2000-code-point decisions, legacy samples and byte budget', async () => {
+  const at = Date.now() - 60_000
+  const emoji2000 = '😀'.repeat(2000)
+  const legacy1000 = 'L'.repeat(1000)
+  const seeded: Record<string, unknown> = {
+    [STORAGE_SHARD_KEYS.meta]: { schemaVersion: 2, onboardingOpened: true },
+    [STORAGE_SHARD_KEYS.cards]: { cards: {}, todos: [] },
+    [STORAGE_SHARD_KEYS.bindings]: [
+      {
+        sessionId: 'chat-root',
+        targetChatId: 'chat-pm',
+        targetBot: 'PM',
+        status: 'active',
+        lastRequestId: 'req-roundtrip',
+        updatedAt: at + 2,
+      },
+      {
+        sessionId: 'chat-root',
+        targetChatId: 'chat-legacy',
+        targetBot: 'PM',
+        status: 'active',
+        updatedAt: at + 1,
+      },
+    ],
+    [STORAGE_SHARD_KEYS.edges]: [],
+    [STORAGE_SHARD_KEYS.watchdog]: {},
+    [STORAGE_SHARD_KEYS.decisions]: [
+      {
+        decisionId: 'dec-roundtrip-emoji',
+        sessionId: 'chat-root',
+        targetChatId: 'chat-pm',
+        targetBot: 'PM',
+        ask: 'emoji 决策',
+        options: [{ label: 'A' }],
+        context: emoji2000,
+        answer: emoji2000,
+        status: 'resolved',
+        createdAt: at,
+        updatedAt: at,
+        resolvedAt: at,
+      },
+      {
+        decisionId: 'dec-roundtrip-legacy-1000',
+        sessionId: 'chat-root',
+        targetChatId: 'chat-pm',
+        targetBot: 'PM',
+        ask: 'legacy 决策',
+        options: [{ label: 'A' }],
+        context: legacy1000,
+        status: 'resolved',
+        createdAt: at + 1,
+        updatedAt: at + 1,
+        resolvedAt: at + 1,
+      },
+    ],
+  }
+
+  const first = await mountRuntime({ storage: seeded, cli: roundtripCli(), deps: { mcpPort: 0 } })
+  let persisted: Record<string, unknown>
+  try {
+    await settle(first.worker)
+    const url = await waitForRuntimeMcpUrl(first.runtime)
+    const reported = await mcpCall(url, 'taskflow_report', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      body: 'roundtrip report 1',
+    })
+    assert.equal(reported.result.ok, true)
+    const requested = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '往返测试决策',
+      options: [{ label: '好' }],
+      sourceBot: 'PM',
+    })
+    assert.equal(requested.result.ok, true)
+    persisted = JSON.parse(JSON.stringify(first.host.data().storage)) as Record<string, unknown>
+  } finally {
+    await first.worker.deactivate()
+  }
+
+  const persistedBindings = persisted[STORAGE_SHARD_KEYS.bindings] as StoredBinding[]
+  assert.equal(persistedBindings.find((row) => row.targetChatId === 'chat-pm')?.lastRequestId, 'req-roundtrip')
+  assert.equal('lastRequestId' in (persistedBindings.find((row) => row.targetChatId === 'chat-legacy') as object), false)
+  const persistedDecisions = persisted[STORAGE_SHARD_KEYS.decisions] as StoredDecision[]
+  const emojiRow = persistedDecisions.find((row) => row.decisionId === 'dec-roundtrip-emoji')
+  assert.equal(emojiRow?.context, emoji2000)
+  assert.equal(emojiRow?.answer, emoji2000)
+  assert.equal(
+    persistedDecisions.find((row) => row.decisionId === 'dec-roundtrip-legacy-1000')?.context,
+    legacy1000,
+  )
+
+  const second = await mountRuntime({ storage: persisted, cli: roundtripCli(), deps: { mcpPort: 0 } })
+  try {
+    await settle(second.worker)
+    const url = await waitForRuntimeMcpUrl(second.runtime)
+    assert.equal(
+      (
+        await mcpCall(url, 'taskflow_report', {
+          sessionId: 'chat-root',
+          chatId: 'chat-pm',
+          body: 'roundtrip report 2',
+        })
+      ).result.ok,
+      true,
+    )
+    assert.equal(
+      (
+        await mcpCall(url, 'taskflow_request_decision', {
+          sessionId: 'chat-root',
+          chatId: 'chat-pm',
+          ask: '第二轮往返决策',
+          options: [{ label: '好' }],
+          sourceBot: 'PM',
+        })
+      ).result.ok,
+      true,
+    )
+    const reloaded = second.host.data().storage as Record<string, unknown>
+    const reloadedBindings = reloaded[STORAGE_SHARD_KEYS.bindings] as StoredBinding[]
+    assert.equal(reloadedBindings.find((row) => row.targetChatId === 'chat-pm')?.lastRequestId, 'req-roundtrip')
+    assert.equal('lastRequestId' in (reloadedBindings.find((row) => row.targetChatId === 'chat-legacy') as object), false)
+    const reloadedDecisions = reloaded[STORAGE_SHARD_KEYS.decisions] as StoredDecision[]
+    assert.equal(reloadedDecisions.find((row) => row.decisionId === 'dec-roundtrip-emoji')?.context, emoji2000)
+    assert.equal(reloadedDecisions.find((row) => row.decisionId === 'dec-roundtrip-emoji')?.answer, emoji2000)
+    assert.equal(
+      reloadedDecisions.find((row) => row.decisionId === 'dec-roundtrip-legacy-1000')?.context,
+      legacy1000,
+    )
+    assert.ok(reloadedDecisions.some((row) => row.ask === '第二轮往返决策'))
+  } finally {
+    await second.worker.deactivate()
+  }
+})
+
+test('v2 storage roundtrip enforces the bindings byte budget for 200 full lastRequestId rows', async () => {
+  const rows = fullBindingsWithLastRequestId()
+  const firstRow = rows[0]!
+  firstRow.sessionId = 'chat-root'
+  firstRow.targetChatId = 'chat-pm'
+  firstRow.targetBot = 'PM'
+  firstRow.updatedAt = 1
+  const seeded: Record<string, unknown> = {
+    [STORAGE_SHARD_KEYS.meta]: { schemaVersion: 2, onboardingOpened: true },
+    [STORAGE_SHARD_KEYS.cards]: { cards: {}, todos: [] },
+    [STORAGE_SHARD_KEYS.bindings]: rows,
+    [STORAGE_SHARD_KEYS.edges]: [],
+    [STORAGE_SHARD_KEYS.watchdog]: {},
+    [STORAGE_SHARD_KEYS.decisions]: [],
+  }
+  assert.ok(Buffer.byteLength(JSON.stringify(rows), 'utf8') > MAX_STORED_BINDINGS_BYTES)
+
+  const first = await mountRuntime({ storage: seeded, cli: roundtripCli(), deps: { mcpPort: 0 } })
+  let persisted: Record<string, unknown>
+  try {
+    await settle(first.worker)
+    const url = await waitForRuntimeMcpUrl(first.runtime)
+    assert.equal(
+      (
+        await mcpCall(url, 'taskflow_report', {
+          sessionId: 'chat-root',
+          chatId: 'chat-pm',
+          body: 'budget report 1',
+        })
+      ).result.ok,
+      true,
+    )
+    persisted = JSON.parse(JSON.stringify(first.host.data().storage)) as Record<string, unknown>
+  } finally {
+    await first.worker.deactivate()
+  }
+  const persistedRows = persisted[STORAGE_SHARD_KEYS.bindings] as StoredBinding[]
+  assert.equal(persistedRows.length, MAX_STORED_BINDINGS)
+  assert.ok(Buffer.byteLength(JSON.stringify(persistedRows), 'utf8') <= MAX_STORED_BINDINGS_BYTES)
+  assert.equal(persistedRows.find((row) => row.updatedAt === MAX_STORED_BINDINGS)?.lastRequestId, `req-${MAX_STORED_BINDINGS - 1}`.padEnd(128, 'x'))
+
+  const second = await mountRuntime({ storage: persisted, cli: roundtripCli(), deps: { mcpPort: 0 } })
+  try {
+    await settle(second.worker)
+    const url = await waitForRuntimeMcpUrl(second.runtime)
+    assert.equal(
+      (
+        await mcpCall(url, 'taskflow_report', {
+          sessionId: 'chat-root',
+          chatId: 'chat-pm',
+          body: 'budget report 2',
+        })
+      ).result.ok,
+      true,
+    )
+    const reloaded = second.host.data().storage as Record<string, unknown>
+    const reloadedRows = reloaded[STORAGE_SHARD_KEYS.bindings] as StoredBinding[]
+    assert.equal(reloadedRows.length, MAX_STORED_BINDINGS)
+    assert.ok(Buffer.byteLength(JSON.stringify(reloadedRows), 'utf8') <= MAX_STORED_BINDINGS_BYTES)
+    assert.equal(
+      reloadedRows.find((row) => row.updatedAt === MAX_STORED_BINDINGS)?.lastRequestId,
+      `req-${MAX_STORED_BINDINGS - 1}`.padEnd(128, 'x'),
+    )
+  } finally {
+    await second.worker.deactivate()
+  }
 })

@@ -5,6 +5,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import {
   DECISION_TEXT_MAX_LENGTH,
   WORKER_ROUTE_PROFILE_NAME_MAX_LENGTH,
+  codePointLength,
+  truncateByCodePoints,
   validateWorkerRouteProfileName,
   type DecisionOption,
   type RawItemQuestion,
@@ -287,7 +289,7 @@ function textField(
   if (typeof raw !== 'string') return { ok: false, error: `${key} 必须是字符串` }
   const value = raw.trim()
   if (options.required && value.length === 0) return { ok: false, error: `${key} 不能为空` }
-  if (value.length > options.max) return { ok: false, error: `${key} 超过长度上限 ${options.max}` }
+  if (codePointLength(value) > options.max) return { ok: false, error: `${key} 超过长度上限 ${options.max}` }
   const control = options.multiline ? MULTILINE_CONTROL : SINGLE_LINE_CONTROL
   if (control.test(value)) return { ok: false, error: `${key} 含非法控制字符` }
   return { ok: true, value }
@@ -547,21 +549,22 @@ export function parseQuestionForDecision(
   fallbackTitle: string,
 ): { ask: string; options: DecisionOption[]; recommended?: string; multi?: boolean; context?: string } {
   const first = Array.isArray(question?.decisions) ? question.decisions[0] : undefined
-  const ask = (first?.question ?? first?.prompt ?? question?.gist ?? question?.text ?? fallbackTitle ?? '')
-    .trim()
-    .slice(0, 140)
+  const ask = truncateByCodePoints(
+    (first?.question ?? first?.prompt ?? question?.gist ?? question?.text ?? fallbackTitle ?? '').trim(),
+    140,
+  )
   const options: DecisionOption[] = []
   let recommended: string | undefined
   const replies = first?.replies ?? first?.options ?? []
   for (const reply of replies) {
-    const label = (reply?.label ?? '').trim().slice(0, 80)
+    const label = truncateByCodePoints((reply?.label ?? '').trim(), 80)
     if (!label) continue
     if (options.some((option) => option.label === label)) continue
-    const detail = (reply?.detail ?? '').trim().slice(0, 200)
+    const detail = truncateByCodePoints((reply?.detail ?? '').trim(), 200)
     options.push({ label, ...(detail ? { detail } : {}) })
     if (reply?.recommended === true && recommended === undefined) recommended = label
   }
-  const context = (question?.text ?? '').trim().slice(0, DECISION_TEXT_MAX_LENGTH)
+  const context = truncateByCodePoints((question?.text ?? '').trim(), DECISION_TEXT_MAX_LENGTH)
   return {
     ask: ask.length > 0 ? ask : '需要你确认',
     options,

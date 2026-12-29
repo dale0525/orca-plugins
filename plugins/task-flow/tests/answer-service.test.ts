@@ -72,6 +72,23 @@ test('parseSharedAnswerInput accepts 2000-char text, rejects 2001 and keeps batc
   })
   assert.equal(tooLong.ok, false)
 
+  const emoji1001 = parseSharedAnswerInput('chat-pm', {
+    decisionId: 'dec-1',
+    answers: [{ questionIndex: 0, optionIndexes: [], text: '😀'.repeat(1001) }],
+  })
+  assert.equal(emoji1001.ok, true, '1001 emoji count as 1001 code points')
+  const emoji2000 = parseSharedAnswerInput('chat-pm', {
+    decisionId: 'dec-1',
+    answers: [{ questionIndex: 0, optionIndexes: [], text: '😀'.repeat(2000) }],
+  })
+  assert.equal(emoji2000.ok, true)
+  assert.equal(emoji2000.ok && emoji2000.value.answers[0]?.text, '😀'.repeat(2000))
+  const emoji2001 = parseSharedAnswerInput('chat-pm', {
+    decisionId: 'dec-1',
+    answers: [{ questionIndex: 0, optionIndexes: [], text: '😀'.repeat(2001) }],
+  })
+  assert.equal(emoji2001.ok, false)
+
   const item = parseSharedAnswerInput('chat-pm', {
     itemNumber: 7,
     itemVersion: 3,

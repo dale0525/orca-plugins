@@ -563,6 +563,27 @@ export type DecisionOption = {
 /** Shared hard upper bound for decision context / answer text on desktop, mobile and MCP. */
 export const DECISION_TEXT_MAX_LENGTH = 2000
 
+/** Counts Unicode code points (so an emoji counts as one, matching JSON Schema maxLength). */
+export function codePointLength(value: string): number {
+  let count = 0
+  for (const _codePoint of value) count += 1
+  return count
+}
+
+/** Truncates by Unicode code points without ever splitting a surrogate pair. */
+export function truncateByCodePoints(value: string, max: number): string {
+  if (max <= 0) return ''
+  if (value.length <= max) return value
+  let out = ''
+  let count = 0
+  for (const codePoint of value) {
+    if (count >= max) break
+    out += codePoint
+    count += 1
+  }
+  return out
+}
+
 /** One structured decision relayed from a downstream chat to the orchestrator. */
 export type StoredDecision = {
   decisionId: string

@@ -60,6 +60,10 @@ export function pathPresenceOf(path: string): 'present' | 'absent' | 'unknown' {
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000
+/** `orca agent wait` defaults to 60s and caps at 600s; add spawn margin so the child is never killed early. */
+const AGENT_WAIT_DEFAULT_SECONDS = 60
+const AGENT_WAIT_MAX_SECONDS = 600
+const AGENT_WAIT_TIMEOUT_MARGIN_SECONDS = 15
 const GIT_TIMEOUT_MS = 8_000
 /** A dispatch-show probe is supplementary ownership: a hung CLI must not hold a whole refresh. */
 const DISPATCH_SHOW_TIMEOUT_MS = 3_000
@@ -509,15 +513,8 @@ export type HandoffInput = {
   chat?: string
   subject: string
   body: string
-  type?:
-    | 'handoff'
-    | 'question'
-    | 'status'
-    | 'worker_done'
-    | 'escalation'
-    | 'decision_gate'
-    | 'dispatch'
-    | 'merge_ready'
+  /** Bot-target types accepted by `orca orchestration send --to bot:<name>`; worker-only lifecycle types are not part of this contract. */
+  type?: 'handoff' | 'question' | 'status'
   /** Replay an earlier orchestration mutation request by id (`--retry-request`). */
   requestId?: string
   /** Raw structured payload JSON (`--payload`); mutually exclusive with taskId/dispatchId/outcome. */
@@ -935,9 +932,17 @@ function structuredFailureOf(
   fallbackMessage?: string,
 ): { error: string; errorCode?: string; errorObject?: CliErrorEnvelope } {
   const structured = parseCliErrorEnvelope(result.stdout)
-  const stderrText = result.stderr.trim().slice(0, 300)
+  const rawSnippet = (text: string): string =>
+    redactSensitiveText(text.trim()).slice(0, 300)
+  const stderrText = rawSnippet(result.stderr)
+  const stdoutText = rawSnippet(result.stdout)
   const message =
-    structured?.message ?? (stderrText.length > 0 ? stderrText : fallbackMessage ?? `退出码 ${result.code}`)
+    structured?.message ??
+    (stderrText.length > 0
+      ? stderrText
+      : stdoutText.length > 0
+        ? stdoutText
+        : fallbackMessage ?? `退出码 ${result.code}`)
   const code = structured?.code
   const error =
     code !== undefined && !message.toLowerCase().includes(code.toLowerCase())
@@ -963,6 +968,23 @@ function assertPayloadCompatible(
   if (conflicts.length > 0) {
     throw new Error(`--payload 不能与 ${conflicts.join(' / ')} 同时使用`)
   }
+}
+
+/** Structured failure raised when the installed Orca CLI command has no such capability. */
+export class CapabilityUnsupportedError extends Error {
+  readonly errorCode = 'capability_unsupported' as const
+  constructor(message: string) {
+    super(message)
+    this.name = 'CapabilityUnsupportedError'
+  }
+}
+
+/** Orca 1.4.326 worker-stop/worker-release/worker-abandon have no `--payload` flag; never pass it through. */
+function assertWorkerPayloadSupported(command: string, options?: WorkerMutationOptions): void {
+  if (options?.payload === undefined) return
+  throw new CapabilityUnsupportedError(
+    `orca orchestration ${command} 当前不支持 --payload；请改用 --retry-request 或省略 payload`,
+  )
 }
 
 /**
@@ -1508,17 +1530,24 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
    * knows `--text-file`. Unknown/failed help output keeps the legacy try-then-fallback path.
    */
   type AgentSendTextFileSupport = 'supported' | 'unsupported' | 'unknown'
-  let agentSendTextFileSupport: AgentSendTextFileSupport | null = null
-  const probeAgentSendTextFile = async (): Promise<AgentSendTextFileSupport> => {
-    if (agentSendTextFileSupport !== null) return agentSendTextFileSupport
-    const result = await run(['agent', 'send', '--help'], 5_000, 'background', 1024 * 1024)
-    const help = result.code === 0 ? result.stdout.trim() : ''
-    if (help.length === 0) agentSendTextFileSupport = 'unknown'
-    else if (help.includes('--text-file')) agentSendTextFileSupport = 'supported'
-    else if (/usage:\s*orca\s+agent\s+send/i.test(help) || /\boptions:/i.test(help)) {
-      agentSendTextFileSupport = 'unsupported'
-    } else agentSendTextFileSupport = 'unknown'
-    return agentSendTextFileSupport
+  // Scoped to this CLI instance (one resolved executable + one injected runner). The in-flight
+  // promise is shared by concurrent first sends so `--help` is spawned once, not once per caller.
+  let agentSendTextFileProbe: Promise<AgentSendTextFileSupport> | null = null
+  const probeAgentSendTextFile = (): Promise<AgentSendTextFileSupport> => {
+    if (agentSendTextFileProbe) return agentSendTextFileProbe
+    agentSendTextFileProbe = (async (): Promise<AgentSendTextFileSupport> => {
+      try {
+        const result = await run(['agent', 'send', '--help'], 5_000, 'background', 1024 * 1024)
+        const help = result.code === 0 ? result.stdout.trim() : ''
+        if (help.length === 0) return 'unknown'
+        if (help.includes('--text-file')) return 'supported'
+        if (/usage:\s*orca\s+agent\s+send/i.test(help) || /\boptions:/i.test(help)) return 'unsupported'
+        return 'unknown'
+      } catch {
+        return 'unknown'
+      }
+    })()
+    return agentSendTextFileProbe
   }
 
   /**
@@ -1881,8 +1910,16 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       if (result.code !== 0 || envelope?.ok === false) {
         return { ok: false, ...structuredFailureOf(result) }
       }
-      const payload = recordOf(envelope?.result) ?? recordOf(envelope)
-      return { ok: true, ...(payload ? { result: payload } : {}) }
+      if (!envelope) {
+        return { ok: false, error: 'orca orchestration deny 没有返回可解析的确认回执' }
+      }
+      const payload =
+        envelope.result === undefined ? recordOf(envelope) : recordOf(envelope.result)
+      const hasConfirmation = payload !== null && Object.keys(payload).some((key) => key !== 'ok')
+      if (!hasConfirmation) {
+        return { ok: false, error: 'orca orchestration deny 没有返回确认信息，拒绝按成功处理' }
+      }
+      return { ok: true, result: payload }
     },
     async orchestrationRequestShow(requestId) {
       const request = String(requestId ?? '').trim()
@@ -2003,7 +2040,7 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
           envelope = closeEnvelope(result.stdout)
           const firstErrorText = `${typeof envelope?.error?.message === 'string' ? envelope.error.message : ''}\n${result.stderr}`.toLowerCase()
           if (result.code !== 0 && /unknown flag[^\n]*--text-file/.test(firstErrorText)) {
-            agentSendTextFileSupport = 'unsupported'
+            agentSendTextFileProbe = Promise.resolve('unsupported')
             result = await run([...baseArgs, `--text=${text}`, '--json'], 15_000, 'interactive', 4 * 1024 * 1024)
             envelope = closeEnvelope(result.stdout)
           }
@@ -2044,12 +2081,15 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
         return { ok: false, requestId: null, status: null, outcome: null, reason: null, error: '缺少请求 id' }
       }
       const args = ['agent', 'wait', request]
-      if (typeof waitOptions?.timeout === 'number' && Number.isFinite(waitOptions.timeout)) {
-        const timeoutSeconds = Math.max(1, Math.min(600, Math.trunc(waitOptions.timeout)))
-        args.push('--timeout', String(timeoutSeconds))
+      const requested = waitOptions?.timeout
+      let waitSeconds = AGENT_WAIT_DEFAULT_SECONDS
+      if (typeof requested === 'number' && Number.isFinite(requested)) {
+        waitSeconds = Math.max(1, Math.min(AGENT_WAIT_MAX_SECONDS, Math.trunc(requested)))
+        args.push('--timeout', String(waitSeconds))
       }
       args.push('--json')
-      const result = await run(args, timeoutMs, 'interactive', 4 * 1024 * 1024)
+      const waitTimeoutMs = (waitSeconds + AGENT_WAIT_TIMEOUT_MARGIN_SECONDS) * 1000
+      const result = await run(args, waitTimeoutMs, 'interactive', 4 * 1024 * 1024)
       const envelope = closeEnvelope(result.stdout)
       const payload =
         envelope?.ok !== false ? recordOf(envelope?.result) ?? recordOf(envelope) : null
@@ -2248,10 +2288,9 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       }
     },
     async stopWorker(dispatchId, mutationOptions) {
-      assertPayloadCompatible(mutationOptions?.payload, {})
+      assertWorkerPayloadSupported('worker-stop', mutationOptions)
       const args = ['orchestration', 'worker-stop', '--dispatch', dispatchId]
       if (mutationOptions?.requestId?.trim()) args.push('--retry-request', mutationOptions.requestId.trim())
-      if (mutationOptions?.payload !== undefined) args.push('--payload', mutationOptions.payload)
       args.push('--json')
       const result = await run(args)
       if (result.code !== 0) {
@@ -2260,10 +2299,9 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       return result.code === 0
     },
     async abandonWorker(dispatchId, mutationOptions) {
-      assertPayloadCompatible(mutationOptions?.payload, {})
+      assertWorkerPayloadSupported('worker-abandon', mutationOptions)
       const args = ['orchestration', 'worker-abandon', '--dispatch', dispatchId]
       if (mutationOptions?.requestId?.trim()) args.push('--retry-request', mutationOptions.requestId.trim())
-      if (mutationOptions?.payload !== undefined) args.push('--payload', mutationOptions.payload)
       args.push('--json')
       const result = await run(args)
       if (result.code !== 0) {
@@ -2272,10 +2310,9 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       return result.code === 0
     },
     async releaseWorker(dispatchId, mutationOptions) {
-      assertPayloadCompatible(mutationOptions?.payload, {})
+      assertWorkerPayloadSupported('worker-release', mutationOptions)
       const args = ['orchestration', 'worker-release', '--dispatch', dispatchId]
       if (mutationOptions?.requestId?.trim()) args.push('--retry-request', mutationOptions.requestId.trim())
-      if (mutationOptions?.payload !== undefined) args.push('--payload', mutationOptions.payload)
       args.push('--json')
       const result = await run(args)
       const payload = jsonPayload(result.stdout)

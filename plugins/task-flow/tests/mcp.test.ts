@@ -141,6 +141,14 @@ test('request_decision validation enforces ask <= 140, option limits, unique lab
   const contextResult = validateRequestDecisionInput({ ...base, context: ` ${fullContext} ` })
   assert.equal(contextResult.ok, true)
   assert.equal(contextResult.ok && contextResult.value.context, fullContext)
+  const emoji1001 = '😀'.repeat(1001)
+  const emoji2000 = '😀'.repeat(2000)
+  const emoji2001 = '😀'.repeat(2001)
+  assert.equal(validateRequestDecisionInput({ ...base, context: emoji1001 }).ok, true, '1001 emoji = 1001 code points')
+  const emojiContext = validateRequestDecisionInput({ ...base, context: emoji2000 })
+  assert.equal(emojiContext.ok, true)
+  assert.equal(emojiContext.ok && emojiContext.value.context, emoji2000, '2000 emoji are not truncated')
+  assert.equal(validateRequestDecisionInput({ ...base, context: emoji2001 }).ok, false, '2001 emoji rejected')
   assert.equal(validateRequestDecisionInput({ ...base, unknown: 1 }).ok, false)
   assert.equal(
     validateRequestDecisionInput({ ...base, context: '第一行\n第二行\t补充' }).ok,
@@ -162,6 +170,11 @@ test('answer_decision and close_downstream validation reject bad shapes', () => 
   const answerResult = validateAnswerDecisionInput({ decisionId: 'dec-1', answer: ` ${fullAnswer} ` })
   assert.equal(answerResult.ok, true)
   assert.equal(answerResult.ok && answerResult.value.answer, fullAnswer)
+  assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1', answer: '😀'.repeat(1001) }).ok, true)
+  const emojiAnswer = validateAnswerDecisionInput({ decisionId: 'dec-1', answer: '😀'.repeat(2000) })
+  assert.equal(emojiAnswer.ok, true)
+  assert.equal(emojiAnswer.ok && emojiAnswer.value.answer, '😀'.repeat(2000))
+  assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1', answer: '😀'.repeat(2001) }).ok, false)
   assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1', answer: 'bad\0answer' }).ok, false)
   assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1', answer: 'bad\u0007answer' }).ok, false)
   assert.equal(validateCloseDownstreamInput({ chatId: 'chat-pm' }).ok, true)
@@ -242,6 +255,18 @@ test('parseQuestionForDecision reads the needs-you question card structure', () 
   const fallback = parseQuestionForDecision(null, '只有标题')
   assert.equal(fallback.ask, '只有标题')
   assert.deepEqual(fallback.options, [])
+})
+
+test('parseQuestionForDecision truncates 2001 emoji to 2000 code points without splitting surrogates', () => {
+  const parsed = parseQuestionForDecision(
+    {
+      text: '😀'.repeat(2001),
+      decisions: [{ question: '要不要合并', replies: [{ label: '合并' }] }],
+    },
+    'fallback',
+  )
+  assert.equal(parsed.context, '😀'.repeat(2000))
+  assert.equal(parsed.context?.length, 4000)
 })
 
 test('decision handoff body carries the machine-readable payload and standard card steps', () => {
@@ -344,7 +369,7 @@ test('decision context/answer cap is 2000 chars end-to-end through the MCP handl
   assert.equal(requestTool?.inputSchema.properties.context?.maxLength, 2000)
   assert.equal(answerTool?.inputSchema.properties.answer?.maxLength, 2000)
 
-  const context = '背'.repeat(2000)
+  const context = '😀'.repeat(2000)
   const requestOk = (await handle({
     jsonrpc: '2.0',
     id: 2,
@@ -374,14 +399,14 @@ test('decision context/answer cap is 2000 chars end-to-end through the MCP handl
         chatId: 'chat-pm',
         ask: '要不要合并',
         options: [{ label: '合并' }],
-        context: 'x'.repeat(2001),
+        context: '😀'.repeat(2001),
       },
     },
   })) as { result: { isError?: boolean; content: { text: string }[] } }
   assert.equal(requestTooLong.result.isError, true)
   assert.equal(JSON.parse(requestTooLong.result.content[0]!.text).ok, false)
 
-  const answer = '答'.repeat(2000)
+  const answer = '😀'.repeat(2000)
   const answerOk = (await handle({
     jsonrpc: '2.0',
     id: 4,
@@ -400,7 +425,7 @@ test('decision context/answer cap is 2000 chars end-to-end through the MCP handl
     method: 'tools/call',
     params: {
       name: 'taskflow_answer_decision',
-      arguments: { decisionId: 'dec-1', answer: 'x'.repeat(2001) },
+      arguments: { decisionId: 'dec-1', answer: '😀'.repeat(2001) },
     },
   })) as { result: { isError?: boolean; content: { text: string }[] } }
   assert.equal(answerTooLong.result.isError, true)

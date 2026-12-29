@@ -70,6 +70,7 @@ import {
   DECISION_MARKER,
   DECISION_TEXT_MAX_LENGTH,
   DOWNGRADE_MARKER,
+  truncateByCodePoints,
   NO_REPLY_HINT,
   OWNER_ANSWER_MARKER,
   OWNER_ANSWER_PROTOCOL_MARKER,
@@ -305,6 +306,8 @@ const MAX_ORCHESTRATOR_OWN_TERMINALS = 256
 const ROOT_CLOSE_SETTLE_MS = 10_000
 /** Capacity / expiry bounds for plugin-owned structured bindings and decisions. */
 export const MAX_STORED_BINDINGS = 200
+/** Hard UTF-8 byte budget for the bindings shard (matches Orca's 256 KiB shard cap). */
+export const MAX_STORED_BINDINGS_BYTES = 256 * 1024
 /** Retained for API compatibility; open decisions are no longer capped, only closed rows are. */
 export const MAX_STORED_DECISIONS = 200
 /** Closed (resolved/dismissed) decisions kept by updatedAt desc before the 180KB byte budget pass. */
@@ -662,7 +665,7 @@ export function sanitizeBindings(raw: unknown): StoredBinding[] {
       updatedAt: typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt) ? record.updatedAt : 0,
     })
   }
-  return out
+  return enforceBindingsByteBudget(out)
 }
 
 /** Keeps only well-shaped persisted delegation edges; missing/invalid fields are dropped, never invented. */
@@ -715,9 +718,13 @@ export function sanitizeDecisions(raw: unknown): StoredDecision[] {
     }
     const recommended = typeof record.recommended === 'string' ? record.recommended.trim().slice(0, 80) : ''
     const context =
-      typeof record.context === 'string' ? record.context.trim().slice(0, DECISION_TEXT_MAX_LENGTH) : ''
+      typeof record.context === 'string'
+        ? truncateByCodePoints(record.context.trim(), DECISION_TEXT_MAX_LENGTH)
+        : ''
     const answer =
-      typeof record.answer === 'string' ? record.answer.trim().slice(0, DECISION_TEXT_MAX_LENGTH) : ''
+      typeof record.answer === 'string'
+        ? truncateByCodePoints(record.answer.trim(), DECISION_TEXT_MAX_LENGTH)
+        : ''
     const routedToChatId = typeof record.routedToChatId === 'string' ? record.routedToChatId.trim().slice(0, 128) : ''
     const requestFingerprint =
       typeof record.requestFingerprint === 'string' && /^[0-9a-f]{64}$/i.test(record.requestFingerprint)
@@ -759,9 +766,45 @@ export function sanitizeDecisions(raw: unknown): StoredDecision[] {
   return out
 }
 
-/** Keeps the newest 200 bindings (oldest released rows fall away first by updatedAt). */
+function bindingsJsonBytes(bindings: readonly StoredBinding[]): number {
+  return Buffer.byteLength(JSON.stringify(bindings), 'utf8')
+}
+
+/**
+ * Keeps the bindings shard within its UTF-8 byte budget by stripping optional `lastRequestId` from
+ * the oldest rows first; core binding rows stay intact. Only a pathological core payload that still
+ * exceeds the budget falls back to dropping the oldest rows.
+ */
+function enforceBindingsByteBudget(bindings: StoredBinding[]): StoredBinding[] {
+  if (bindingsJsonBytes(bindings) <= MAX_STORED_BINDINGS_BYTES) return bindings
+  const out = bindings.map((binding) => ({ ...binding }))
+  const oldestFirst = out
+    .map((binding, index) => ({
+      index,
+      updatedAt: Number.isFinite(binding.updatedAt) ? binding.updatedAt : 0,
+    }))
+    .sort((left, right) => left.updatedAt - right.updatedAt || left.index - right.index)
+  for (const { index } of oldestFirst) {
+    const binding = out[index]
+    if (!binding || binding.lastRequestId === undefined) continue
+    delete binding.lastRequestId
+    if (bindingsJsonBytes(out) <= MAX_STORED_BINDINGS_BYTES) return out
+  }
+  while (out.length > 0 && bindingsJsonBytes(out) > MAX_STORED_BINDINGS_BYTES) {
+    let oldestIndex = 0
+    for (let index = 1; index < out.length; index += 1) {
+      if ((out[index]?.updatedAt ?? 0) < (out[oldestIndex]?.updatedAt ?? 0)) oldestIndex = index
+    }
+    out.splice(oldestIndex, 1)
+  }
+  return out
+}
+
+/** Keeps the newest 200 bindings (oldest released rows fall away first by updatedAt) within budget. */
 export function trimBindings(bindings: readonly StoredBinding[]): StoredBinding[] {
-  return [...bindings].sort((left, right) => right.updatedAt - left.updatedAt).slice(0, MAX_STORED_BINDINGS)
+  return enforceBindingsByteBudget(
+    [...bindings].sort((left, right) => right.updatedAt - left.updatedAt).slice(0, MAX_STORED_BINDINGS),
+  )
 }
 
 /** Redact local paths / credentials from a dismiss reason and bound it to 500 characters. */

@@ -5,6 +5,7 @@ import { buildOwnerAnswerMessage, isNeedsYouStatus, normalizeDecisionItem } from
 import type { OrcaCli } from './orca-cli.ts'
 import {
   DECISION_TEXT_MAX_LENGTH,
+  codePointLength,
   type MobileDecisionQuestion,
   type NeedsYouBatchConflict,
   type RawItem,
@@ -169,7 +170,7 @@ export const parseSharedAnswerInput = (
     if (entry.text !== undefined && entry.text !== null) {
       if (typeof entry.text !== 'string') return { ok: false, error: '补充说明必须是文本' }
       const trimmed = entry.text.trim()
-      if (trimmed.length > DECISION_TEXT_MAX_LENGTH) return { ok: false, error: '补充说明过长（最多 2000 字）' }
+      if (codePointLength(trimmed) > DECISION_TEXT_MAX_LENGTH) return { ok: false, error: '补充说明过长（最多 2000 字）' }
       if (trimmed.length > 0) text = trimmed
     }
     if (optionIndexes.length === 0 && text === undefined) {
