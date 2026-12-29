@@ -325,7 +325,7 @@ export type AnswerServiceDeps = {
   sendLocks: Set<string>
   dedupeMs?: number
   /** Fire-and-forget background follow-up for a successful agent.send request id. */
-  scheduleAgentWait?: (requestId: string) => void
+  scheduleAgentWait?: (requestId: string, chatId?: string) => void
 }
 
 export type AnswerService = {
@@ -479,7 +479,7 @@ export function createAnswerService(deps: AnswerServiceDeps): AnswerService {
               error: `发送拍板答复失败：${sent.error ?? '未知错误'}`,
             }
           }
-          if (sent.requestId) deps.scheduleAgentWait?.(sent.requestId)
+          if (sent.requestId) deps.scheduleAgentWait?.(sent.requestId, info.chatId)
           return {
             ok: true,
             requestId: sent.requestId ?? null,
@@ -530,7 +530,7 @@ export function createAnswerService(deps: AnswerServiceDeps): AnswerService {
             error: `发送拍板答复失败：${sent.error ?? '未知错误'}`,
           }
         }
-        if (sent.requestId) deps.scheduleAgentWait?.(sent.requestId)
+        if (sent.requestId) deps.scheduleAgentWait?.(sent.requestId, info.chatId)
         return { ok: true, requestId: sent.requestId ?? null, itemNumber: null, decisionId, sentAt: deps.now() }
       } finally {
         deps.sendLocks.delete(normalizedChat)
@@ -751,7 +751,7 @@ export function createAnswerService(deps: AnswerServiceDeps): AnswerService {
             error: `发送拍板答复失败：${sent.error ?? '未知错误'}`,
           }
         }
-        if (sent.requestId) deps.scheduleAgentWait?.(sent.requestId)
+        if (sent.requestId) deps.scheduleAgentWait?.(sent.requestId, info.chatId)
         return { ok: true, sent: input.entries.length, sentAt: deps.now(), requestId: sent.requestId ?? null }
       } finally {
         deps.sendLocks.delete(normalizedChat)

@@ -8,12 +8,18 @@ import {
 import { classifyCloseRefusal, conditionBSatisfied, type ChatCleanupFacts } from '../src/cleanup-orchestrator.ts'
 import {
   buildGraph,
+  flowStatusOfNode,
   hasDeliveredEvidence,
   isNonBlockingHelper,
   propagateDispatchOwners,
   type GraphInput,
 } from '../src/graph-builder.ts'
-import { isPermanentDeliveryFailure, mergeAgentRows, closeoutReplySeen } from '../src/runtime.ts'
+import {
+  isPermanentDeliveryFailure,
+  mergeAgentRows,
+  closeoutReplySeen,
+  sanitizeBotChoicesForWire,
+} from '../src/runtime.ts'
 import {
   recordHardRefusalForAlert,
   scanWatchdog,
@@ -113,6 +119,37 @@ test('v0.16: lastTurn open keeps a long-silent downstream in progress, settled d
   )
   // Missing lastTurn falls back to the 15-minute silence rule.
   assert.equal(hasDeliveredEvidence(planned, { now: NOW }), true)
+  // An open turn vetoes even rootItemDone and a stale persisted deliveredAt.
+  assert.equal(
+    hasDeliveredEvidence(planned, {
+      now: NOW,
+      lastTurn: { state: 'open' },
+      rootItemDone: true,
+      replyArrived: true,
+      binding: {
+        sessionId: 'chat-root',
+        targetChatId: 'chat-pm',
+        targetBot: 'PM',
+        status: 'active',
+        updatedAt: new Date(NOW - 2 * MINUTE).toISOString(),
+        deliveredAt: NOW - MINUTE,
+      } as never,
+    }),
+    false,
+  )
+  // Open lastTurn surfaces as working before waiting/planned fallbacks.
+  assert.equal(
+    flowStatusOfNode(
+      node({
+        chatId: 'chat-waiting',
+        items: [
+          { itemId: 'i2', number: 1, title: '等待', status: 'planned', chatId: 'chat-waiting', workerCount: 0, activeWorkerCount: 0 },
+        ],
+      }),
+      { now: NOW, lastTurn: { state: 'open' }, binding: { status: 'waiting_bot' } as never },
+    ),
+    'working',
+  )
 
   const empty = node({ chatId: 'chat-helper', items: [] })
   assert.equal(isNonBlockingHelper(empty, { now: NOW, lastTurn: { state: 'open' } }), false)
@@ -131,9 +168,28 @@ test('v0.16: Condition B honors lastTurn open/settled before activity/grace fall
   })
   const startedAt = NOW - 10 * MINUTE
   assert.equal(conditionBSatisfied(facts({ state: 'open' }), startedAt, NOW), false)
-  assert.equal(conditionBSatisfied(facts({ state: 'settled', outcome: 'failure' }), startedAt, NOW), true)
+  assert.equal(
+    conditionBSatisfied(facts({ state: 'settled', outcome: 'failure', at: NOW - MINUTE }), startedAt, NOW),
+    true,
+  )
   assert.equal(conditionBSatisfied(facts(), NOW - 5_000, NOW), false, 'grace not reached yet')
   assert.equal(conditionBSatisfied(facts(), NOW - HOUR, NOW), true, 'missing lastTurn falls back to grace')
+  // A previous round's settled turn (earlier than startedAt or without at) must not bypass grace.
+  const recentStart = NOW - 5_000
+  assert.equal(
+    conditionBSatisfied(facts({ state: 'settled', outcome: 'success', at: NOW - HOUR }), recentStart, NOW),
+    false,
+    'settled before cleanup started falls back to grace',
+  )
+  assert.equal(
+    conditionBSatisfied(facts({ state: 'settled', outcome: 'success' }), recentStart, NOW),
+    false,
+    'settled without timestamp falls back to grace',
+  )
+  assert.equal(
+    conditionBSatisfied(facts({ state: 'settled', outcome: 'success', at: NOW - 1_000 }), recentStart, NOW),
+    true,
+  )
 })
 
 test('v0.16: closeoutReplySeen treats an open lastTurn as unfinished and settled as a strong reply', () => {
@@ -268,6 +324,29 @@ test('v0.16: mergeAgentRows dedupes by session/pane and prefers the working row'
   assert.equal(merged.find((row) => row.orcaSessionId === 'chat-b')?.state, 'idle')
   assert.equal(merged.find((row) => row.orcaSessionId === 'chat-c')?.state, 'working')
   assert.equal(merged.length, 3)
+
+  // Sparse working row merges missing paneKey/worktreeId/workspace from idle row; alias paneKey never duplicates.
+  const sparse = mergeAgentRows(
+    [
+      {
+        orcaSessionId: 'chat-d',
+        paneKey: 'pane-d',
+        state: 'idle',
+        worktreeId: 'wt-d',
+        workspace: '/repo/wt-d',
+        updatedAt: NOW - 10,
+      },
+    ],
+    [
+      { orcaSessionId: 'chat-d', state: 'working', updatedAt: NOW - 20 },
+      { orcaSessionId: 'pane-d', state: 'working', updatedAt: NOW - 30 },
+    ],
+  )
+  assert.equal(sparse.length, 1, 'alias rows collapse to one canonical row')
+  assert.equal(sparse[0]?.state, 'working')
+  assert.equal(sparse[0]?.paneKey, 'pane-d')
+  assert.equal(sparse[0]?.worktreeId, 'wt-d')
+  assert.equal(sparse[0]?.workspace, '/repo/wt-d')
 })
 
 /* ------------------------------------------------------------------ watchdog mail payload */
@@ -385,34 +464,154 @@ test('v0.16: senderPayload wins over the host botRequest envelope, supports stri
   assert.equal(markerAlerts[0]?.dispatchId, 'ctx_pm')
 })
 
-test('v0.16: followedBy resumes a quota chain but never suppresses an unverifiable red line', () => {
+test('v0.16: followedBy resumes a quota chain but never suppresses B unverifiable or self-loop red lines', () => {
   const resumeAt = NOW - 10 * MINUTE
+  const ctxNext = { dispatchId: 'ctx_next', state: 'working', liveness: 'live', startedAt: NOW - 5 * MINUTE }
   const quotaInput = watchdogInput({
     inbox: [quotaMessage(resumeAt, { payload: JSON.stringify(quotaPayload(resumeAt)) })],
-    workers: [failedWorker, { dispatchId: 'ctx_next', state: 'working', liveness: 'live', startedAt: NOW - 5 * MINUTE }],
+    workers: [failedWorker, ctxNext],
     workerDetails: { ctx_pm: { dispatch: { followedBy: 'ctx_next' } } },
   })
   assert.equal(
     scanWatchdog(quotaInput, { now: NOW, staleHours: 4 }).filter((alert) => alert.subKind === 'quota_resume_overdue').length,
     0,
-    'followedBy is a valid explicit resume chain',
+    'followedBy is a valid explicit resume chain from A to B',
   )
 
-  const unverifiable = watchdogInput({
+  // Inverse edge: A.followedBy=B must not make A look like a later resume of B's own quota interruption.
+  const targetB = { ...failedWorker, dispatchId: 'ctx_b' }
+  const predecessorA = { dispatchId: 'ctx_a', state: 'succeeded', liveness: 'live', startedAt: NOW - 2 * HOUR }
+  const inverse = watchdogInput({
+    inbox: [
+      quotaMessage(resumeAt, {
+        payload: JSON.stringify({ ...quotaPayload(resumeAt), dispatchId: 'ctx_b' }),
+      }),
+    ],
+    workers: [predecessorA, targetB],
+    workerDetails: { ctx_a: { dispatch: { followedBy: 'ctx_b' } } },
+  })
+  assert.equal(
+    scanWatchdog(inverse, { now: NOW, staleHours: 4 }).filter((alert) => alert.subKind === 'quota_resume_overdue').length,
+    1,
+    'a predecessor followedBy edge must not suppress B quota_resume_overdue',
+  )
+
+  // Self-loop: B.followedBy=B must not suppress B quota_resume_overdue.
+  const selfLoop = watchdogInput({
+    inbox: [
+      quotaMessage(resumeAt, {
+        payload: JSON.stringify({ ...quotaPayload(resumeAt), dispatchId: 'ctx_b' }),
+      }),
+    ],
+    workers: [targetB],
+    workerDetails: { ctx_b: { dispatch: { followedBy: 'ctx_b' } } },
+  })
+  assert.equal(
+    scanWatchdog(selfLoop, { now: NOW, staleHours: 4 }).filter((alert) => alert.subKind === 'quota_resume_overdue').length,
+    1,
+    'a self-loop followedBy edge must not suppress B quota_resume_overdue',
+  )
+
+  // B unverifiable red line: A.followedBy=B must not fold B into handedOnWorker or suppress B's red line.
+  const unverifiableB = watchdogInput({
     workers: [
       {
-        dispatchId: 'ctx_old',
+        dispatchId: 'ctx_b',
         state: 'succeeded',
         liveness: 'unverifiable',
         startedAt: NOW - 2 * HOUR,
       },
     ],
-    workerDetails: { ctx_old: { dispatch: { followedBy: 'ctx_next' } } },
+    workerDetails: { ctx_a: { dispatch: { followedBy: 'ctx_b' } } },
   })
-  const redLines = scanWatchdog(unverifiable, { now: NOW, staleHours: 4 }).filter(
-    (alert) => alert.subKind === 'unverifiable_worker',
+  const redLines = scanWatchdog(unverifiableB, { now: NOW, staleHours: 4 }).filter(
+    (alert) => alert.subKind === 'unverifiable_worker' && alert.dispatchId === 'ctx_b',
   )
-  assert.equal(redLines.length, 1, 'followedBy must not be folded into handedOnWorker')
+  assert.equal(redLines.length, 1, 'followedBy must not be folded into handedOnWorker for B')
+})
+
+test('v0.16: pure botRequest envelopes are ignored and never block legitimate body JSON fallback', () => {
+  const resumeAt = NOW - 10 * MINUTE
+  const fakeOnly = quotaMessage(resumeAt, {
+    subject: 'ordinary mail',
+    body: 'nothing structured here',
+    payload: JSON.stringify({
+      botRequest: {
+        failureKind: 'usageLimitReached',
+        dispatchId: 'ctx_evil',
+        taskId: 'task_evil',
+        continuesAt: new Date(resumeAt).toISOString(),
+      },
+    }),
+  })
+  const fakeAlerts = scanWatchdog(watchdogInput({ inbox: [fakeOnly] }), { now: NOW, staleHours: 4 }).filter(
+    (alert) => alert.subKind === 'quota_resume_overdue',
+  )
+  assert.equal(fakeAlerts.length, 0, 'only botRequest must not be scanned as a payload')
+
+  const fallbackBody = quotaMessage(resumeAt, {
+    payload: JSON.stringify({ botRequest: { dispatchId: 'ctx_evil', continuesAt: 'bogus' } }),
+    body: JSON.stringify(quotaPayload(resumeAt)),
+  })
+  const fallbackAlerts = scanWatchdog(watchdogInput({ inbox: [fallbackBody] }), { now: NOW, staleHours: 4 }).filter(
+    (alert) => alert.subKind === 'quota_resume_overdue',
+  )
+  assert.equal(fallbackAlerts.length, 1)
+  assert.equal(fallbackAlerts[0]?.dispatchId, 'ctx_pm')
+})
+
+test('v0.16: incomplete worktree probe or open lastTurn blocks auto_close_chat', () => {
+  const base = watchdogInput({
+    sessions: [
+      {
+        chatId: 'chat-pm',
+        botId: 'bot-pm',
+        botName: 'PM',
+        title: '执行任务',
+        depth: 1,
+        closed: false,
+        home: false,
+        lastActivityAt: NOW - 5 * HOUR,
+        rootChatId: 'chat-root',
+        rootClosed: true,
+        rootReclaimed: false,
+        activeWorkerCount: 0,
+        itemStatuses: [],
+        itemTitles: [],
+        itemsKnown: true,
+      },
+    ],
+    chats: [
+      { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 6 * HOUR },
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 5 * HOUR },
+    ],
+  })
+  const baseline = scanWatchdog(base, { now: NOW, staleHours: 4 }).filter(
+    (alert) => alert.remediationMode === 'auto_close_chat',
+  )
+  assert.equal(baseline.length, 1)
+
+  const probeTruncated = scanWatchdog({ ...base, probeFailures: { worktreePs: true } }, { now: NOW, staleHours: 4 }).filter(
+    (alert) => alert.remediationMode === 'auto_close_chat',
+  )
+  assert.equal(probeTruncated.length, 0, 'incomplete worktree probe blocks auto_close_chat')
+
+  const openTurn = scanWatchdog(
+    {
+      ...base,
+      chats: [
+        { id: 'chat-root', title: '根任务', lastActivityAt: NOW - 6 * HOUR },
+        {
+          id: 'chat-pm',
+          title: '执行任务',
+          lastActivityAt: NOW - 5 * HOUR,
+          lastTurn: { state: 'open' },
+        },
+      ],
+    },
+    { now: NOW, staleHours: 4 },
+  ).filter((alert) => alert.remediationMode === 'auto_close_chat')
+  assert.equal(openTurn.length, 0, 'open lastTurn blocks auto_close_chat')
 })
 
 /* ------------------------------------------------------------------ snapshot choices cap */
@@ -455,4 +654,56 @@ test('v0.16: graph keeps working agents when worktree rows are empty but agents 
   }
   const graph = buildGraph(base)
   assert.ok(graph.trees.some((tree) => tree.nodes.some((row) => row.chatId === 'chat-pm')))
+})
+
+test('v0.16: bot choices are whitelisted read-only enum fields within the wire byte cap', () => {
+  assert.deepEqual(sanitizeBotChoicesForWire({ codeWork: 'workers', questions: 'needs-you' }), {
+    codeWork: 'workers',
+    questions: 'needs-you',
+  })
+  assert.equal(sanitizeBotChoicesForWire({ codeWork: 'self', questions: 'chat', injected: 'x'.repeat(5000) }) !== undefined, true)
+  assert.deepEqual(sanitizeBotChoicesForWire({ codeWork: 'self', questions: 'chat' }), {
+    codeWork: 'self',
+    questions: 'chat',
+  })
+  assert.equal(sanitizeBotChoicesForWire({ codeWork: 'evil' } as never), undefined)
+  assert.equal(sanitizeBotChoicesForWire({ injected: true } as never), undefined)
+  assert.equal(sanitizeBotChoicesForWire(null), undefined)
+})
+
+test('v0.16: supplemented agents without worktreeId survive the botHome filter when working', () => {
+  const graph = buildGraph({
+    now: NOW,
+    orchestratorBot: 'Orch',
+    bots: [
+      { id: 'bot-orch', name: 'Orch', agent: 'pi' },
+      { id: 'bot-pm', name: 'PM', agent: 'pi' },
+    ],
+    chatsByBot: {
+      'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+    },
+    itemsByBot: { 'bot-orch': [], 'bot-pm': [] },
+    workByBot: {},
+    worktrees: [
+      {
+        worktreeId: 'bot-home',
+        path: '/repo/bots/orch',
+        repo: 'Bots',
+        branch: '',
+        bot: 'Orch',
+        botHome: true,
+        agents: [],
+      },
+    ],
+    workers: [],
+    workerDetails: {},
+    agents: [{ orcaSessionId: 'chat-root', state: 'working' }],
+    inbox: [],
+    bindings: [],
+    gitProbes: {},
+    cardStates: {},
+    focusedWorkspace: null,
+    selectedChatId: null,
+  })
+  assert.ok(graph.trees.some((tree) => tree.nodes.some((row) => row.chatId === 'chat-root')))
 })

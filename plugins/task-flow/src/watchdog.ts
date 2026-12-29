@@ -80,6 +80,8 @@ export type WatchdogSession = {
   parentChatId?: string | null
   /** The needs-you Items this session holds, with their structured question cards. */
   needsYouItems?: { number: number | null; title: string; question?: RawItemQuestion | null }[]
+  /** Structured last-turn state when Orca reports it; an open turn is active work, never orphaned. */
+  lastTurn?: RawChat['lastTurn']
 }
 
 /** One automatic attempt per alert, then the second trips the breaker. */
@@ -500,14 +502,18 @@ function payloadOfBody(body: string | null | undefined): Record<string, unknown>
   }
 }
 
-/** Unwraps a structured mail envelope: `senderPayload` wins over the host's top-level `botRequest`. */
-function senderPayloadOf(value: unknown): Record<string, unknown> | null {
+/**
+ * Shared structured-mail parser: `senderPayload` wins over the host's top-level `botRequest`; a host
+ * envelope with only `botRequest` (or an unusable explicit `senderPayload`) is not a direct payload
+ * and returns null so callers can fall back to the message's own JSON body without reading `botRequest`.
+ */
+export function structuredSenderPayloadOf(value: unknown): Record<string, unknown> | null {
   const direct = recordOf(value)
   if (direct) {
     if ('senderPayload' in direct) {
       const nested = direct.senderPayload
       const nestedObject = recordOf(nested)
-      if (nestedObject) return nestedObject
+      if (nestedObject && Object.keys(nestedObject).length > 0) return nestedObject
       const nestedText = textOf(nested)
       if (nestedText.length > 0) {
         const parsedNested = payloadOfBody(nestedText)
@@ -516,12 +522,13 @@ function senderPayloadOf(value: unknown): Record<string, unknown> | null {
       // An explicit senderPayload that is unusable must never fall through to top-level botRequest.
       return null
     }
+    if ('botRequest' in direct) return null
     return direct
   }
   const raw = textOf(value)
   if (raw.length === 0) return null
   const parsed = payloadOfBody(raw)
-  return parsed ? senderPayloadOf(parsed) : null
+  return parsed ? structuredSenderPayloadOf(parsed) : null
 }
 
 /**
@@ -530,8 +537,10 @@ function senderPayloadOf(value: unknown): Record<string, unknown> | null {
  * JSON `body` the worker escalations used to carry. Prose stays prose for the time parser.
  */
 function payloadOf(message: RawInboxMessage | string | null | undefined): Record<string, unknown> | null {
-  if (typeof message === 'string' || message === null || message === undefined) return payloadOfBody(message)
-  const fromPayload = senderPayloadOf(message.payload)
+  if (typeof message === 'string' || message === null || message === undefined) {
+    return structuredSenderPayloadOf(message)
+  }
+  const fromPayload = structuredSenderPayloadOf(message.payload)
   if (fromPayload) return fromPayload
   return payloadOfBody(message.body)
 }
@@ -1025,6 +1034,13 @@ export function collectWatchdogInput(source: WatchdogCollectSource): WatchdogSca
     const id = normalizeSessionId(agent.orcaSessionId)
     if (id && (agent.state ?? '').trim().toLowerCase() === 'working') workingChats.add(id)
   }
+  const chatByChatId = new Map<string, RawChat>()
+  for (const chats of Object.values(source.chatsByBot)) {
+    for (const chat of chats) {
+      const id = normalizeSessionId(chat.id)
+      if (id && !chatByChatId.has(id)) chatByChatId.set(id, chat)
+    }
+  }
   const sessions: WatchdogSession[] = []
   const seenSessions = new Set<string>()
   for (const tree of source.trees) {
@@ -1068,6 +1084,9 @@ export function collectWatchdogInput(source: WatchdogCollectSource): WatchdogSca
           .map((worktree) => (worktree.path ?? '').trim())
           .filter((path) => path.length > 0),
         parentChatId: parentByChat.get(node.chatId) ?? null,
+        ...(chatByChatId.get(node.chatId)?.lastTurn
+          ? { lastTurn: chatByChatId.get(node.chatId)?.lastTurn }
+          : {}),
         needsYouItems: node.items
           .filter((item) => (item.status ?? '').trim().toLowerCase() === 'needs_you')
           .map((item) => ({
@@ -1107,6 +1126,11 @@ export function collectWatchdogInput(source: WatchdogCollectSource): WatchdogSca
     ...(source.workerDetailsTruncated === true ? { workerDetailsTruncated: true } : {}),
     ...(Object.keys(chatBotIds).length > 0 ? { chatBotIds } : {}),
   }
+}
+
+/** Whether `worktree ps` left the active-agent evidence incomplete this round. */
+function worktreeProbeIncomplete(input: WatchdogScanInput): boolean {
+  return input.probeFailures?.worktreePs === true || input.worktreePsFailed === true
 }
 
 /* ------------------------------------------------------------------ probe 1: quota resume */
@@ -1318,6 +1342,7 @@ function helperTookOver(candidate: HelperCandidate, resumeAt: number): boolean {
 }
 
 function isRetryOrFollowUpOf(input: WatchdogScanInput, dispatchId: string, target: string): boolean {
+  if (!dispatchId || !target || dispatchId === target) return false
   const detail = input.workerDetails[dispatchId]
   const worker = input.workers.find((row) => row.dispatchId === dispatchId)
   const sources: unknown[] = [detail?.dispatch, recordOf(worker), recordOf(detail)]
@@ -1326,19 +1351,37 @@ function isRetryOrFollowUpOf(input: WatchdogScanInput, dispatchId: string, targe
     if (!record) continue
     if (textOf(record.retryOfDispatchId) === target) return true
     if (textOf(record.followUpOf) === target) return true
-    // Forward chain edge from the target itself: `target -> dispatchId`.
-    if (dispatchId !== target && textOf(record.followedBy) === target) return true
   }
-  // `followedBy` lives on the predecessor's dispatch record; check the target's detail too so a
-  // multi-hop continuation is still recognised as an explicit resume chain.
+  // `followedBy` is a forward edge stored on the predecessor: only target.followedBy === dispatchId
+  // proves `dispatchId` is the later successor. `dispatchId.followedBy === target` is the inverse
+  // (target is the successor, not a resume of itself) and must never suppress target's alert.
   const targetDetail = input.workerDetails[target]
   const targetWorker = input.workers.find((row) => row.dispatchId === target)
   for (const source of [targetDetail?.dispatch, recordOf(targetWorker), recordOf(targetDetail)]) {
     const record = recordOf(source)
     if (!record) continue
-    if (textOf(record.followedBy) === dispatchId) return true
+    const successor = textOf(record.followedBy)
+    if (successor && successor !== target && successor === dispatchId) return true
   }
   return false
+}
+
+/** The first known non-self forward `followedBy` successor of a dispatch, if any. */
+function forwardFollowedBySuccessor(input: WatchdogScanInput, dispatchId: string): string | null {
+  if (!dispatchId) return null
+  const known = new Set<string>([
+    ...input.workers.map((row) => row.dispatchId),
+    ...Object.keys(input.workerDetails),
+  ])
+  const detail = input.workerDetails[dispatchId]
+  const worker = input.workers.find((row) => row.dispatchId === dispatchId)
+  for (const source of [detail?.dispatch, recordOf(worker), recordOf(detail)]) {
+    const record = recordOf(source)
+    if (!record) continue
+    const successor = textOf(record.followedBy)
+    if (successor && successor !== dispatchId && known.has(successor)) return successor
+  }
+  return null
 }
 
 /** Strong evidence 1: an explicit retry / follow-up / handed-on chain names this dispatch. */
@@ -1348,10 +1391,9 @@ function hasExplicitResumeChain(input: WatchdogScanInput, facts: QuotaFacts): bo
   const oldWorker = facts.worker
   const oldDetail = oldWorker ? input.workerDetails[oldWorker.dispatchId] : input.workerDetails[target]
   if (oldDetail && textOf(oldDetail.handedOnTo)) return true
-  if (oldDetail && textOf(oldDetail.dispatch?.followedBy)) return true
   if (oldWorker && textOf(recordOf(oldWorker)?.handedOnTo)) return true
-  if (oldWorker && textOf(recordOf(oldWorker)?.followedBy)) return true
   if (oldWorker && handedOnWorker(oldWorker, oldDetail)) return true
+  if (forwardFollowedBySuccessor(input, target)) return true
   const dispatchIds = new Set<string>([
     ...input.workers.map((row) => row.dispatchId),
     ...Object.keys(input.workerDetails),
@@ -2137,10 +2179,14 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
     // closed silently by `closeChats`. Never the orchestrator root, Home, or an actively bound chat.
     const isOrchestratorOwned =
       session.botId !== null && orchestrator !== null && session.botId === orchestrator.id
+    const latestChatRecord = chats.get(normalizeSessionId(session.chatId) ?? session.chatId)
     const autoCloseOrphan =
       Boolean(orchestrator) &&
-      // A failed inbound-inbox probe makes an empty unread set untrustworthy: never auto-close on an
-      // unknown unread state (aligned with `orphanReaperAlerts`, which skips wholesale on pf.inbox).
+      // Any incomplete worktree/agent probe or a failed inbound-inbox probe keeps the orphan branch
+      // fail-safe: never close a chat whose active-work evidence is unknown or still open.
+      !worktreeProbeIncomplete(input) &&
+      session.lastTurn?.state !== 'open' &&
+      latestChatRecord?.lastTurn?.state !== 'open' &&
       input.probeFailures?.inbox !== true &&
       session.depth > 0 &&
       !session.home &&
@@ -2500,6 +2546,7 @@ function orphanReaperAlerts(input: WatchdogScanInput, options: WatchdogScanOptio
     // Non-candidates first (so a batch of already-closed/history rows can never starve real orphans).
     if (chat.home === true) continue
     if (chat.closed === true) continue
+    if (chat.lastTurn?.state === 'open') continue
     if (workingChats.has(chatId)) continue
     const botId = input.chatBotIds?.[chatId]
     if (!botId) continue

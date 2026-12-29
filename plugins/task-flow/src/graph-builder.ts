@@ -243,13 +243,15 @@ export function hasDeliveredEvidence(node: SessionNode, ctx: DeliveredEvidence):
   const turnSettled =
     lastTurn?.state === 'settled' && !turnFailed
   const persistedDelivered = persistedDeliveryOk(ctx.binding)
+  // An open turn is active work right now: no rootItemDone / stale deliveredAt / silence evidence may
+  // declare it delivered while the agent is still progressing.
+  if (turnOpen) return false
   if (turnFailed && !persistedDelivered) return false
   // 7. 路径 4a（主动关 Item）：所有 Item 均终结。若绑定仍是 active（刚结构化的旧对话被重派单的高危态），
   //    用 lastActivityAt >= binding.updatedAt 的活动时间护栏防历史旧 Item 误判；护栏无法验证时 fail-safe。
   if (allTerminal) {
     // A persisted report delivery is objective evidence (and re-dispatch clears it), so it never needs the
     // activity guard that only protects activity-type evidence against a stale previous round.
-    if (turnOpen && !persistedDelivered) return false
     if (bindingStatus === 'active' && !persistedDelivered && !satisfiesActiveRebindGuard(node, ctx.binding)) return false
     return true
   }
@@ -264,7 +266,7 @@ export function hasDeliveredEvidence(node: SessionNode, ctx: DeliveredEvidence):
     const replyArrived =
       persistedDelivered || (!turnOpen && !turnFailed && ctx.replyArrived === true && rebindActivityOk)
     const rootItemDone = ctx.rootItemDone === true
-    const silenceOk = turnOpen || turnFailed
+    const silenceOk = turnFailed
       ? false
       : turnSettled
         ? rebindActivityOk
@@ -1034,6 +1036,8 @@ function flowStatusOfNodeCore(node: SessionNode, context: NodeStatusContext): Fl
   )
   if (failedWorker || statuses.includes('failed')) return 'failed'
   if (statuses.includes('needs_you') || CONFIRM_BINDING.has(bindingStatus)) return 'needs_you'
+  // 结构化 lastTurn=open：回合仍在推进，应在 waiting / planned 等兜底之前明确显示 working。
+  if (context.lastTurn?.state === 'open') return 'working'
   // 4. 等待中：存在未完成活跃下游（即使自身 Item 仍为 in_progress，只要自身无运行态就优先 waiting），
   //    或存在停泊 waiting 的直属 Worker，或自身 Item waiting / 非 delivered 的在途结构化绑定。
   const waitingWorker = directLiveWorkers.some((worker) => !isRunningWorker(worker))
@@ -1069,7 +1073,6 @@ function flowStatusOfNodeCore(node: SessionNode, context: NodeStatusContext): Fl
   ) {
     return 'idle'
   }
-  if (context.lastTurn?.state === 'open') return 'working'
   return delivered || node.depth <= 0 ? 'idle' : 'working'
 }
 
@@ -2093,6 +2096,13 @@ export function buildGraph(input: GraphInput): GraphResult {
           if (id) openSessionIds.add(id)
         }
       }
+    }
+    // `agent list --state working` supplement rows may have no `worktreeId` at all; a working agent
+    // still proves its chat is an open active root and must not be dropped by the botHome filter.
+    for (const agent of input.agents ?? []) {
+      if (agent.worktreeId) continue
+      const id = normalizeSessionId(agent.orcaSessionId)
+      if (id && normalizeWorkerState(agent.state) === 'working') openSessionIds.add(id)
     }
   }
   // A probe that never named the orchestrator's own home folder tells us nothing (a CLI hiccup, or a

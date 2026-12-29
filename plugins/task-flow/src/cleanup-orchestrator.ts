@@ -743,7 +743,13 @@ export function conditionBSatisfied(
   // 缺失 lastTurn 时回退既有活动时间 / 宽限期规则。
   const lastTurn = facts.lastTurn
   if (lastTurn?.state === 'open') return false
-  const settledByTurn = lastTurn?.state === 'settled'
+  // A settled turn from before this cleanup started (or without a timestamp) belongs to a previous
+  // round: never let it bypass the activity/grace checks for the current cleanup attempt.
+  const settledByTurn =
+    lastTurn?.state === 'settled' &&
+    typeof lastTurn.at === 'number' &&
+    Number.isFinite(lastTurn.at) &&
+    lastTurn.at >= startedAt
   const settledByActivity = facts.lastActivityAt !== null && facts.lastActivityAt >= startedAt
   const settledByGrace = now - startedAt >= CLEANING_SETTLE_GRACE_MS
   return settledByTurn || settledByActivity || settledByGrace
