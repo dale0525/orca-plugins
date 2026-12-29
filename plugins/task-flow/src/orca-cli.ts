@@ -971,15 +971,26 @@ function sanitizeCliErrorData(
     }
     const out: Record<string, unknown> = {}
     const entries = Object.entries(value as Record<string, unknown>).slice(0, CLI_ERROR_DATA_MAX_ITEMS)
-    for (const [key, entry] of entries) {
-      const sanitized = isSensitiveCliErrorKey(key) ? '[REDACTED]' : sanitizeCliErrorData(entry, depth + 1, state)
-      if (sanitized === undefined) continue
+    const assign = (key: string, sanitized: unknown): void => {
       Object.defineProperty(out, key, {
         value: sanitized,
         enumerable: true,
         configurable: true,
         writable: true,
       })
+    }
+    for (const [key, entry] of entries) {
+      if (state.nodes >= CLI_ERROR_DATA_MAX_NODES) break
+      if (isSensitiveCliErrorKey(key)) {
+        state.nodes += 1
+        if (state.nodes > CLI_ERROR_DATA_MAX_NODES) break
+        assign(key, '[REDACTED]')
+        continue
+      }
+      const sanitized = sanitizeCliErrorData(entry, depth + 1, state)
+      if (sanitized === undefined) continue
+      if (state.nodes > CLI_ERROR_DATA_MAX_NODES) break
+      assign(key, sanitized)
     }
     return out
   } finally {
@@ -1010,14 +1021,20 @@ function structuredFailureOf(
       : null
   const stderrText = sanitizeCliFailureText(result.stderr)
   const stdoutText = sanitizeCliFailureText(result.stdout)
+  const structuredCodeFallback =
+    structuredCode !== undefined && structuredCode.length > 0
+      ? `Orca CLI error: ${structuredCode}`
+      : fallbackMessage ?? `退出码 ${result.code}`
   const message =
     structuredMessage !== undefined && structuredMessage.length > 0
       ? structuredMessage
       : stderrText.length > 0
         ? stderrText
-        : stdoutText.length > 0
-          ? stdoutText
-          : fallbackMessage ?? `退出码 ${result.code}`
+        : structured !== null
+          ? structuredCodeFallback
+          : stdoutText.length > 0
+            ? stdoutText
+            : fallbackMessage ?? `退出码 ${result.code}`
   const code = structured?.code
   const error =
     code !== undefined && !message.toLowerCase().includes(code.toLowerCase())

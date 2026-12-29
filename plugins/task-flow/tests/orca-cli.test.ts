@@ -458,7 +458,8 @@ test('structured error.data is recursively redacted without losing non-sensitive
   for (const secret of [sentinel, apiSentinel, 'abcdefghijklmnop']) {
     assert.equal(serialized.includes(secret), false, `complete failure result must not leak ${secret}`)
   }
-  assert.equal((sent.error ?? '').includes(sentinel), false)
+  assert.ok(sent.message.length > 0)
+  assert.equal(sent.message.includes(sentinel), false)
 
   const deepToken = ['deep', 'root', 'sentinel'].join('-')
   const deep: Record<string, unknown> = { token: deepToken }
@@ -490,6 +491,59 @@ test('structured error.data is recursively redacted without losing non-sensitive
   assert.equal(deepSerialized.includes('deep-token-sentinel'), false)
   assert.equal(deepSerialized.includes('array-secret-sentinel'), false)
   assert.equal(deepSerialized.includes(bigObjectToken), false)
+})
+
+test('structured error without message never falls back to raw stdout data', async () => {
+  const keySentinel = ['KEY', 'SENTINEL', '123'].join('_')
+  const cookieSentinel = ['COOKIE', 'SENTINEL', '456'].join('_')
+  const tokenArrSentinel = ['TOKEN', 'ARR', 'SENTINEL', '789'].join('_')
+  const stdout = JSON.stringify({
+    ok: false,
+    error: {
+      code: 'bad_request',
+      data: { 'X-API-Key': keySentinel, cookie: cookieSentinel, tokens: ['a', tokenArrSentinel] },
+    },
+  })
+  const warnings: string[] = []
+  const { execFile } = fakeExec(() => ({ stdout, stderr: '', code: 1 }))
+  const cli = createOrcaCli({ execFile, onWarning: (message) => warnings.push(message) })
+  const sent = await cli.sendHandoff({ bot: 'PM', subject: 's', body: 'b' })
+  assert.equal(sent.ok, false)
+  assert.equal(sent.errorCode, 'bad_request')
+  assert.ok(sent.message.length > 0)
+  assert.match(sent.message, /Orca CLI error: bad_request/)
+  const data = sent.errorObject?.data as Record<string, unknown>
+  assert.equal(data['X-API-Key'], '[REDACTED]')
+  assert.equal(data.cookie, '[REDACTED]')
+  assert.equal(data.tokens, '[REDACTED]')
+  const serialized = JSON.stringify({ sent, warnings })
+  for (const secret of [keySentinel, cookieSentinel, tokenArrSentinel]) {
+    assert.equal(serialized.includes(secret), false, `structured failure must not leak ${secret}`)
+  }
+  assert.ok(warnings.some((line) => line.includes('bad_request')))
+})
+
+test('structured error.data node budget counts sensitive-key replacements', async () => {
+  const wide: Record<string, Record<string, string>> = {}
+  for (let group = 0; group < 50; group += 1) {
+    const inner: Record<string, string> = {}
+    for (let item = 0; item < 50; item += 1) {
+      inner[`token${item}`] = `sentinel-${group}-${item}`
+    }
+    wide[`group${group}`] = inner
+  }
+  const { execFile } = fakeExec(() => ({
+    stdout: JSON.stringify({ ok: false, error: { code: 'wide', message: 'wide', data: wide } }),
+    stderr: '',
+    code: 1,
+  }))
+  const cli = createOrcaCli({ execFile })
+  const failed = await cli.agentRead('chat-1234')
+  assert.equal(failed.ok, false)
+  const serialized = JSON.stringify(failed)
+  assert.equal(serialized.includes('sentinel-'), false)
+  const redactedCount = (serialized.match(/\[REDACTED\]/g) ?? []).length
+  assert.ok(redactedCount > 0 && redactedCount < 1000, `node cap bounds redacted entries (${redactedCount})`)
 })
 
 test('agentWait clamps timeout to the CLI bounds and matches the subprocess timeout', async () => {
