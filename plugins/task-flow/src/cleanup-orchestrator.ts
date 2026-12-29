@@ -24,6 +24,7 @@ import {
   type CloseoutTier,
   type DownstreamSession,
   type GitProbe,
+  type RawChat,
   type SessionRelationTree,
   type StoredCardState,
   type WorkerNode,
@@ -545,6 +546,12 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
         subject,
         body,
         type: 'handoff',
+        payload: JSON.stringify({
+          kind: 'closeout',
+          cardId: request.cardId,
+          rootChatId: tree.root.chatId,
+          tier,
+        }),
       })
       if (!sent.ok) {
         const message = `收尾委派发送失败：${sanitizeReasonText(sent.message)}`
@@ -582,6 +589,7 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
           bot: orphan.botName || orphan.botId || orphan.chatId,
           chat: orphan.chatId,
           subject: `${CLEANUP_MARKER} 关闭会话`,
+          payload: JSON.stringify({ kind: 'cleanup_chat', chatId: orphan.chatId }),
           body: buildCleanupHandoffBody({
             chatId: orphan.chatId,
             botId: orphan.botId,
@@ -730,9 +738,21 @@ export function conditionBSatisfied(
   if (facts.openItemsCount !== 0) return false
   if (facts.activeWorkerCount !== 0) return false
   if (facts.hasWorkingAgent) return false
+  // 结构化 lastTurn 优先：open 表示回合仍在推进，即使静默超过宽限期也不得判定已收尾；
+  // settled 表示回合已结束（失败/取消同样已停止运行，后续仍由 Item/Worker 核验兜底）；
+  // 缺失 lastTurn 时回退既有活动时间 / 宽限期规则。
+  const lastTurn = facts.lastTurn
+  if (lastTurn?.state === 'open') return false
+  // A settled turn from before this cleanup started (or without a timestamp) belongs to a previous
+  // round: never let it bypass the activity/grace checks for the current cleanup attempt.
+  const settledByTurn =
+    lastTurn?.state === 'settled' &&
+    typeof lastTurn.at === 'number' &&
+    Number.isFinite(lastTurn.at) &&
+    lastTurn.at >= startedAt
   const settledByActivity = facts.lastActivityAt !== null && facts.lastActivityAt >= startedAt
   const settledByGrace = now - startedAt >= CLEANING_SETTLE_GRACE_MS
-  return settledByActivity || settledByGrace
+  return settledByTurn || settledByActivity || settledByGrace
 }
 
 /**
@@ -802,6 +822,8 @@ export type ChatCleanupFacts = {
   hasWorkingAgent: boolean
   /** The chat's last activity timestamp, or `null`. */
   lastActivityAt: number | null
+  /** Orca 返回的结构化最后一回合状态；存在时优先于活动时间/宽限期回退。 */
+  lastTurn?: RawChat['lastTurn']
 }
 
 export type AdvanceResult = {

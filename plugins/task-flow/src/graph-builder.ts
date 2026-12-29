@@ -57,6 +57,8 @@ export type GraphInput = {
   itemsByBot: Record<string, RawItem[]>
   workByBot: Record<string, RawWork[]>
   worktrees: RawWorktree[]
+  /** `worktree ps` 本次结果被宿主截断：不得把缺失行当成「没有活跃任务」的完整答案。 */
+  worktreePsTruncated?: boolean
   workers: RawWorker[]
   workerDetails: Record<string, RawWorkerShow>
   /**
@@ -112,6 +114,8 @@ export type DeliveredEvidence = {
   rootItemDone?: boolean
   /** 该会话是否已关闭（或不再存在）；由 buildGraph 闭包注入，供 0-Item 剔除判定。 */
   isChatClosed?: (chatId: string) => boolean
+  /** Orca 返回的结构化最后一回合状态；存在时优先于 15 分钟静默回退。 */
+  lastTurn?: RawChat['lastTurn']
   /**
    * 子树去重活跃 Worker 数（不含本节点自身，仅后代）。任何后代仍有 working/waiting Worker 时，
    * 本节点及其全部祖先都不得判为已交付——递归「推进中」的最后一道闸。
@@ -229,12 +233,25 @@ export function hasDeliveredEvidence(node: SessionNode, ctx: DeliveredEvidence):
   const allPlannedOrTerminal = node.items.every(
     (item) => (item.status ?? '').trim().toLowerCase() === 'planned' || isTerminalItemStatus(item.status),
   )
+  // 结构化 lastTurn 优先：open 判推进中，settled+failure/cancellation 判异常结束；
+  // 缺失 lastTurn 时保留既有 15 分钟静默回退。
+  const lastTurn = ctx.lastTurn
+  const turnOpen = lastTurn?.state === 'open'
+  const turnFailed =
+    lastTurn?.state === 'settled' &&
+    (lastTurn.outcome === 'failure' || lastTurn.outcome === 'cancellation')
+  const turnSettled =
+    lastTurn?.state === 'settled' && !turnFailed
+  const persistedDelivered = persistedDeliveryOk(ctx.binding)
+  // An open turn is active work right now: no rootItemDone / stale deliveredAt / silence evidence may
+  // declare it delivered while the agent is still progressing.
+  if (turnOpen) return false
+  if (turnFailed && !persistedDelivered) return false
   // 7. 路径 4a（主动关 Item）：所有 Item 均终结。若绑定仍是 active（刚结构化的旧对话被重派单的高危态），
   //    用 lastActivityAt >= binding.updatedAt 的活动时间护栏防历史旧 Item 误判；护栏无法验证时 fail-safe。
   if (allTerminal) {
     // A persisted report delivery is objective evidence (and re-dispatch clears it), so it never needs the
     // activity guard that only protects activity-type evidence against a stale previous round.
-    const persistedDelivered = persistedDeliveryOk(ctx.binding)
     if (bindingStatus === 'active' && !persistedDelivered && !satisfiesActiveRebindGuard(node, ctx.binding)) return false
     return true
   }
@@ -243,18 +260,21 @@ export function hasDeliveredEvidence(node: SessionNode, ctx: DeliveredEvidence):
   //    否则是上一轮残留的旧回信/旧静默，不得据此误判（场景 3/4 fail-safe）。rootItemDone 是
   //    编排根自身的 Item 状态，不依赖本节点活动，保持独立证据。
   if (allPlannedOrTerminal) {
-    const persistedDelivered = persistedDeliveryOk(ctx.binding)
     const rebindActivityOk =
       bindingStatus === 'active' ? satisfiesActiveRebindGuard(node, ctx.binding) : true
     // A plugin-recorded report delivery is trusted directly; a plain activity-type reply still needs the guard.
-    const replyArrived = persistedDelivered || (ctx.replyArrived === true && rebindActivityOk)
+    const replyArrived =
+      persistedDelivered || (!turnOpen && !turnFailed && ctx.replyArrived === true && rebindActivityOk)
     const rootItemDone = ctx.rootItemDone === true
-    const silenceOk =
-      rebindActivityOk &&
-      ctx.now !== undefined &&
-      node.lastActivityAt !== null &&
-      Number.isFinite(node.lastActivityAt) &&
-      ctx.now - node.lastActivityAt >= DELIVERED_SILENCE_MS
+    const silenceOk = turnFailed
+      ? false
+      : turnSettled
+        ? rebindActivityOk
+        : rebindActivityOk &&
+          ctx.now !== undefined &&
+          node.lastActivityAt !== null &&
+          Number.isFinite(node.lastActivityAt) &&
+          ctx.now - node.lastActivityAt >= DELIVERED_SILENCE_MS
     return replyArrived || rootItemDone || silenceOk
   }
   return false
@@ -315,14 +335,26 @@ export function isNonBlockingHelper(node: SessionNode, ctx: DeliveredEvidence): 
   ) {
     return false
   }
-  // 条件 2：客观结束证据之一。
+  // 条件 2：客观结束证据之一。结构化 lastTurn 优先，缺失时回退 15 分钟静默规则。
+  const lastTurn = ctx.lastTurn
+  if (
+    lastTurn?.state === 'settled' &&
+    (lastTurn.outcome === 'failure' || lastTurn.outcome === 'cancellation')
+  ) {
+    return false
+  }
+  const turnOpen = lastTurn?.state === 'open'
+  const turnSettled = lastTurn?.state === 'settled' && !turnOpen
   const closed = ctx.isChatClosed?.(node.chatId) === true
-  const silenceOk =
-    ctx.now !== undefined &&
-    node.lastActivityAt !== null &&
-    Number.isFinite(node.lastActivityAt) &&
-    ctx.now - node.lastActivityAt >= DELIVERED_SILENCE_MS
-  if (!closed && ctx.replyArrived !== true && !silenceOk) return false
+  const silenceOk = turnOpen
+    ? false
+    : turnSettled
+      ? true
+      : ctx.now !== undefined &&
+        node.lastActivityAt !== null &&
+        Number.isFinite(node.lastActivityAt) &&
+        ctx.now - node.lastActivityAt >= DELIVERED_SILENCE_MS
+  if (!closed && (turnOpen || ctx.replyArrived !== true) && !silenceOk) return false
   // 条件 3：非新于派单 / binding.updatedAt 的在途，且绑定非 working/blocking/confirm。
   const bindingStatus = (ctx.binding?.status ?? '').trim().toLowerCase()
   if (
@@ -527,13 +559,20 @@ export function propagateDispatchOwners(
       .filter((value) => value.length > 0)
   }
   // `successor -> its predecessors`, so「who handed its terminal over」is an O(1) lookup.
+  // `followedBy` is a forward chain edge (`this -> next`), equivalent to the successor naming
+  // `followUpOf` back; it is only used for ownership/lineage attribution.
   const handedOnFrom = new Map<string, string[]>()
-  for (const [dispatchId, detail] of Object.entries(workerDetails)) {
-    const successor = (detail?.handedOnTo ?? '').trim()
-    if (successor.length === 0) continue
+  const addPredecessorOf = (successor: string, predecessor: string): void => {
+    if (!successor || !predecessor || successor === predecessor) return
     const rows = handedOnFrom.get(successor) ?? []
-    rows.push(dispatchId)
+    if (!rows.includes(predecessor)) rows.push(predecessor)
     handedOnFrom.set(successor, rows)
+  }
+  for (const [dispatchId, detail] of Object.entries(workerDetails)) {
+    const handedOn = (detail?.handedOnTo ?? '').trim()
+    if (handedOn.length > 0) addPredecessorOf(handedOn, dispatchId)
+    const followedBy = (detail?.dispatch?.followedBy ?? '').trim()
+    if (followedBy.length > 0) addPredecessorOf(followedBy, dispatchId)
   }
   for (let pass = 0; pass <= 64; pass += 1) {
     let assigned = false
@@ -698,6 +737,8 @@ export type NodeStatusContext = {
   rootItemDone?: boolean
   /** 该会话是否已关闭（或不再存在）；由 buildGraph 闭包注入。 */
   isChatClosed?: (chatId: string) => boolean
+  /** Orca 返回的结构化最后一回合状态；存在时优先于 15 分钟静默回退。 */
+  lastTurn?: RawChat['lastTurn']
 }
 
 export type NodeProgress = {
@@ -729,6 +770,7 @@ function nodeDelivered(node: SessionNode, context: NodeStatusContext): boolean {
     now: context.now,
     replyArrived: context.replyArrived,
     rootItemDone: context.rootItemDone,
+    lastTurn: context.lastTurn,
     descendantActiveWorkerCount: context.descendantActiveWorkerCount,
     hasUnfinishedActiveDownstream: context.hasUnfinishedActiveDownstream,
   })
@@ -976,6 +1018,13 @@ function flowStatusOfNodeCore(node: SessionNode, context: NodeStatusContext): Fl
   if (node.closed && directLiveWorkers.length === 0 && !agentWorking) return 'closed'
   // 2. 推进中（真实运行态优先）：自身 working agent，或直属 Worker 真正 running（不含停泊 waiting）。
   if (agentWorking || directRunning) return 'working'
+  // 结构化最后一回合失败/取消：尽快暴露异常结束，不再按 15 分钟静默回退拖成 waiting/idle。
+  if (
+    context.lastTurn?.state === 'settled' &&
+    (context.lastTurn.outcome === 'failure' || context.lastTurn.outcome === 'cancellation')
+  ) {
+    return 'failed'
+  }
   // 3. 自身异常 / 待确认：只读本节点自身信号，不继承下游异常。
   const statuses = node.items.map((item) => (item.status ?? '').trim().toLowerCase())
   const blockedWorker = node.workers.some(
@@ -987,6 +1036,8 @@ function flowStatusOfNodeCore(node: SessionNode, context: NodeStatusContext): Fl
   )
   if (failedWorker || statuses.includes('failed')) return 'failed'
   if (statuses.includes('needs_you') || CONFIRM_BINDING.has(bindingStatus)) return 'needs_you'
+  // 结构化 lastTurn=open：回合仍在推进，应在 waiting / planned 等兜底之前明确显示 working。
+  if (context.lastTurn?.state === 'open') return 'working'
   // 4. 等待中：存在未完成活跃下游（即使自身 Item 仍为 in_progress，只要自身无运行态就优先 waiting），
   //    或存在停泊 waiting 的直属 Worker，或自身 Item waiting / 非 delivered 的在途结构化绑定。
   const waitingWorker = directLiveWorkers.some((worker) => !isRunningWorker(worker))
@@ -1015,6 +1066,7 @@ function flowStatusOfNodeCore(node: SessionNode, context: NodeStatusContext): Fl
       replyArrived: context.replyArrived,
       rootItemDone: context.rootItemDone,
       isChatClosed: context.isChatClosed,
+      lastTurn: context.lastTurn,
       descendantActiveWorkerCount: context.descendantActiveWorkerCount,
       hasUnfinishedActiveDownstream,
     })
@@ -1942,6 +1994,8 @@ export function buildGraph(input: GraphInput): GraphResult {
     }
     const successor = (detail?.handedOnTo ?? '').trim()
     if (successor.length > 0) noteSuccessor(dispatchId, successor)
+    const followedBy = (dispatch?.followedBy ?? '').trim()
+    if (followedBy.length > 0) noteSuccessor(dispatchId, followedBy)
   }
   const lineageOf = (seedIds: string[]): string[] => {
     const seen = new Set<string>()
@@ -2021,7 +2075,9 @@ export function buildGraph(input: GraphInput): GraphResult {
   // every tab — and must show zero sessions instead of resurrecting the whole history.
   type RootRef = ChatRef & { isClosed: boolean }
   const showHomeChat = input.showHomeChat === true
-  const probeValid = (input.worktrees?.length ?? 0) > 0 || (input.agents?.length ?? 0) > 0
+  const probeValid =
+    input.worktreePsTruncated !== true &&
+    ((input.worktrees?.length ?? 0) > 0 || (input.agents?.length ?? 0) > 0)
   const openSessionIds = new Set<string>()
   const botHomes = orchestrator
     ? (input.worktrees ?? []).filter(
@@ -2040,6 +2096,13 @@ export function buildGraph(input: GraphInput): GraphResult {
           if (id) openSessionIds.add(id)
         }
       }
+    }
+    // `agent list --state working` supplement rows may have no `worktreeId` at all; a working agent
+    // still proves its chat is an open active root and must not be dropped by the botHome filter.
+    for (const agent of input.agents ?? []) {
+      if (agent.worktreeId) continue
+      const id = normalizeSessionId(agent.orcaSessionId)
+      if (id && normalizeWorkerState(agent.state) === 'working') openSessionIds.add(id)
     }
   }
   // A probe that never named the orchestrator's own home folder tells us nothing (a CLI hiccup, or a
@@ -2242,6 +2305,7 @@ export function buildGraph(input: GraphInput): GraphResult {
     replyArrived: replySenderIds.has(node.chatId) || persistedDeliveryOk(context.binding),
     rootItemDone,
     isChatClosed,
+    lastTurn: chatIndex.get(normalizeSessionId(node.chatId) ?? node.chatId)?.chat.lastTurn,
   })
 
   const isChatClosed = (chatId: string): boolean => {

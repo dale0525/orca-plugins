@@ -2075,7 +2075,8 @@ test('v2 storage roundtrip persists lastRequestId, 2000-code-point decisions, le
   }
 
   const persistedBindings = persisted[STORAGE_SHARD_KEYS.bindings] as StoredBinding[]
-  assert.equal(persistedBindings.find((row) => row.targetChatId === 'chat-pm')?.lastRequestId, 'req-roundtrip')
+  const firstRealRequestId = persistedBindings.find((row) => row.targetChatId === 'chat-pm')?.lastRequestId ?? ''
+  assert.match(firstRealRequestId, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i)
   assert.equal('lastRequestId' in (persistedBindings.find((row) => row.targetChatId === 'chat-legacy') as object), false)
   const persistedDecisions = persisted[STORAGE_SHARD_KEYS.decisions] as StoredDecision[]
   const emojiRow = persistedDecisions.find((row) => row.decisionId === 'dec-roundtrip-emoji')
@@ -2114,7 +2115,9 @@ test('v2 storage roundtrip persists lastRequestId, 2000-code-point decisions, le
     )
     const reloaded = second.host.data().storage as Record<string, unknown>
     const reloadedBindings = reloaded[STORAGE_SHARD_KEYS.bindings] as StoredBinding[]
-    assert.equal(reloadedBindings.find((row) => row.targetChatId === 'chat-pm')?.lastRequestId, 'req-roundtrip')
+    const reloadedRequestId = reloadedBindings.find((row) => row.targetChatId === 'chat-pm')?.lastRequestId ?? ''
+    assert.match(reloadedRequestId, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i)
+    assert.notEqual(reloadedRequestId, firstRealRequestId)
     assert.equal('lastRequestId' in (reloadedBindings.find((row) => row.targetChatId === 'chat-legacy') as object), false)
     const reloadedDecisions = reloaded[STORAGE_SHARD_KEYS.decisions] as StoredDecision[]
     assert.equal(reloadedDecisions.find((row) => row.decisionId === 'dec-roundtrip-emoji')?.context, emoji2000)

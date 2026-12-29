@@ -80,6 +80,8 @@ export type WatchdogSession = {
   parentChatId?: string | null
   /** The needs-you Items this session holds, with their structured question cards. */
   needsYouItems?: { number: number | null; title: string; question?: RawItemQuestion | null }[]
+  /** Structured last-turn state when Orca reports it; an open turn is active work, never orphaned. */
+  lastTurn?: RawChat['lastTurn']
 }
 
 /** One automatic attempt per alert, then the second trips the breaker. */
@@ -182,6 +184,10 @@ export type WatchdogScanInput = {
   workByBot?: Record<string, RawWork[]>
   /** `worktree ps` failed this round: worktree evidence is unknown, never「no active agent」. */
   worktreePsFailed?: boolean
+  /** `worktree ps` returned a page-truncated result: active-agent evidence is incomplete. */
+  worktreePsTruncated?: boolean
+  /** The supplemental `agent list --state working` probe failed/errored this round. */
+  supplementProbeFailed?: boolean
   /**
    * Bots whose `bot item list` failed this round: their Items are unknown, never「zero open Items」.
    * The Reaper skips every session of such a bot.
@@ -237,6 +243,8 @@ export type WatchdogCollectSource = {
   itemsByBot?: Record<string, RawItem[]>
   workByBot?: Record<string, RawWork[]>
   worktreePsFailed?: boolean
+  worktreePsTruncated?: boolean
+  supplementProbeFailed?: boolean
   /** Which read-only probes failed this round, so the Reaper can fail-safe to「skip」. */
   probeFailures?: WatchdogProbeFailures
   /** The `worker-show` detail budget was truncated this round (see `WatchdogScanInput`). */
@@ -281,6 +289,8 @@ export type WatchdogAlertState = {
    * degrades to a low-noise `info` drawer hint instead of retrying silently forever.
    */
   realFailures?: number
+  /** Structured permanent target-unreachable failures, counted separately from the 2-strike breaker. */
+  unreachableFailures?: number
   /** Consecutive same-reason hard refusals of `auto_close_chat` (looking / temporary busy never count). */
   hardRefusalCount?: number
   /** The refusal signature the current `hardRefusalCount` streak belongs to. */
@@ -373,9 +383,13 @@ function refusalCategoryFromText(text: string): CloseRefusalCategory {
   }
   if (/open_items|open item|has open items|\bblocked\b|未关闭\s*item/.test(lower)) return 'open_items'
   if (/\blooking\b|正被查看/.test(lower)) return 'looking'
+  // Canonical Orca refusal texts first, so a temporary 「cannot tell yet whether it is working」 is
+  // never misread as a safety hard refusal by the loose `working` legacy matcher below.
+  const canonical = classifyCloseRefusalV2(raw)
+  if (canonical !== 'unknown') return canonical
   if (/\bsafety\b|\bworker\b|working|活跃\s*worker|待拍板/.test(lower)) return 'safety'
   if (/\btemporary\b|\bbusy\b|unread|忙碌|未读/.test(lower)) return 'temporary'
-  return classifyCloseRefusalV2(raw)
+  return 'unknown'
 }
 
 export type WatchdogAction =
@@ -497,19 +511,45 @@ function payloadOfBody(body: string | null | undefined): Record<string, unknown>
 }
 
 /**
+ * Shared structured-mail parser: `senderPayload` wins over the host's top-level `botRequest`; a host
+ * envelope with only `botRequest` (or an unusable explicit `senderPayload`) is not a direct payload
+ * and returns null so callers can fall back to the message's own JSON body without reading `botRequest`.
+ */
+export function structuredSenderPayloadOf(value: unknown): Record<string, unknown> | null {
+  const direct = recordOf(value)
+  if (direct) {
+    if ('senderPayload' in direct) {
+      const nested = direct.senderPayload
+      const nestedObject = recordOf(nested)
+      if (nestedObject && Object.keys(nestedObject).length > 0) return nestedObject
+      const nestedText = textOf(nested)
+      if (nestedText.length > 0) {
+        const parsedNested = payloadOfBody(nestedText)
+        if (parsedNested) return parsedNested
+      }
+      // An explicit senderPayload that is unusable must never fall through to top-level botRequest.
+      return null
+    }
+    if ('botRequest' in direct) return null
+    return direct
+  }
+  const raw = textOf(value)
+  if (raw.length === 0) return null
+  const parsed = payloadOfBody(raw)
+  return parsed ? structuredSenderPayloadOf(parsed) : null
+}
+
+/**
  * The structured payload of one inbox message: its own `payload` field first (object or JSON string),
- * then the legacy JSON `body` the worker escalations used to carry. Prose stays prose for the time
- * parser.
+ * preferring the host-wrapped `parsed.senderPayload` over the top-level `botRequest`, then the legacy
+ * JSON `body` the worker escalations used to carry. Prose stays prose for the time parser.
  */
 function payloadOf(message: RawInboxMessage | string | null | undefined): Record<string, unknown> | null {
-  if (typeof message === 'string' || message === null || message === undefined) return payloadOfBody(message)
-  const direct = recordOf(message.payload)
-  if (direct) return direct
-  const raw = textOf(message.payload)
-  if (raw.length > 0) {
-    const parsed = payloadOfBody(raw)
-    if (parsed) return parsed
+  if (typeof message === 'string' || message === null || message === undefined) {
+    return structuredSenderPayloadOf(message)
   }
+  const fromPayload = structuredSenderPayloadOf(message.payload)
+  if (fromPayload) return fromPayload
   return payloadOfBody(message.body)
 }
 
@@ -887,6 +927,8 @@ function deriveDispatchOwners(
     }
     const successor = textOf(record.handedOnTo)
     if (successor) addPredecessor(successor, dispatchId)
+    const followedBy = textOf(record.followedBy)
+    if (followedBy) addPredecessor(followedBy, dispatchId)
   }
   const candidates = new Set<string>(Object.keys(owners))
   for (const worker of source.workers ?? []) {
@@ -1000,6 +1042,13 @@ export function collectWatchdogInput(source: WatchdogCollectSource): WatchdogSca
     const id = normalizeSessionId(agent.orcaSessionId)
     if (id && (agent.state ?? '').trim().toLowerCase() === 'working') workingChats.add(id)
   }
+  const chatByChatId = new Map<string, RawChat>()
+  for (const chats of Object.values(source.chatsByBot)) {
+    for (const chat of chats) {
+      const id = normalizeSessionId(chat.id)
+      if (id && !chatByChatId.has(id)) chatByChatId.set(id, chat)
+    }
+  }
   const sessions: WatchdogSession[] = []
   const seenSessions = new Set<string>()
   for (const tree of source.trees) {
@@ -1043,6 +1092,9 @@ export function collectWatchdogInput(source: WatchdogCollectSource): WatchdogSca
           .map((worktree) => (worktree.path ?? '').trim())
           .filter((path) => path.length > 0),
         parentChatId: parentByChat.get(node.chatId) ?? null,
+        ...(chatByChatId.get(node.chatId)?.lastTurn
+          ? { lastTurn: chatByChatId.get(node.chatId)?.lastTurn }
+          : {}),
         needsYouItems: node.items
           .filter((item) => (item.status ?? '').trim().toLowerCase() === 'needs_you')
           .map((item) => ({
@@ -1075,6 +1127,8 @@ export function collectWatchdogInput(source: WatchdogCollectSource): WatchdogSca
     ...(source.itemsByBot ? { itemsByBot: source.itemsByBot } : {}),
     ...(source.workByBot ? { workByBot: source.workByBot } : {}),
     ...(source.worktreePsFailed === true ? { worktreePsFailed: true } : {}),
+    ...(source.worktreePsTruncated === true ? { worktreePsTruncated: true } : {}),
+    ...(source.supplementProbeFailed === true ? { supplementProbeFailed: true } : {}),
     ...(source.unknownItemBots && source.unknownItemBots.size > 0
       ? { unknownItemBots: [...source.unknownItemBots] }
       : {}),
@@ -1082,6 +1136,17 @@ export function collectWatchdogInput(source: WatchdogCollectSource): WatchdogSca
     ...(source.workerDetailsTruncated === true ? { workerDetailsTruncated: true } : {}),
     ...(Object.keys(chatBotIds).length > 0 ? { chatBotIds } : {}),
   }
+}
+
+/** Whether active-agent evidence is incomplete this round (worktree, worker-list or supplement). */
+function worktreeProbeIncomplete(input: WatchdogScanInput): boolean {
+  return (
+    input.probeFailures?.worktreePs === true ||
+    input.probeFailures?.workerList === true ||
+    input.worktreePsFailed === true ||
+    input.worktreePsTruncated === true ||
+    input.supplementProbeFailed === true
+  )
 }
 
 /* ------------------------------------------------------------------ probe 1: quota resume */
@@ -1293,6 +1358,7 @@ function helperTookOver(candidate: HelperCandidate, resumeAt: number): boolean {
 }
 
 function isRetryOrFollowUpOf(input: WatchdogScanInput, dispatchId: string, target: string): boolean {
+  if (!dispatchId || !target || dispatchId === target) return false
   const detail = input.workerDetails[dispatchId]
   const worker = input.workers.find((row) => row.dispatchId === dispatchId)
   const sources: unknown[] = [detail?.dispatch, recordOf(worker), recordOf(detail)]
@@ -1302,7 +1368,36 @@ function isRetryOrFollowUpOf(input: WatchdogScanInput, dispatchId: string, targe
     if (textOf(record.retryOfDispatchId) === target) return true
     if (textOf(record.followUpOf) === target) return true
   }
+  // `followedBy` is a forward edge stored on the predecessor: only target.followedBy === dispatchId
+  // proves `dispatchId` is the later successor. `dispatchId.followedBy === target` is the inverse
+  // (target is the successor, not a resume of itself) and must never suppress target's alert.
+  const targetDetail = input.workerDetails[target]
+  const targetWorker = input.workers.find((row) => row.dispatchId === target)
+  for (const source of [targetDetail?.dispatch, recordOf(targetWorker), recordOf(targetDetail)]) {
+    const record = recordOf(source)
+    if (!record) continue
+    const successor = textOf(record.followedBy)
+    if (successor && successor !== target && successor === dispatchId) return true
+  }
   return false
+}
+
+/** The first known non-self forward `followedBy` successor of a dispatch, if any. */
+function forwardFollowedBySuccessor(input: WatchdogScanInput, dispatchId: string): string | null {
+  if (!dispatchId) return null
+  const known = new Set<string>([
+    ...input.workers.map((row) => row.dispatchId),
+    ...Object.keys(input.workerDetails),
+  ])
+  const detail = input.workerDetails[dispatchId]
+  const worker = input.workers.find((row) => row.dispatchId === dispatchId)
+  for (const source of [detail?.dispatch, recordOf(worker), recordOf(detail)]) {
+    const record = recordOf(source)
+    if (!record) continue
+    const successor = textOf(record.followedBy)
+    if (successor && successor !== dispatchId && known.has(successor)) return successor
+  }
+  return null
 }
 
 /** Strong evidence 1: an explicit retry / follow-up / handed-on chain names this dispatch. */
@@ -1314,6 +1409,7 @@ function hasExplicitResumeChain(input: WatchdogScanInput, facts: QuotaFacts): bo
   if (oldDetail && textOf(oldDetail.handedOnTo)) return true
   if (oldWorker && textOf(recordOf(oldWorker)?.handedOnTo)) return true
   if (oldWorker && handedOnWorker(oldWorker, oldDetail)) return true
+  if (forwardFollowedBySuccessor(input, target)) return true
   const dispatchIds = new Set<string>([
     ...input.workers.map((row) => row.dispatchId),
     ...Object.keys(input.workerDetails),
@@ -2099,10 +2195,14 @@ function chatAlerts(input: WatchdogScanInput, options: WatchdogScanOptions): Wat
     // closed silently by `closeChats`. Never the orchestrator root, Home, or an actively bound chat.
     const isOrchestratorOwned =
       session.botId !== null && orchestrator !== null && session.botId === orchestrator.id
+    const latestChatRecord = chats.get(normalizeSessionId(session.chatId) ?? session.chatId)
     const autoCloseOrphan =
       Boolean(orchestrator) &&
-      // A failed inbound-inbox probe makes an empty unread set untrustworthy: never auto-close on an
-      // unknown unread state (aligned with `orphanReaperAlerts`, which skips wholesale on pf.inbox).
+      // Any incomplete worktree/agent probe or a failed inbound-inbox probe keeps the orphan branch
+      // fail-safe: never close a chat whose active-work evidence is unknown or still open.
+      !worktreeProbeIncomplete(input) &&
+      session.lastTurn?.state !== 'open' &&
+      latestChatRecord?.lastTurn?.state !== 'open' &&
       input.probeFailures?.inbox !== true &&
       session.depth > 0 &&
       !session.home &&
@@ -2374,7 +2474,9 @@ function orphanReaperAlerts(input: WatchdogScanInput, options: WatchdogScanOptio
   if (pf && (pf.botList === true || pf.workerList === true || pf.inbox === true || pf.worktreePs === true)) {
     return alerts
   }
-  if (input.worktreePsFailed === true) return alerts
+  if (input.worktreePsFailed === true || input.worktreePsTruncated === true || input.supplementProbeFailed === true) {
+    return alerts
+  }
   const unknownItemBots = new Set(input.unknownItemBots ?? [])
   const staleMs = Math.max(1, options.orphanCloseStaleHours ?? ORPHAN_CLOSE_STALE_HOURS) * HOUR_MS
   const treeChatIds = new Set(input.sessions.map((row) => row.chatId))
@@ -2462,6 +2564,7 @@ function orphanReaperAlerts(input: WatchdogScanInput, options: WatchdogScanOptio
     // Non-candidates first (so a batch of already-closed/history rows can never starve real orphans).
     if (chat.home === true) continue
     if (chat.closed === true) continue
+    if (chat.lastTurn?.state === 'open') continue
     if (workingChats.has(chatId)) continue
     const botId = input.chatBotIds?.[chatId]
     if (!botId) continue
@@ -2798,8 +2901,13 @@ export function applyWatchdogState(
       !entry.retainedReason.startsWith('refused:') &&
       entry.retainedSignature === stateSignature
     ) {
-      next.lastActionMessage = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放`
-      next.humanHint = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放；可在抽屉手动重试，或待状态变化后再自动释放。`
+      if (entry.retainedReason === 'target_unreachable') {
+        next.lastActionMessage = '自动处置目标不可达，已停止自动重试'
+        next.humanHint = '目标会话已关闭或不存在，已停止自动重复投递；待状态变化后自动恢复，也可手动重试。'
+      } else {
+        next.lastActionMessage = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放`
+        next.humanHint = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放；可在抽屉手动重试，或待状态变化后再自动释放。`
+      }
     }
     // A-class: keep the finding out of every visible surface while it is being handled silently. A
     // genuine failure streak (or the `looking` info hint above) degrades it to a low-noise `info`
@@ -3076,13 +3184,20 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
     // for the same unchanged state. Only a state change or a manual retry clears this guard. `looking`
     // is deliberately excluded: it backs off only for one cooldown and retries when the user leaves.
     if (
-      (alert.remediationMode === 'auto_release_worker' || alert.remediationMode === 'auto_close_chat') &&
+      (alert.remediationMode === 'auto_release_worker' ||
+        alert.remediationMode === 'auto_close_chat' ||
+        entry.retainedReason === 'target_unreachable') &&
       entry.retainedReason !== undefined &&
       entry.retainedSignature === stateSignature
     ) {
+      const unreachable = entry.retainedReason === 'target_unreachable'
       next.status = 'open'
-      next.lastActionMessage = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放`
-      next.humanHint = `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放；可在抽屉手动重试，或待状态变化后再自动释放。`
+      next.lastActionMessage = unreachable
+        ? '自动处置目标不可达，已停止自动重试'
+        : `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放`
+      next.humanHint = unreachable
+        ? '目标会话已关闭或不存在，已停止自动重复投递；待状态变化后自动恢复，也可手动重试。'
+        : `终端受平台保护处于保留态（${entry.retainedReason}），已停止自动重复释放；可在抽屉手动重试，或待状态变化后再自动释放。`
       if (entry.lastDispatchedAt !== undefined) next.lastActionAt = entry.lastDispatchedAt
       alerts.push(next)
       continue

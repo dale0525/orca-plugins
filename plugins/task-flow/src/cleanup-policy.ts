@@ -33,7 +33,7 @@ export const CLOSE_REFUSAL_REASON_TEXT: Record<CloseRefusalCategory, string> = {
   open_items: '仍有未关闭 Item',
   hard_platform: '该窗口被宿主系统锁死（自动化任务、系统保护或已结束的死请求）',
   safety: '仍有活跃 Worker、运行中的 Agent 或待拍板事项',
-  manual: '该会话需人工处理（Home 对话、群聊、外部应用或他人会话）',
+  manual: '该会话需人工处理（会话不存在、Home 对话、群聊、外部应用或他人会话）',
   unknown: FALLBACK_REASON_TEXT,
 }
 
@@ -158,6 +158,15 @@ export function classifyCloseRefusalV2(
     return classifyTransientOrSafety(readiness, 'temporary')
   }
 
+  // Orca v1.4.326 的「稍后重试即可」拒绝原文：会话状态未定或读取竞争，按可恢复退避处理。
+  if (
+    /orca could not read its items|orca cannot tell yet whether it is working|it changed while it was being closed|its agent stopped, but orca could not close the chat/.test(
+      text,
+    )
+  ) {
+    return 'temporary'
+  }
+
   if (
     /an automation runs in it|automation|自动化任务|system protection|protected by|系统保护|unanswered request|dead request|open_bot_requests|to_handle=run:/.test(
       text,
@@ -167,7 +176,7 @@ export function classifyCloseRefusalV2(
   }
 
   if (
-    /is a home chat|home chat|home 对话|belongs to a group chat|group chat|群聊|answers a conversation in another app|another app|外部应用|teammate|他人会话|is the chat you are asking from|self chat/.test(
+    /has no such chat here|is a home chat|home chat|home 对话|belongs to a group chat|group chat|群聊|answers a conversation in another app|another app|外部应用|is a teammate's chat|a teammate has it open|teammate|他人会话|is the chat you are asking from|self chat/.test(
       text,
     )
   ) {
