@@ -9,10 +9,12 @@ import type {
   NeedsYouContextResponse,
   NeedsYouExplanationEntry,
   NeedsYouSourceHop,
+  OrchestratorBrief,
   SettingsView,
   Snapshot,
   WatchdogView,
 } from '../protocol.ts'
+import { DECISION_TEXT_MAX_LENGTH } from '../protocol.ts'
 import { botOptionsHtml, escapeHtml } from './format.ts'
 import { icon } from './icons.ts'
 import { mountAgentCliPanel, type AgentCliPanel } from './agent-cli-panel.ts'
@@ -2033,14 +2035,28 @@ export type NeedsYouDrawerHost = {
   onToast?(message: string): void
   /** A successful submission should refresh the board (the card advanced). */
   onSubmitted?(): void
+  /** Scene B「完成收尾」: reuses the board's moveToDone; a refusal keeps the drawer open. */
+  onFinishCard?(cardId: string): Promise<NeedsYouFinishResult> | NeedsYouFinishResult
+  /** A successful follow-up message should silently refresh the board snapshot. */
+  onSentFollowUp?(): void
   /** Called after close so the owner can re-find (and focus) the card; false means it could not. */
   onClosed?(chatId: string): boolean | void
 }
 
+export type NeedsYouFinishResult = {
+  ok: boolean
+  requiresInspection?: boolean
+  reasons?: string[]
+  error?: string
+}
+
 export type NeedsYouDrawerOpenInput = {
   chatId: string
+  cardId?: string
   title?: string
   summary?: string
+  subStatus?: string
+  isDeliveredPendingClose?: boolean
 }
 
 export type NeedsYouDrawer = {
@@ -2051,6 +2067,12 @@ export type NeedsYouDrawer = {
 }
 
 const NEEDS_YOU_INITIAL_LIMIT = 8
+const BRIEF_EARLIER_PAGE_SIZE = 10
+
+/** Count user-visible characters the way the backend cap does: one code point per emoji. */
+export function needsYouTextLength(value: string): number {
+  return Array.from(value ?? '').length
+}
 
 function createClientRequestId(): string {
   const random =
@@ -2058,6 +2080,74 @@ function createClientRequestId(): string {
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(36).slice(2)}`
   return `needs-you-${random}`
+}
+
+function createReplyRequestId(): string {
+  const random =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`
+  return `needs-you-reply-${random}`
+}
+
+type NeedsYouBriefState = {
+  brief: OrchestratorBrief | null
+  loading: boolean
+  error: string | null
+  expanded: boolean
+  overflowing: boolean
+  earlierOpen: boolean
+  earlierLoading: boolean
+  earlierLoaded: boolean
+  earlierEntries: NeedsYouExplanationEntry[]
+  earlierHasMore: boolean
+  earlierError: string | null
+  earlierCursor: string | undefined
+  earlierWindowLimited: boolean
+}
+
+function emptyBriefState(): NeedsYouBriefState {
+  return {
+    brief: null,
+    loading: false,
+    error: null,
+    expanded: false,
+    overflowing: false,
+    earlierOpen: false,
+    earlierLoading: false,
+    earlierLoaded: false,
+    earlierEntries: [],
+    earlierHasMore: false,
+    earlierError: null,
+    earlierCursor: undefined,
+    earlierWindowLimited: false,
+  }
+}
+
+/** Deterministic FNV-1a fingerprint of `role + \0 + markdown`; mirrors runtime.ts. */
+function briefAnchorHash(role: string, markdown: string): string {
+  const input = `${String(role ?? '')}\0${String(markdown ?? '')}`
+  let hash = 0x811c9dc5
+  for (let index = 0; index < input.length; index += 1) {
+    hash ^= input.charCodeAt(index)
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return hash.toString(16).padStart(8, '0')
+}
+
+function briefEntryAnchor(entry: { role?: string; markdown?: string; index?: number }): string {
+  const rawIndex = typeof entry.index === 'number' && Number.isFinite(entry.index) ? Math.trunc(entry.index) : 0
+  return `${Math.max(0, rawIndex)}:${briefAnchorHash(String(entry.role ?? ''), String(entry.markdown ?? ''))}`
+}
+
+function mergeEarlierEntries(
+  existing: readonly NeedsYouExplanationEntry[],
+  page: readonly NeedsYouExplanationEntry[],
+  prepend: boolean,
+): NeedsYouExplanationEntry[] {
+  // Never dedupe by role+markdown: repeated short messages are distinct turns. The server's
+  // context anchor already guarantees each earlier page ends strictly before the boundary.
+  return prepend ? [...page, ...existing] : [...page]
 }
 
 function needsYouCallerLabel(code?: string, message?: string): string {
@@ -2076,6 +2166,11 @@ function needsYouCallerLabel(code?: string, message?: string): string {
 export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost): NeedsYouDrawer {
   let open = false
   let chatId = ''
+  let cardId = ''
+  let cardTitle = ''
+  let cardSubStatus = ''
+  let isDeliveredPendingClose = false
+  let viewMode: 'review' | 'delivery' = 'review'
   let fallbackSummary = ''
   let lastFocused: HTMLElement | null = null
   let loading = false
@@ -2089,6 +2184,18 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
   let pendingFocus = false
   let fetchToken = 0
   let sessionToken = 0
+  let briefState = emptyBriefState()
+  let briefRequestSeq = 0
+  let earlierRequestSeq = 0
+  let replyDraft = ''
+  let replyNow = false
+  let replySending = false
+  let replyError: string | null = null
+  let replySuccess: string | null = null
+  let replyClientRequestId = ''
+  let finishing = false
+  let finishError: string | null = null
+  let finishReasons: string[] = []
   let cardStates = new Map<string, NeedsYouCardState>()
   let cardOrder: string[] = []
   let sourceRequestSeq = 0
@@ -2101,6 +2208,76 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
   let activeRefreshCount = 0
   let refreshRequestSeq = 0
   const refreshRequests = new Map<NeedsYouCardState, number>()
+  let briefResizeObserver: ResizeObserver | null = null
+  let briefResizeTarget: Element | null = null
+  let briefResizeWindowHandler: (() => void) | null = null
+  let briefResizeTimer: ReturnType<typeof setTimeout> | null = null
+
+  function briefResizeDebounced(): void {
+    if (briefResizeTimer !== null) clearTimeout(briefResizeTimer)
+    briefResizeTimer = setTimeout(() => {
+      briefResizeTimer = null
+      if (!open) return
+      if (measureBriefOverflow()) renderBriefSection()
+    }, 80)
+  }
+
+  function disconnectBriefResizeObserver(): void {
+    if (briefResizeObserver) {
+      try {
+        briefResizeObserver.disconnect()
+      } catch {
+        // Ignore observer teardown errors from partially torn-down DOM.
+      }
+      briefResizeObserver = null
+    }
+    if (briefResizeWindowHandler) {
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('resize', briefResizeWindowHandler)
+      }
+      briefResizeWindowHandler = null
+    }
+    if (briefResizeTimer !== null) {
+      clearTimeout(briefResizeTimer)
+      briefResizeTimer = null
+    }
+    briefResizeTarget = null
+  }
+
+  function syncBriefResizeObserver(): void {
+    const shouldObserve =
+      open &&
+      viewMode === 'review' &&
+      !briefState.expanded &&
+      Boolean(briefState.brief) &&
+      (briefState.brief?.latestBurst.length ?? 0) > 0
+    if (!shouldObserve) {
+      disconnectBriefResizeObserver()
+      return
+    }
+    const target = domNode<HTMLElement>('[data-ny-brief-body]')
+    if (!target) {
+      disconnectBriefResizeObserver()
+      return
+    }
+    if (briefResizeTarget === target && (briefResizeObserver || briefResizeWindowHandler)) return
+    disconnectBriefResizeObserver()
+    briefResizeTarget = target
+    const ObserverCtor = typeof ResizeObserver !== 'undefined' ? ResizeObserver : undefined
+    if (ObserverCtor) {
+      try {
+        briefResizeObserver = new ObserverCtor(() => briefResizeDebounced())
+        briefResizeObserver.observe(target)
+        return
+      } catch {
+        briefResizeObserver = null
+      }
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      briefResizeWindowHandler = () => briefResizeDebounced()
+      window.addEventListener('resize', briefResizeWindowHandler)
+    }
+  }
 
   const orderedStates = (): NeedsYouCardState[] => {
     const states: NeedsYouCardState[] = []
@@ -2220,6 +2397,8 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     if (dataset.nyRefreshCard != null) {
       return `[data-ny-refresh-card="${escapeSelectorValue(dataset.nyRefreshCard)}"]`
     }
+    if (dataset.nyReply !== undefined) return '[data-ny-reply]'
+    if (dataset.nyReplyNow !== undefined) return '[data-ny-reply-now]'
     if (dataset.ny != null) return `[data-ny="${escapeSelectorValue(dataset.ny)}"]`
     return null
   }
@@ -2263,6 +2442,234 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
 
   function needsYouSummaryText(card: NeedsYouCard): string {
     return card.summary || (card.key === cardOrder[0] && fallbackSummary.trim().length > 0 ? fallbackSummary.trim() : '')
+  }
+
+  function currentBotName(): string {
+    return briefState.brief?.botName?.trim() || '编排助手'
+  }
+
+  function briefAvatarChar(botName: string): string {
+    const first = Array.from(botName.trim())[0]
+    return first || '编'
+  }
+
+  function renderBriefEmpty(botName: string): string {
+    return `<div class="tf-ny-brief__empty" role="status">
+      <span>暂未读取到 ${escapeHtmlAttr(botName)} 的可展示发言，可去原对话查看 ↗</span>
+      <div class="tf-ny-brief__empty-actions">
+        <button class="tf-ny-brief__link" type="button" data-ny="brief-refresh"${briefState.loading ? ' disabled' : ''}>${briefState.loading ? '刷新中…' : '刷新'}</button>
+        <button class="tf-ny-brief__link" type="button" data-ny="jump">去原对话 ↗</button>
+      </div>
+    </div>`
+  }
+
+  function renderEarlierPanel(): string {
+    if (!briefState.earlierOpen) return ''
+    const botName = currentBotName()
+    const rows = briefState.earlierEntries
+      .map((entry) => {
+        const name =
+          entry.speakerName ||
+          (entry.role === 'user' ? '你' : entry.role === 'assistant' ? botName : '')
+        const time = entry.timestamp ? `<span>${escapeHtmlAttr(entry.timestamp)}</span>` : ''
+        return `<div class="tf-ny-earlier__entry">
+          <div class="tf-ny-earlier__meta"><span class="tf-ny-earlier__speaker">${escapeHtmlAttr(name)}</span>${time}</div>
+          <div class="tf-ny-md">${renderMarkdown(entry.markdown)}</div>
+        </div>`
+      })
+      .join('')
+    const parts: string[] = []
+    if (briefState.earlierError) {
+      parts.push(`<div class="tf-ny-earlier__error" role="alert">
+        <span>${escapeHtmlAttr(briefState.earlierError)}</span>
+        <button class="tf-ny-brief__link" type="button" data-ny="brief-earlier-retry"${briefState.earlierLoading ? ' disabled' : ''}>重试</button>
+      </div>`)
+    }
+    if (rows) parts.push(rows)
+    else if (!briefState.earlierError) {
+      parts.push(
+        briefState.earlierLoading
+          ? '<div class="tf-ny-earlier__loading" role="status">正在读取更早对话…</div>'
+          : '<div class="tf-ny-earlier__empty">暂无更早对话</div>',
+      )
+    }
+    if (briefState.earlierLoading && rows) {
+      parts.push('<div class="tf-ny-earlier__loading" role="status">正在加载更早对话…</div>')
+    } else if (!briefState.earlierError && briefState.earlierHasMore) {
+      parts.push(`<div class="tf-ny-earlier__more-row"><button class="tf-ny-brief__link" type="button" data-ny="brief-earlier-more"${briefState.earlierLoading ? ' disabled' : ''}>加载更早</button></div>`)
+    }
+    if (briefState.earlierWindowLimited) {
+      parts.push('<div class="tf-ny-earlier__more-row"><button class="tf-ny-brief__link" type="button" data-ny="jump">更早记录请去原对话查看 ↗</button></div>')
+    }
+    return `<div class="tf-ny-earlier" data-ny-earlier-panel>${parts.join('')}</div>`
+  }
+
+  function renderBriefCore(mode: 'review' | 'delivery'): string {
+    const botName = currentBotName()
+    const brief = briefState.brief
+    const loadError = brief?.loadError?.trim() ?? ''
+    const parts: string[] = []
+    if (briefState.error) {
+      parts.push(`<div class="tf-ny-alert tf-ny-alert--error" role="alert">${icon('warning', 14)}<span>${escapeHtmlAttr(briefState.error)}</span><button class="tf-ny-alert__action" type="button" data-ny="brief-retry"${briefState.loading ? ' disabled' : ''}>重试</button></div>`)
+    }
+    if (loadError) {
+      parts.push(`<div class="tf-ny-alert tf-ny-alert--error tf-ny-brief__load-error" role="alert">${icon('warning', 14)}<span>读取最新说明失败：${escapeHtmlAttr(loadError)}</span><button class="tf-ny-alert__action" type="button" data-ny="brief-retry"${briefState.loading ? ' disabled' : ''}>重试</button></div>`)
+    }
+    if (briefState.loading) {
+      parts.push(`<div class="tf-ny-brief__loading" role="status"><span class="tf-dot tf-dot--accent tf-pulse"></span>正在读取${escapeHtmlAttr(botName)}的最新说明…</div>`)
+    }
+    if (brief?.waitingForReply) {
+      parts.push(`<div class="tf-ny-brief__status" role="status">
+        <span class="tf-ny-brief__status-text"><span class="tf-dot tf-dot--accent tf-pulse"></span>已发送最新消息，等待 ${escapeHtmlAttr(botName)} 回复…</span>
+        <button class="tf-ny-brief__link" type="button" data-ny="brief-refresh"${briefState.loading ? ' disabled' : ''}>${briefState.loading ? '刷新中…' : '刷新'}</button>
+      </div>`)
+      if (brief.latestUserMarkdown && brief.latestUserMarkdown.trim().length > 0) {
+        parts.push(`<div class="tf-ny-brief__owner" data-ny-brief-owner>
+          <div class="tf-ny-brief__owner-label">你发送的最新消息</div>
+          <div class="tf-ny-md">${renderMarkdown(brief.latestUserMarkdown)}</div>
+        </div>`)
+      }
+    }
+    if (briefState.earlierOpen) parts.push(renderEarlierPanel())
+    const entries = brief?.latestBurst ?? []
+    const noReadable = !brief || brief.emptyReason === 'no_readable_messages' || entries.length === 0
+    if (brief && noReadable) {
+      if (!loadError) parts.push(renderBriefEmpty(botName))
+    } else if (entries.length > 0) {
+      const bodyHtml = entries
+        .map(
+          (entry) =>
+            `<div class="tf-ny-brief__entry"><div class="tf-ny-md">${renderMarkdown(entry.markdown)}</div></div>`,
+        )
+        .join('')
+      if (mode === 'delivery') {
+        parts.push(`<div class="tf-ny-brief__body-wrap"><div class="tf-ny-brief__body is-expanded" data-ny-brief-body>${bodyHtml}</div></div>`)
+      } else {
+        parts.push(`<div class="tf-ny-brief__body-wrap">
+          <div class="tf-ny-brief__body${briefState.expanded ? ' is-expanded' : ''}" data-ny-brief-body>${bodyHtml}</div>
+          ${briefState.overflowing && !briefState.expanded ? '<div class="tf-ny-brief__fade" data-ny-brief-fade></div>' : ''}
+        </div>`)
+        if (briefState.overflowing) {
+          parts.push(`<div class="tf-ny-brief__toggle-row">
+            <button class="tf-ny-brief__link" type="button" data-ny="brief-expand" aria-expanded="${briefState.expanded ? 'true' : 'false'}">${briefState.expanded ? '收起 ▴' : '展开全文 ▾'}</button>
+          </div>`)
+        }
+      }
+    } else if (!brief && !briefState.loading && !briefState.error) {
+      parts.push(renderBriefEmpty(botName))
+    }
+    return parts.join('')
+  }
+
+  function renderSceneABriefCard(): string {
+    const botName = currentBotName()
+    const brief = briefState.brief
+    const count = brief?.latestBurst.length ?? 0
+    const earlierButton = brief && !brief.loadError
+      ? `<button class="tf-ny-brief__link" type="button" data-ny="brief-earlier" aria-expanded="${briefState.earlierOpen ? 'true' : 'false'}">${briefState.earlierOpen ? '收起更早对话' : '查看更早对话'}</button>`
+      : ''
+    return `<section class="tf-ny-brief" data-ny-brief-card>
+      <div class="tf-ny-brief__head">
+        <div class="tf-ny-brief__id">
+          <span class="tf-ny-brief__avatar" aria-hidden="true">${escapeHtmlAttr(briefAvatarChar(botName))}</span>
+          <h2 class="tf-ny-brief__title">${escapeHtmlAttr(botName)}最新说明</h2>
+          ${count > 0 ? `<span class="tf-ny-brief__pill">${count} 条消息</span>` : ''}
+        </div>
+        <div class="tf-ny-brief__actions">${earlierButton}</div>
+      </div>
+      ${renderBriefCore('review')}
+    </section>`
+  }
+
+  function renderDeliveryCard(): string {
+    const botName = currentBotName()
+    const brief = briefState.brief
+    const earlierButton = brief && !brief.loadError
+      ? `<button class="tf-ny-brief__link" type="button" data-ny="brief-earlier" aria-expanded="${briefState.earlierOpen ? 'true' : 'false'}">${briefState.earlierOpen ? '收起更早对话' : '查看更早对话'}</button>`
+      : ''
+    return `<article class="tf-ny-delivery-card" data-ny-brief-card>
+      <header class="tf-ny-delivery-card__head">
+        <div class="tf-ny-brief__id">
+          <span class="tf-ny-brief__avatar" aria-hidden="true">${escapeHtmlAttr(briefAvatarChar(botName))}</span>
+          <h2 class="tf-ny-brief__title">${escapeHtmlAttr(botName)}交付总结</h2>
+          ${brief ? '<span class="tf-ny-brief__pill">已完成交付</span>' : ''}
+        </div>
+        <div class="tf-ny-brief__actions">${earlierButton}</div>
+      </header>
+      ${renderBriefCore('delivery')}
+    </article>`
+  }
+
+  function deliveryAlertsHtml(): string {
+    const parts: string[] = []
+    if (finishError) {
+      parts.push(`<div class="tf-ny-alert tf-ny-alert--error tf-ny-finish-error" role="alert">${icon('warning', 14)}<span>${escapeHtmlAttr(finishError)}</span></div>`)
+    }
+    if (replyError) {
+      parts.push(`<div class="tf-ny-alert tf-ny-alert--error tf-ny-reply-error" role="alert">${icon('warning', 14)}<span>${escapeHtmlAttr(replyError)}</span><button class="tf-ny-alert__action" type="button" data-ny="reply-retry">重试</button></div>`)
+    }
+    if (notice) {
+      parts.push(`<div class="tf-ny-alert tf-ny-alert--success" role="status"><span>${escapeHtmlAttr(notice)}</span></div>`)
+    }
+    if (replySuccess) {
+      parts.push(`<div class="tf-ny-alert tf-ny-alert--success tf-ny-reply-success" role="status"><span>${escapeHtmlAttr(replySuccess)}</span></div>`)
+    }
+    return parts.join('')
+  }
+
+  function measureBriefOverflow(): boolean {
+    if (viewMode !== 'review' || briefState.expanded) return false
+    const brief = briefState.brief
+    if (!brief || brief.latestBurst.length === 0) {
+      if (briefState.overflowing) {
+        briefState.overflowing = false
+        return true
+      }
+      return false
+    }
+    const body = domNode<HTMLElement>('[data-ny-brief-body]')
+    if (!body) return false
+    const rawScroll = (body as unknown as { scrollHeight?: unknown }).scrollHeight
+    const rawClient = (body as unknown as { clientHeight?: unknown }).clientHeight
+    if (typeof rawScroll !== 'number' || typeof rawClient !== 'number') return false
+    if (!Number.isFinite(rawScroll) || !Number.isFinite(rawClient)) return false
+    if (rawScroll <= 0 || rawClient <= 0) return false
+    const next = rawScroll > rawClient + 8
+    if (next !== briefState.overflowing) {
+      briefState.overflowing = next
+      return true
+    }
+    return false
+  }
+
+  function briefRegionContentHtml(): string {
+    if (viewMode === 'delivery') return renderDeliveryCard()
+    if (orderedStates().length === 0) return renderSceneABriefCard()
+    return briefState.brief || briefState.loading || briefState.error ? renderSceneABriefCard() : ''
+  }
+
+  function renderBriefSection(): void {
+    if (!open) return
+    if (!hasLiveDom()) {
+      render()
+      return
+    }
+    const region = domNode<HTMLElement>('[data-ny-brief-region]')
+    if (!region) {
+      render()
+      return
+    }
+    region.innerHTML = briefRegionContentHtml()
+    syncBriefResizeObserver()
+    if (measureBriefOverflow()) {
+      region.innerHTML = briefRegionContentHtml()
+      syncBriefResizeObserver()
+    }
+  }
+
+  function toggleBriefExpand(): void {
+    briefState.expanded = !briefState.expanded
+    renderBriefSection()
   }
 
   function renderCard(card: NeedsYouCard, state: NeedsYouCardState): string {
@@ -2426,14 +2833,16 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
   function render(): void {
     if (!open) return
     const states = orderedStates()
-    const summary = needsYouBatchSummary(states, submitting, closed, anyRefreshActive())
+    const effectiveClosed = closed || briefState.brief?.closed === true
+    const summary = needsYouBatchSummary(states, submitting, effectiveClosed, anyRefreshActive())
     const focusSelector = captureFocusSelector()
     const previousList = domNode<HTMLElement>('.tf-ny-list')
     const scrollTop = previousList?.scrollTop ?? 0
     const focusWasPending = pendingFocus
     pendingFocus = false
+    const isDelivery = viewMode === 'delivery'
     let listContent = ''
-    const closedBanner = closed
+    const closedBanner = effectiveClosed && !isDelivery
       ? `<div class="tf-ny-closed-banner" role="status">${icon('warning', 14)}<span>该会话已关闭，仅支持查看历史，无法继续提交待确认项。</span></div>`
       : ''
     if (loading && states.length === 0) {
@@ -2444,15 +2853,34 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
         <p class="tf-ny-fallback__summary">${escapeHtml(fallbackSummary || '暂时无法读取待确认项，先展示摘要，稍后重试。')}</p>
         <button class="tf-ny-retry" type="button" data-ny="retry">${icon('refresh', 13)}重试拉取</button>
       </div>`
+    } else if (isDelivery) {
+      listContent = `<div data-ny-brief-region>${renderDeliveryCard()}</div>`
     } else if (states.length === 0) {
-      listContent = `<div class="tf-ny-empty">${closed ? '会话已关闭，没有待确认项。' : '没有待确认项'}</div>`
+      listContent = `<div data-ny-brief-region>${renderSceneABriefCard()}</div>`
     } else {
-      listContent = states.map((state) => renderCard(state.card, state)).join('')
+      const briefHtml =
+        briefState.brief || briefState.loading || briefState.error ? renderSceneABriefCard() : ''
+      const fetchErrorHtml = fetchError
+        ? `<div class="tf-ny-alert tf-ny-alert--error" role="alert">${icon('warning', 14)}<span>${escapeHtmlAttr(fetchError)}</span><button class="tf-ny-alert__action" type="button" data-ny="retry">重试</button></div>`
+        : ''
+      listContent =
+        `<div data-ny-brief-region>${briefHtml}</div>` +
+        fetchErrorHtml +
+        states.map((state) => renderCard(state.card, state)).join('')
     }
-    const alerts = alertsHtml()
-    const html = `<div class="tf-ny-backdrop" data-ny="backdrop"></div>
-      <aside class="tf-ny-drawer${closed ? ' is-closed' : ''}${submitting ? ' is-submitting' : ''}" role="dialog" aria-modal="true" aria-labelledby="tf-ny-title" tabindex="-1">
-        <header class="tf-ny-head">
+    const approvalsHtml = renderApprovalsHtml()
+    const headerHtml = isDelivery
+      ? `<header class="tf-ny-head tf-ny-head--delivery">
+          <div class="tf-ny-head__title-wrap">
+            <h2 class="tf-ny-head__card-title" id="tf-ny-title">${escapeHtmlAttr(cardTitle || fallbackSummary || '交付总结')}</h2>
+            ${cardSubStatus || isDeliveredPendingClose ? `<span class="tf-ny-substatus">${escapeHtmlAttr(cardSubStatus || '已交付·待收尾')}</span>` : ''}
+          </div>
+          <div class="tf-ny-head__actions">
+            <button class="tf-ny-jump" type="button" data-ny="jump" title="去原对话">去原对话 <span class="tf-ny-jump__icon" aria-hidden="true">↗</span></button>
+            <button class="tf-ny-close" type="button" data-ny="close" aria-label="关闭抽屉" title="关闭">×</button>
+          </div>
+        </header>`
+      : `<header class="tf-ny-head">
           <div class="tf-ny-head__main">
             <h2 class="tf-ny-title" id="tf-ny-title">待确认</h2>
             <span class="tf-ny-count">${summary.total} 项</span>
@@ -2462,26 +2890,69 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
             <button class="tf-ny-jump" type="button" data-ny="jump" title="去原对话">去原对话 <span class="tf-ny-jump__icon" aria-hidden="true">↗</span></button>
             <button class="tf-ny-close" type="button" data-ny="close" aria-label="关闭抽屉" title="关闭">×</button>
           </div>
-        </header>
-        <div class="tf-ny-list" role="list">
-          ${closedBanner}
-          ${renderApprovalsHtml()}
-          ${listContent}
-        </div>
-        <div class="tf-ny-bottom">
+        </header>`
+    let bottomHtml = ''
+    if (isDelivery) {
+      const deliveryClosed = effectiveClosed
+      const botName = currentBotName()
+      const replyLen = needsYouTextLength(replyDraft)
+      const replyOver = replyLen > DECISION_TEXT_MAX_LENGTH
+      const sendDisabled =
+        deliveryClosed || replySending || replyOver || replyDraft.trim().length === 0
+      const alerts = deliveryAlertsHtml()
+      const showActions = !(
+        (loading && !briefState.brief && states.length === 0) ||
+        (fetchError && !briefState.brief && states.length === 0)
+      )
+      bottomHtml = showActions
+        ? `<div class="tf-ny-bottom tf-ny-bottom--delivery">
+            <div class="tf-ny-alerts${alerts ? '' : ' tf-hidden'}">${alerts}</div>
+            <div class="tf-ny-reply-box">
+              ${deliveryClosed ? '<div class="tf-ny-reply-readonly" role="status">该会话已关闭，仅支持查看历史</div>' : ''}
+              <textarea class="tf-ny-reply-input" data-ny-reply="1" rows="2" placeholder="向 ${escapeHtmlAttr(botName)} 发送追问…" aria-label="向 ${escapeHtmlAttr(botName)} 发送追问"${deliveryClosed || replySending ? ' disabled' : ''}>${escapeHtmlAttr(replyDraft)}</textarea>
+              <div class="tf-ny-reply-meta">
+                <label class="tf-ny-reply-now${deliveryClosed ? ' is-disabled' : ''}"><input type="checkbox" data-ny-reply-now="1"${replyNow ? ' checked' : ''}${deliveryClosed || replySending ? ' disabled' : ''}><span>立即插队</span></label>
+                <span class="tf-ny-reply-count${replyOver ? ' is-over' : ''}" data-ny-reply-count>${replyLen} / ${DECISION_TEXT_MAX_LENGTH}</span>
+              </div>
+            </div>
+            <div class="tf-ny-reply-actions">
+              <button class="tf-ny-reply-send" type="button" data-ny="reply-send"${sendDisabled ? ' disabled' : ''}${replySending ? ' aria-busy="true"' : ''}>${replySending ? '发送中…' : '发送追问'}</button>
+              <button class="tf-ny-finish" type="button" data-ny="finish"${finishing ? ' disabled' : ''}${finishing ? ' aria-busy="true"' : ''}>${finishing ? '收尾中…' : '✓ 完成收尾'}</button>
+            </div>
+          </div>`
+        : ''
+    } else {
+      const alerts = alertsHtml()
+      bottomHtml = `<div class="tf-ny-bottom">
           <div class="tf-ny-alerts${alerts ? '' : ' tf-hidden'}">${alerts}</div>
           <footer class="tf-ny-foot">
             <span class="tf-ny-foot__hint">可仅提交已填项，其余保留待确认</span>
-            <label class="tf-ny-now"><input type="checkbox" data-ny-now="1"${submitNow ? ' checked' : ''}><span>立即插队<span class="tf-ny-now__hint">不等待当前回合结束，立刻插入发送</span></span></label>
+            <label class="tf-ny-now"><input type="checkbox" data-ny-now="1"${submitNow ? ' checked' : ''}${effectiveClosed ? ' disabled' : ''}><span>立即插队<span class="tf-ny-now__hint">不等待当前回合结束，立刻插入发送</span></span></label>
             <div class="tf-ny-foot__actions">
               <button class="tf-ny-later" type="button" data-ny="later">稍后处理</button>
               <button class="tf-ny-submit" type="button" data-ny="submit"${summary.disabled ? ' disabled' : ''}${submitting ? ' aria-busy="true"' : ''}>${summary.label}</button>
             </div>
           </footer>
+        </div>`
+    }
+    const html = `<div class="tf-ny-backdrop" data-ny="backdrop"></div>
+      <aside class="tf-ny-drawer${effectiveClosed ? ' is-closed' : ''}${submitting ? ' is-submitting' : ''}" role="dialog" aria-modal="true" aria-labelledby="tf-ny-title" tabindex="-1">
+        ${headerHtml}
+        <div class="tf-ny-list" role="list">
+          ${closedBanner}
+          ${approvalsHtml}
+          ${listContent}
         </div>
+        ${bottomHtml}
       </aside>`
     root.innerHTML = html
+    syncBriefResizeObserver()
     syncSummaryOverflowDom()
+    if (measureBriefOverflow()) {
+      if (focusWasPending) pendingFocus = true
+      render()
+      return
+    }
     if (scrollTop > 0) {
       const nextList = domNode<HTMLElement>('.tf-ny-list')
       if (nextList) nextList.scrollTop = scrollTop
@@ -2568,8 +3039,364 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     }
   }
 
+  function adoptCards(cards: readonly NeedsYouCard[]): void {
+    cardStates = new Map()
+    cardOrder = []
+    sourceRequests.clear()
+    for (const card of cards) {
+      const state: NeedsYouCardState = {
+        card,
+        draft: emptyNeedsYouDraft(card),
+        summaryExpanded: false,
+      }
+      cardStates.set(card.key, state)
+      cardOrder.push(card.key)
+    }
+  }
+
+  function applyBriefPayload(answer: NeedsYouContextResponse, resetEarlier: boolean): void {
+    const brief = answer.orchestratorBrief
+    if (brief) {
+      briefState.brief = brief
+      briefState.loading = false
+      briefState.error = null
+      if (resetEarlier) {
+        briefState.expanded = false
+        briefState.overflowing = false
+        briefState.earlierOpen = false
+        briefState.earlierLoading = false
+        briefState.earlierLoaded = false
+        briefState.earlierEntries = []
+        briefState.earlierHasMore = brief.hasMoreEarlier
+        briefState.earlierError = null
+        briefState.earlierCursor = undefined
+        briefState.earlierWindowLimited = brief.windowLimited === true
+      } else if (!briefState.earlierLoaded) {
+        briefState.earlierHasMore = brief.hasMoreEarlier
+        briefState.earlierWindowLimited = brief.windowLimited === true
+      }
+    }
+    closed = Boolean(answer.closed || brief?.closed === true)
+  }
+
+  /** Any main-brief refresh invalidates in-flight earlier pages and resets their cursor/page state. */
+  function invalidateEarlierPaging(): void {
+    earlierRequestSeq += 1
+    briefState.earlierOpen = false
+    briefState.earlierLoading = false
+    briefState.earlierLoaded = false
+    briefState.earlierEntries = []
+    briefState.earlierHasMore = false
+    briefState.earlierError = null
+    briefState.earlierCursor = undefined
+    briefState.earlierWindowLimited = false
+  }
+
+  function applyModeFromContext(answer: NeedsYouContextResponse, cards: readonly NeedsYouCard[]): void {
+    const nextMode: 'review' | 'delivery' = cards.length > 0 ? 'review' : 'delivery'
+    if (nextMode !== viewMode) {
+      if (nextMode === 'review') adoptCards(cards)
+      else {
+        cardStates = new Map()
+        cardOrder = []
+        sourceRequests.clear()
+      }
+      viewMode = nextMode
+      batchRequestId = ''
+      submitError = null
+      notice = null
+      submitting = false
+      activeRefreshCount = 0
+      refreshRequests.clear()
+    }
+    if (answer.closed !== undefined || answer.orchestratorBrief?.closed !== undefined) {
+      closed = Boolean(answer.closed || answer.orchestratorBrief?.closed === true)
+    }
+  }
+
+  async function refreshBrief(): Promise<void> {
+    if (!open) return
+    const token = ++briefRequestSeq
+    const session = sessionToken
+    const requestChatId = chatId
+    briefState.loading = true
+    briefState.error = null
+    invalidateEarlierPaging()
+    renderBriefSection()
+    try {
+      const answer = await orca.plugin.request('taskflow.getNeedsYouContext', {
+        chatId: requestChatId,
+        source: 'orchestrator',
+        includeOrchestratorBrief: true,
+      })
+      if (!open || token !== briefRequestSeq || session !== sessionToken || requestChatId !== chatId) return
+      const prevClosed = closed || briefState.brief?.closed === true
+      briefState.loading = false
+      briefState.error = null
+      applyBriefPayload(answer, false)
+      const cards = buildNeedsYouCards(answer)
+      const modeBefore = viewMode
+      applyModeFromContext(answer, cards)
+      const nextClosed = closed || briefState.brief?.closed === true
+      if (viewMode !== modeBefore || prevClosed !== nextClosed) render()
+      else renderBriefSection()
+    } catch (failure) {
+      if (!open || token !== briefRequestSeq || session !== sessionToken || requestChatId !== chatId) return
+      const info = needsYouErrorInfo(failure)
+      briefState.loading = false
+      briefState.error = `刷新说明失败：${info.message || '请稍后重试'}`
+      renderBriefSection()
+    }
+  }
+
+  function earlierAnchorOf(entries: readonly NeedsYouExplanationEntry[]): string | undefined {
+    const first = entries.find((entry) => typeof entry.markdown === 'string' && entry.markdown.trim().length > 0)
+    return first ? briefEntryAnchor(first) : undefined
+  }
+
+  function earlierIndexOf(entries: readonly NeedsYouExplanationEntry[]): number | undefined {
+    let cursor: number | undefined
+    for (const entry of entries) {
+      if (typeof entry.index !== 'number' || !Number.isFinite(entry.index)) continue
+      const value = Math.trunc(entry.index)
+      if (cursor === undefined || value < cursor) cursor = value
+    }
+    return cursor
+  }
+
+  async function loadEarlier(more: boolean): Promise<void> {
+    if (!open || briefState.earlierLoading) return
+    const token = ++earlierRequestSeq
+    const session = sessionToken
+    const requestChatId = chatId
+    const anchor = more ? briefState.earlierCursor : undefined
+    const indexCursor = more ? earlierIndexOf(briefState.earlierEntries) : undefined
+    briefState.earlierLoading = true
+    briefState.earlierError = null
+    renderBriefSection()
+    try {
+      const answer = await orca.plugin.request('taskflow.getNeedsYouContext', {
+        chatId: requestChatId,
+        source: 'orchestrator',
+        includeOrchestratorBrief: true,
+        includeEarlier: true,
+        ...(anchor !== undefined ? { earlierBeforeAnchor: anchor } : {}),
+        ...(indexCursor !== undefined ? { earlierBeforeIndex: indexCursor } : {}),
+        earlierLimit: BRIEF_EARLIER_PAGE_SIZE,
+      })
+      if (!open || token !== earlierRequestSeq || session !== sessionToken || requestChatId !== chatId) return
+      const brief = answer.orchestratorBrief
+      briefState.earlierLoading = false
+      briefState.earlierError = null
+      if (brief) {
+        const earlierLoadError = typeof brief.loadError === 'string' ? brief.loadError.trim() : ''
+        if (earlierLoadError.length > 0) {
+          // A pagination request that degraded to loadError must never overwrite existing history,
+          // its cursor or hasMoreEarlier; keep them and surface the error with a retry CTA.
+          briefState.earlierError = earlierLoadError
+          renderBriefSection()
+          return
+        }
+        if (brief.windowShifted === true) {
+          briefState.earlierLoaded = false
+          briefState.earlierEntries = []
+          briefState.earlierHasMore = false
+          briefState.earlierCursor = undefined
+          briefState.earlierError = '历史窗口已变化，请刷新后重试'
+          renderBriefSection()
+          return
+        }
+        briefState.earlierLoaded = true
+        // Earlier pages may ONLY update history fields; never roll back the main brief or `closed`.
+        const merged = mergeEarlierEntries(
+          briefState.earlierEntries,
+          brief.earlierEntries ?? [],
+          more,
+        )
+        briefState.earlierEntries = merged
+        briefState.earlierHasMore = brief.hasMoreEarlier === true
+        briefState.earlierCursor =
+          typeof brief.earlierCursor === 'string' && brief.earlierCursor.trim().length > 0
+            ? brief.earlierCursor.trim()
+            : (earlierAnchorOf(merged) ?? anchor)
+        briefState.earlierWindowLimited = brief.windowLimited === true
+        renderBriefSection()
+        return
+      }
+      // A missing brief payload means there is no readable earlier history to show.
+      briefState.earlierLoaded = true
+      briefState.earlierEntries = []
+      briefState.earlierHasMore = false
+      briefState.earlierCursor = undefined
+      renderBriefSection()
+    } catch (failure) {
+      if (!open || token !== earlierRequestSeq || session !== sessionToken || requestChatId !== chatId) return
+      const info = needsYouErrorInfo(failure)
+      briefState.earlierLoading = false
+      briefState.earlierError = `读取更早对话失败：${info.message || '请稍后重试'}`
+      renderBriefSection()
+    }
+  }
+
+  function toggleEarlier(): void {
+    if (briefState.earlierOpen) {
+      briefState.earlierOpen = false
+      briefState.earlierError = null
+      earlierRequestSeq += 1
+      briefState.earlierLoading = false
+      renderBriefSection()
+      return
+    }
+    briefState.earlierOpen = true
+    if (!briefState.earlierLoaded) {
+      void loadEarlier(false)
+      return
+    }
+    renderBriefSection()
+  }
+
+  async function sendFollowUp(): Promise<void> {
+    if (replySending) return
+    if (closed || briefState.brief?.closed === true) return
+    const trimmed = replyDraft.trim()
+    if (trimmed.length === 0) return
+    if (needsYouTextLength(replyDraft) > DECISION_TEXT_MAX_LENGTH) return
+    const requestId = replyClientRequestId || createReplyRequestId()
+    replyClientRequestId = requestId
+    const session = sessionToken
+    const requestChatId = chatId
+    const requestNow = replyNow
+    replySending = true
+    replyError = null
+    replySuccess = null
+    render()
+    try {
+      const answer = await orca.plugin.request('taskflow.sendChatMessage', {
+        chatId: requestChatId,
+        text: trimmed,
+        clientRequestId: requestId,
+        ...(requestNow ? { now: true } : {}),
+      })
+      if (!open || session !== sessionToken || requestChatId !== chatId) return
+      if (answer && answer.ok === false) {
+        const message =
+          typeof answer.message === 'string' && answer.message.trim().length > 0
+            ? answer.message
+            : typeof answer.error === 'string' && answer.error.trim().length > 0
+              ? answer.error
+              : '发送失败，请稍后重试'
+        throw Object.assign(new Error(message), { code: answer.code, status: answer.status })
+      }
+      replySending = false
+      replyDraft = ''
+      replyNow = false
+      replyClientRequestId = ''
+      replyError = null
+      replySuccess = `已发送给 ${currentBotName()}，任务将回到推进中`
+      render()
+      host.onSentFollowUp?.()
+      void refreshBrief()
+    } catch (failure) {
+      if (!open || session !== sessionToken || requestChatId !== chatId) return
+      const info = needsYouErrorInfo(failure)
+      replySending = false
+      if (info.code === 'chat_closed' || /已关闭|chat_closed/i.test(info.message)) {
+        // Keep the draft, lock the composer into the read-only closed state, and drop any retry CTA.
+        closed = true
+        replyError = null
+        replySuccess = null
+        render()
+        return
+      }
+      // Keep replyDraft and the exact clientRequestId so retrying is idempotent.
+      const replyMessage = (info.message || '').trim()
+      replyError =
+        replyMessage.startsWith('发送失败')
+          ? replyMessage
+          : `发送失败：${replyMessage || '请稍后重试'}`
+      render()
+    }
+  }
+
+  async function finishDelivery(): Promise<void> {
+    if (finishing) return
+    if (!cardId || !host.onFinishCard) {
+      finishing = false
+      finishReasons = []
+      finishError = '找不到要收尾的卡片，请返回看板后重试'
+      render()
+      return
+    }
+    const session = sessionToken
+    const requestChatId = chatId
+    finishing = true
+    finishError = null
+    finishReasons = []
+    render()
+    try {
+      const result = await host.onFinishCard(cardId)
+      if (!open || session !== sessionToken || requestChatId !== chatId) return
+      if (result && result.ok) {
+        finishing = false
+        close()
+        return
+      }
+      finishing = false
+      if (result?.requiresInspection) {
+        finishReasons = Array.isArray(result.reasons)
+          ? result.reasons.map((reason) => String(reason ?? '').trim()).filter((reason) => reason.length > 0)
+          : []
+        finishError =
+          finishReasons.length > 0
+            ? `当前无法收尾：${finishReasons.join('；')}`
+            : result.error || '当前无法收尾，请稍后重试'
+      } else {
+        finishReasons = []
+        finishError = result?.error || '当前无法收尾，请稍后重试'
+      }
+      render()
+    } catch (failure) {
+      if (!open || session !== sessionToken || requestChatId !== chatId) return
+      const info = needsYouErrorInfo(failure)
+      finishing = false
+      finishReasons = []
+      finishError = `收尾失败：${info.message || '请稍后重试'}`
+      render()
+    }
+  }
+
+  function syncReplyDom(): void {
+    if (!hasLiveDom()) {
+      render()
+      return
+    }
+    const count = needsYouTextLength(replyDraft)
+    const over = count > DECISION_TEXT_MAX_LENGTH
+    const countEl = domNode<HTMLElement>('[data-ny-reply-count]')
+    if (countEl) {
+      countEl.textContent = `${count} / ${DECISION_TEXT_MAX_LENGTH}`
+      countEl.classList.toggle('is-over', over)
+    }
+    const sendButton = domNode<HTMLButtonElement>('[data-ny="reply-send"]')
+    if (sendButton) {
+      const deliveryClosed = closed || briefState.brief?.closed === true
+      sendButton.disabled = deliveryClosed || replySending || over || replyDraft.trim().length === 0
+    }
+    const alerts = domNode<HTMLElement>('.tf-ny-alerts')
+    if (alerts) {
+      const html = deliveryAlertsHtml()
+      alerts.innerHTML = html
+      alerts.classList.toggle('tf-hidden', html.length === 0)
+    }
+  }
+
   function resetState(): void {
     chatId = ''
+    cardId = ''
+    cardTitle = ''
+    cardSubStatus = ''
+    isDeliveredPendingClose = false
+    viewMode = 'review'
     fallbackSummary = ''
     loading = false
     fetchError = null
@@ -2579,6 +3406,19 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     submitting = false
     batchRequestId = ''
     pendingFocus = false
+    disconnectBriefResizeObserver()
+    briefState = emptyBriefState()
+    briefRequestSeq += 1
+    earlierRequestSeq += 1
+    replyDraft = ''
+    replyNow = false
+    replySending = false
+    replyError = null
+    replySuccess = null
+    replyClientRequestId = ''
+    finishing = false
+    finishError = null
+    finishReasons = []
     cardStates = new Map()
     cardOrder = []
     sourceRequests.clear()
@@ -2710,28 +3550,26 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     const requestChatId = chatId
     loading = true
     fetchError = null
+    invalidateEarlierPaging()
     render()
     try {
       const answer = await orca.plugin.request('taskflow.getNeedsYouContext', {
         chatId: requestChatId,
         limit: NEEDS_YOU_INITIAL_LIMIT,
+        includeOrchestratorBrief: true,
       })
       if (!open || token !== fetchToken || session !== sessionToken || requestChatId !== chatId) return
       loading = false
       fetchError = null
-      closed = Boolean(answer.closed)
+      applyBriefPayload(answer, true)
       const cards = buildNeedsYouCards(answer)
-      cardStates = new Map()
-      cardOrder = []
-      sourceRequests.clear()
-      for (const card of cards) {
-        const state: NeedsYouCardState = {
-          card,
-          draft: emptyNeedsYouDraft(card),
-          summaryExpanded: false,
-        }
-        cardStates.set(card.key, state)
-        cardOrder.push(card.key)
+      adoptCards(cards)
+      viewMode = cards.length > 0 ? 'review' : 'delivery'
+      if (cards.length === 0) {
+        submitting = false
+        batchRequestId = ''
+        submitError = null
+        notice = null
       }
       render()
     } catch (failure) {
@@ -3250,6 +4088,7 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
           : '该待确认项已关闭或已被处理，已从列表移除。'
         submitError = null
         batchRequestId = ''
+        if (cardStates.size === 0) viewMode = 'delivery'
         render()
         host.onSubmitted?.()
         if (!closed) host.onToast?.('该待确认项已关闭或已被处理，已从列表移除')
@@ -3665,6 +4504,39 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
       void fetchContext()
       return
     }
+    if (action === 'brief-expand') {
+      toggleBriefExpand()
+      return
+    }
+    if (action === 'brief-earlier') {
+      toggleEarlier()
+      return
+    }
+    if (action === 'brief-earlier-more') {
+      if ((actionElement as HTMLButtonElement).disabled) return
+      void loadEarlier(true)
+      return
+    }
+    if (action === 'brief-earlier-retry') {
+      if ((actionElement as HTMLButtonElement).disabled) return
+      void loadEarlier(briefState.earlierLoaded && briefState.earlierEntries.length > 0)
+      return
+    }
+    if (action === 'brief-refresh' || action === 'brief-retry') {
+      if ((actionElement as HTMLButtonElement).disabled) return
+      void refreshBrief()
+      return
+    }
+    if (action === 'reply-send' || action === 'reply-retry') {
+      if ((actionElement as HTMLButtonElement).disabled) return
+      void sendFollowUp()
+      return
+    }
+    if (action === 'finish') {
+      if ((actionElement as HTMLButtonElement).disabled) return
+      void finishDelivery()
+      return
+    }
     if (action === 'submit') {
       void submit()
     }
@@ -3674,6 +4546,15 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
     const target = event.target as (HTMLElement & { value?: string }) | null
     if (!target) return
     const dataset = (target as unknown as { dataset?: Record<string, string | undefined> }).dataset ?? {}
+    if (dataset.nyReply !== undefined) {
+      if (closed || briefState.brief?.closed === true || replySending) return
+      replyDraft = target.value ?? ''
+      replyClientRequestId = createReplyRequestId()
+      replyError = null
+      replySuccess = null
+      syncReplyDom()
+      return
+    }
     if (dataset.nyAnswer === undefined) return
     const cardNode = (target as unknown as { closest?: (selector: string) => HTMLElement | null }).closest?.(
       '[data-card-key]',
@@ -3689,8 +4570,27 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
   root.addEventListener('change', (event) => {
     const target = event.target as (HTMLElement & { checked?: boolean }) | null
     const dataset = (target as unknown as { dataset?: Record<string, string | undefined> } | null)?.dataset ?? {}
+    if (dataset.nyReplyNow !== undefined) {
+      if (closed || briefState.brief?.closed === true || replySending) return
+      replyNow = target?.checked === true
+      render()
+      return
+    }
     if (dataset.nyNow === undefined) return
     submitNow = target?.checked === true
+  })
+
+  root.addEventListener('keydown', (event) => {
+    const keyboard = event as KeyboardEvent & {
+      target?: (HTMLElement & { dataset?: Record<string, string | undefined> }) | null
+    }
+    // IME composition (Chinese/Japanese input) commits text with Enter — never send then.
+    if (keyboard.isComposing || keyboard.keyCode === 229) return
+    if (!(keyboard.metaKey || keyboard.ctrlKey) || keyboard.key !== 'Enter') return
+    const dataset = keyboard.target?.dataset ?? {}
+    if (dataset.nyReply === undefined) return
+    keyboard.preventDefault?.()
+    void sendFollowUp()
   })
 
   return {
@@ -3700,6 +4600,11 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
       fetchToken += 1
       resetState()
       chatId = card.chatId
+      cardId = card.cardId ?? ''
+      cardTitle = card.title ?? ''
+      cardSubStatus = card.subStatus ?? ''
+      isDeliveredPendingClose = card.isDeliveredPendingClose === true
+      viewMode = isDeliveredPendingClose || cardSubStatus === '已交付·待收尾' ? 'delivery' : 'review'
       fallbackSummary = card.summary ?? ''
       pendingFocus = true
       lastFocused = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null

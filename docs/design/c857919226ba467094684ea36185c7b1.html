@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Orca Task Flow — 待确认抽屉</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&amp;family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface-container-high": "#2a2a2a",
+            "secondary-container": "#474746",
+            "surface-container-lowest": "#0e0e0e",
+            "error": "#ffb4ab",
+            "on-background": "#e5e2e1",
+            "surface-variant": "#353534",
+            "on-surface": "#e5e2e1",
+            "primary-container": "#e2e2e2",
+            "tertiary-fixed-dim": "#a4c9ff",
+            "primary-fixed": "#e2e2e2",
+            "on-tertiary-container": "#0066b6",
+            "inverse-on-surface": "#313030",
+            "outline-variant": "#444748",
+            "on-secondary": "#303030",
+            "surface-container-low": "#1c1b1b",
+            "on-secondary-fixed-variant": "#474746",
+            "surface": "#131313",
+            "on-surface-variant": "#c4c7c8",
+            "on-primary-fixed-variant": "#454747",
+            "tertiary": "#ffffff",
+            "primary": "#ffffff",
+            "on-primary-fixed": "#1a1c1c",
+            "surface-container": "#201f1f",
+            "surface-dim": "#131313",
+            "secondary-fixed": "#e4e2e1",
+            "surface-tint": "#c6c6c6",
+            "on-tertiary-fixed-variant": "#004883",
+            "on-secondary-container": "#b7b5b4",
+            "inverse-primary": "#5d5f5f",
+            "error-container": "#93000a",
+            "on-primary": "#2f3131",
+            "tertiary-container": "#d4e3ff",
+            "tertiary-fixed": "#d4e3ff",
+            "on-error-container": "#ffdad6",
+            "on-primary-container": "#636465",
+            "secondary-fixed-dim": "#c8c6c5",
+            "on-error": "#690005",
+            "on-secondary-fixed": "#1b1c1c",
+            "on-tertiary-fixed": "#001c39",
+            "surface-bright": "#3a3939",
+            "primary-fixed-dim": "#c6c6c6",
+            "surface-container-highest": "#353534",
+            "outline": "#8e9192",
+            "background": "#131313",
+            "inverse-surface": "#e5e2e1",
+            "on-tertiary": "#00315d",
+            "secondary": "#c8c6c5"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "space-sm": "0.5rem",
+            "space-xs": "0.25rem",
+            "space-xl": "2rem",
+            "gutter": "1rem",
+            "space-md": "1rem",
+            "space-lg": "1.5rem",
+            "margin": "1.5rem"
+          },
+          "fontFamily": {
+            "body-sm": ["Geist", "Inter"],
+            "body-lg": ["Geist", "Inter"],
+            "headline-md": ["Geist", "Inter"],
+            "headline-lg": ["Geist", "Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-sm": ["Geist", "Inter"],
+            "label-lg": ["Geist", "Inter"],
+            "label-md": ["Geist", "Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "body-md": ["Geist", "Inter"]
+          },
+          "fontSize": {
+            "body-sm": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "body-lg": ["15px", { "lineHeight": "22px", "fontWeight": "400" }],
+            "headline-md": ["20px", { "lineHeight": "28px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "headline-lg": ["28px", { "lineHeight": "36px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "mono-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "headline-sm": ["16px", { "lineHeight": "24px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "label-lg": ["13px", { "lineHeight": "18px", "fontWeight": "500" }],
+            "label-md": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
+            "mono-md": ["13px", { "lineHeight": "18px", "letterSpacing": "-0.01em", "fontWeight": "400" }],
+            "body-md": ["14px", { "lineHeight": "20px", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    body {
+      font-family: 'Inter', 'Geist', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: #0d1015;
+      color: #e6edf3;
+    }
+    .font-mono-code {
+      font-family: 'JetBrains Mono', monospace;
+    }
+    .drawer-scroll::-webkit-scrollbar {
+      width: 6px;
+    }
+    .drawer-scroll::-webkit-scrollbar-track {
+      background: #0d1015;
+    }
+    .drawer-scroll::-webkit-scrollbar-thumb {
+      background: #262c38;
+      border-radius: 9999px;
+    }
+    .drawer-scroll::-webkit-scrollbar-thumb:hover {
+      background: #363f50;
+    }
+  </style>
+</head>
+<body class="bg-background text-on-background antialiased overflow-hidden h-screen w-screen relative select-none">
+<!-- Dimmed Background: Orca Task Flow Workbench -->
+<div class="h-full w-full flex flex-col opacity-40 pointer-events-none filter brightness-75">
+<!-- TopNavBar (Shared Component) -->
+<header class="bg-surface-container-low dark:bg-surface-container border-b border-outline-variant dark:border-outline docked full-width top-0 flex justify-between items-center w-full px-6 h-14 shrink-0">
+<div class="flex items-center gap-6">
+<div class="flex items-center gap-2.5">
+<div class="w-6 h-6 rounded bg-surface-container-high border border-outline-variant flex items-center justify-center">
+<span class="material-symbols-outlined text-[16px] text-primary">hub</span>
+</div>
+<span class="text-headline-md font-headline-md text-on-surface dark:text-inverse-on-surface font-bold tracking-tight">Orca Task Flow</span>
+</div>
+<div class="hidden md:flex items-center bg-surface-container-lowest border border-outline-variant rounded-lg px-3 py-1.5 w-64">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant mr-2">search</span>
+<span class="text-body-sm font-body-sm text-on-surface-variant">搜索任务、泳道或编号...</span>
+</div>
+<nav class="hidden md:flex items-center gap-6 ml-2">
+<a class="text-on-surface-variant dark:text-surface-variant font-label-md text-label-md transition-colors duration-150" href="#">看板</a>
+<a class="text-primary dark:text-inverse-primary border-b-2 border-primary dark:border-inverse-primary pb-1 font-label-md text-label-md transition-colors duration-150" href="#">待确认</a>
+<a class="text-on-surface-variant dark:text-surface-variant font-label-md text-label-md transition-colors duration-150" href="#">日志</a>
+</nav>
+</div>
+<div class="flex items-center gap-3">
+<button class="px-3 py-1.5 rounded-lg bg-surface-container-high border border-outline-variant text-on-surface text-label-md font-label-md">泳道筛选</button>
+<button class="px-3 py-1.5 rounded-lg bg-primary-container text-on-primary-fixed text-label-md font-label-md">新建任务</button>
+<div class="flex items-center gap-2 ml-2">
+<span class="material-symbols-outlined text-[20px] text-on-surface-variant p-1.5">notifications</span>
+<span class="material-symbols-outlined text-[20px] text-on-surface-variant p-1.5">settings</span>
+<img alt="Operator avatar" class="w-7 h-7 rounded-full object-cover border border-outline-variant" data-alt="A minimalist dark-mode studio portrait of a software operator wearing subtle dark attire, lit with cool neutral rim lighting against a deep charcoal background matching a high-contrast technical workbench aesthetic." src="https://lh3.googleusercontent.com/aida-public/AB6AXuD59KrturrCnQAZblxyI3KTsFZ9YGsIqixskmRAQKqxk7QmLa-pe2--hoyvF-7IQZ5xudqC1x7XZ4bG3aMB2Vv9pqDlydl8bfsb69b75JuKP2MfydbUsWDnULYx2WQbJnovNaCRCNABG10dZnqu4U6NLpxcHFalLW0SOyRl3yPC26xWYSKSEysAIAfMhMIc-HzA-QAzVGrRXeb0d1UQG2n_OEOaxaP5mAEclOmq_nK3KGbocXCKK1GbuCOLjgN7WJE"/>
+</div>
+</div>
+</header>
+<!-- Kanban Board Columns -->
+<main class="flex-1 p-6 grid grid-cols-4 gap-4 overflow-hidden bg-surface-container-lowest">
+<!-- Column 1 -->
+<div class="flex flex-col gap-3">
+<div class="flex items-center justify-between px-1">
+<span class="text-label-lg font-label-lg text-on-surface">需求池</span>
+<span class="text-mono-sm font-mono-sm text-on-surface-variant">12</span>
+</div>
+<div class="bg-surface-container rounded-lg border border-outline-variant p-4 space-y-2">
+<span class="text-mono-sm font-mono-sm text-on-surface-variant">OTF-418</span>
+<p class="text-body-md font-body-md text-on-surface">重构多视图排序持久化策略</p>
+<div class="flex gap-2 pt-1">
+<span class="px-2 py-0.5 rounded-full bg-surface-container-high text-label-md font-label-md text-on-surface-variant">前端</span>
+</div>
+</div>
+<div class="bg-surface-container rounded-lg border border-outline-variant p-4 space-y-2">
+<span class="text-mono-sm font-mono-sm text-on-surface-variant">OTF-421</span>
+<p class="text-body-md font-body-md text-on-surface">优化缓存键版本迁移脚本</p>
+</div>
+</div>
+<!-- Column 2 -->
+<div class="flex flex-col gap-3">
+<div class="flex items-center justify-between px-1">
+<span class="text-label-lg font-label-lg text-on-surface">进行中</span>
+<span class="text-mono-sm font-mono-sm text-on-surface-variant">5</span>
+</div>
+<div class="bg-surface-container rounded-lg border border-outline-variant p-4 space-y-2">
+<span class="text-mono-sm font-mono-sm text-on-surface-variant">OTF-409</span>
+<p class="text-body-md font-body-md text-on-surface">编排助手上下文摘要压缩</p>
+</div>
+<div class="bg-surface-container rounded-lg border border-outline-variant p-4 space-y-2">
+<span class="text-mono-sm font-mono-sm text-on-surface-variant">OTF-412</span>
+<p class="text-body-md font-body-md text-on-surface">网关限流规则热更新</p>
+</div>
+</div>
+<!-- Column 3 -->
+<div class="flex flex-col gap-3">
+<div class="flex items-center justify-between px-1">
+<span class="text-label-lg font-label-lg text-on-surface">待确认</span>
+<span class="text-mono-sm font-mono-sm text-on-surface-variant">3</span>
+</div>
+<div class="bg-surface-container rounded-lg border border-outline-variant p-4 space-y-2">
+<span class="text-mono-sm font-mono-sm text-on-surface-variant">OTF-415</span>
+<p class="text-body-md font-body-md text-on-surface">默认排序变更影响范围确认</p>
+</div>
+</div>
+<!-- Column 4 -->
+<div class="flex flex-col gap-3">
+<div class="flex items-center justify-between px-1">
+<span class="text-label-lg font-label-lg text-on-surface">已完成</span>
+<span class="text-mono-sm font-mono-sm text-on-surface-variant">28</span>
+</div>
+<div class="bg-surface-container rounded-lg border border-outline-variant p-4 space-y-2">
+<span class="text-mono-sm font-mono-sm text-on-surface-variant">OTF-398</span>
+<p class="text-body-md font-body-md text-on-surface">审计日志导出格式对齐</p>
+</div>
+</div>
+</main>
+</div>
+<!-- Backdrop Overlay -->
+<div class="fixed inset-0 bg-black/45 z-40"></div>
+<!-- Right 600px Slide-out Drawer -->
+<aside class="fixed top-0 right-0 h-full w-full max-w-[600px] bg-[#0d1015] border-l border-[#262c38] z-50 flex flex-col select-text">
+<!-- 1. Top Compact Header (52px) -->
+<header class="h-[52px] shrink-0 bg-[#13171f] border-b border-[#262c38] px-5 flex items-center justify-between">
+<div class="flex items-center gap-3">
+<h1 class="text-[15px] font-semibold text-[#e6edf3] tracking-tight">待确认</h1>
+<span class="px-2 py-0.5 rounded-full bg-[#1f2733] border border-[#2d3748] text-[12px] font-medium text-[#a8b3c2]">3 项</span>
+<span class="text-[12px] text-[#8b949e] font-mono-code">已填 2 / 3</span>
+</div>
+<div class="flex items-center gap-2">
+<button class="px-2.5 py-1 rounded-[6px] border border-[#262c38] bg-[#181d27] hover:bg-[#1f2733] text-[12px] font-medium text-[#a8b3c2] hover:text-[#e6edf3] transition-colors" type="button">
+          去原对话 ↗
+        </button>
+<button aria-label="关闭抽屉" class="w-7 h-7 rounded-[6px] flex items-center justify-center text-[#8b949e] hover:text-[#e6edf3] hover:bg-[#1f2733] transition-colors text-[16px] leading-none" type="button">
+          ×
+        </button>
+</div>
+</header>
+<!-- 2. Scrollable Content Area -->
+<div class="flex-1 overflow-y-auto drawer-scroll p-5 space-y-4">
+<!-- Topmost Card: 编排助手最新说明 -->
+<section class="rounded-[8px] bg-[#141b26] border border-[#2b384d] p-4">
+<!-- Card Header -->
+<div class="flex items-center justify-between mb-3">
+<div class="flex items-center gap-2.5">
+<div class="w-6 h-6 rounded-full bg-[#1e2f4d] text-[#93c5fd] text-[12px] font-semibold flex items-center justify-center shrink-0">
+              编
+            </div>
+<h2 class="text-[14px] font-semibold text-[#e6edf3]">编排助手最新说明</h2>
+<span class="px-2 py-0.5 rounded-full bg-[#1e2f4d]/70 border border-[#2b384d] text-[11px] font-medium text-[#93c5fd]">
+              2 条消息
+            </span>
+</div>
+<button class="text-[12px] font-medium text-[#93c5fd] hover:underline" type="button">
+            查看更早对话
+          </button>
+</div>
+<!-- Markdown Body with 240px max-height & fade mask -->
+<div class="relative">
+<div class="max-h-[240px] overflow-hidden transition-all duration-200 text-[13px] leading-[1.6] text-[#a8b3c2] space-y-2.5" id="markdown-container">
+<p>
+              已完成本轮发布窗口的依赖核对，以下两项配置需要你在合并前拍板确认：
+            </p>
+<ul class="list-disc pl-5 space-y-1.5">
+<li>
+<strong class="text-[#e6edf3] font-semibold">默认排序字段变更：</strong>
+                前端看板与列表视图当前共用 <code class="font-mono-code text-[12px] px-1.5 py-0.5 rounded bg-[#1f2733] border border-[#2d3748] text-[#e6edf3]">default_sort</code> 配置项，若统一改为按更新时间倒序，存量用户的自定义视图也会同步受影响。
+              </li>
+<li>
+<strong class="text-[#e6edf3] font-semibold">缓存键清理窗口：</strong>
+                新版本将启用 <code class="font-mono-code text-[12px] px-1.5 py-0.5 rounded bg-[#1f2733] border border-[#2d3748] text-[#e6edf3]">cache_key_v2</code>，旧键在灰度期间仍有约 4% 的读命中率。
+              </li>
+</ul>
+<blockquote class="border-l-2 border-[#2b384d] pl-3 py-0.5 text-[#8b949e] italic">
+              建议优先确认缓存键过渡策略，发布流水线将在收到你的决策后自动解锁预发环境部署。
+            </blockquote>
+<p>
+              补充说明：若选择保留旧键，请确保在下一个小版本迭代中安排清理任务，避免 Redis 内存占用持续累积。
+            </p>
+</div>
+<!-- Soft Fade-out Mask -->
+<div class="pointer-events-none absolute bottom-0 left-0 right-0 h-12 bg-gradient-to-t from-[#141b26] to-transparent" id="markdown-mask"></div>
+</div>
+<!-- Expand Button -->
+<div class="mt-2 pt-1 flex justify-center">
+<button class="text-[12px] font-medium text-[#93c5fd] hover:text-[#e6edf3] transition-colors" id="toggle-markdown-btn" type="button">
+            展开全文 ▾
+          </button>
+</div>
+</section>
+<!-- Decision Card 1 -->
+<article class="rounded-[8px] bg-[#181d27] border border-[#262c38] p-4 space-y-3.5">
+<!-- Source & Status Pill -->
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2 text-[12px] text-[#8b949e]">
+<span>产品经理 发起 · 编排助手转呈</span>
+<span>·</span>
+<a class="text-[#93c5fd] hover:underline" href="#">查看来源原话</a>
+</div>
+<span class="px-2.5 py-0.5 rounded-full text-[11px] font-medium text-[#4ade80] bg-[rgba(74,222,128,0.12)] shrink-0">
+            已选推荐
+          </span>
+</div>
+<!-- Summary & Question -->
+<div class="space-y-1.5">
+<p class="text-[13px] text-[#a8b3c2] leading-relaxed">
+            当前各业务视图默认排序规则不统一，导致跨团队协作时经常需要手动切换排序方式。
+          </p>
+<h3 class="text-[14px] font-semibold text-[#e6edf3] leading-snug">
+            是否将「按更新时间倒序」设为所有视图的默认排序？
+          </h3>
+</div>
+<!-- Radio Options -->
+<div class="space-y-2" data-radio-group="card-1">
+<!-- Option 1 (Selected) -->
+<button class="w-full text-left px-3.5 py-2.5 rounded-[6px] bg-[#1b2537] border border-[#4d8eff] flex items-center justify-between gap-3 transition-colors" data-option="1" type="button">
+<div class="flex items-center gap-2.5">
+<span class="w-4 h-4 rounded-full border-[5px] border-[#4d8eff] bg-[#0d1015] shrink-0"></span>
+<span class="text-[13px] font-medium text-[#e6edf3]">是，统一改为按更新时间倒序</span>
+</div>
+<span class="px-2 py-0.5 rounded-full bg-[#1e2f4d] text-[#93c5fd] text-[11px] font-medium shrink-0">推荐</span>
+</button>
+<!-- Option 2 (Unselected) -->
+<button class="w-full text-left px-3.5 py-2.5 rounded-[6px] bg-[#13171f] border border-[#262c38] hover:border-[#363f50] flex items-center gap-2.5 transition-colors" data-option="2" type="button">
+<span class="w-4 h-4 rounded-full border border-[#4d5566] bg-[#0d1015] shrink-0"></span>
+<span class="text-[13px] text-[#a8b3c2]">仅对新建视图生效，保留旧视图排序</span>
+</button>
+</div>
+<p class="text-[11px] text-[#8b949e]">再次点击已选项可取消选择</p>
+<!-- Empty 2-row dark textarea -->
+<textarea class="w-full rounded-[6px] bg-[#0d1015] border border-[#262c38] focus:border-[#4d8eff] focus:ring-0 px-3 py-2 text-[13px] text-[#e6edf3] placeholder-[#8b949e] resize-none transition-colors" placeholder="补充说明或附加约束（可选）..." rows="2"></textarea>
+</article>
+<!-- Decision Card 2 -->
+<article class="rounded-[8px] bg-[#181d27] border border-[#262c38] p-4 space-y-3.5">
+<!-- Source & Status Pill -->
+<div class="flex items-center justify-between gap-2">
+<div class="text-[12px] text-[#8b949e]">
+<span>编排助手</span>
+</div>
+<span class="px-2.5 py-0.5 rounded-full text-[11px] font-medium text-[#93c5fd] bg-[#1e2f4d]/70 border border-[#2b384d] shrink-0">
+            自定义回复已就绪
+          </span>
+</div>
+<!-- Summary & Question -->
+<div class="space-y-1.5">
+<p class="text-[13px] text-[#a8b3c2] leading-relaxed">
+            新版缓存结构已通过集成测试，但灰度节点上仍存在少量旧版缓存键读取请求。
+          </p>
+<h3 class="text-[14px] font-semibold text-[#e6edf3] leading-snug">
+            本次发布前是否需要同步清理旧版缓存键？
+          </h3>
+</div>
+<!-- Unselected Radio Options -->
+<div class="space-y-2" data-radio-group="card-2">
+<button class="w-full text-left px-3.5 py-2.5 rounded-[6px] bg-[#13171f] border border-[#262c38] hover:border-[#363f50] flex items-center justify-between gap-3 transition-colors" data-option="1" type="button">
+<div class="flex items-center gap-2.5">
+<span class="w-4 h-4 rounded-full border border-[#4d5566] bg-[#0d1015] shrink-0"></span>
+<span class="text-[13px] text-[#a8b3c2]">发布脚本自动清理旧键</span>
+</div>
+<span class="px-2 py-0.5 rounded-full bg-[#1e2f4d] text-[#93c5fd] text-[11px] font-medium shrink-0">推荐</span>
+</button>
+<button class="w-full text-left px-3.5 py-2.5 rounded-[6px] bg-[#13171f] border border-[#262c38] hover:border-[#363f50] flex items-center gap-2.5 transition-colors" data-option="2" type="button">
+<span class="w-4 h-4 rounded-full border border-[#4d5566] bg-[#0d1015] shrink-0"></span>
+<span class="text-[13px] text-[#a8b3c2]">保留双写过渡一个版本</span>
+</button>
+</div>
+<!-- Active Blue-bordered Filled Textarea -->
+<textarea class="w-full rounded-[6px] bg-[#0d1015] border border-[#4d8eff] focus:border-[#4d8eff] focus:ring-0 px-3 py-2 text-[13px] text-[#e6edf3] resize-none" rows="2">先保留旧键并加一条启动告警日志，下个小版本确认零命中后再删。</textarea>
+<!-- Inline Conflict Alert Bar -->
+<div class="rounded-[6px] bg-[rgba(248,113,113,0.12)] border border-[#fca5a5]/30 px-3 py-2.5 flex items-center justify-between gap-3">
+<p class="text-[12px] text-[#fca5a5] leading-snug">
+            提交冲突：该决策状态已更新，你的自定义草稿已保留，刷新后可直接重试
+          </p>
+<button class="text-[12px] font-medium text-[#fca5a5] hover:underline shrink-0" type="button">
+            刷新此项
+          </button>
+</div>
+</article>
+</div>
+<!-- 3. Sticky Bottom Submission Bar -->
+<footer class="shrink-0 bg-[#13171f] border-t border-[#262c38] px-5 py-3 flex items-center justify-between gap-4">
+<span class="text-[12px] text-[#8b949e]">可仅提交已填项，其余保留待确认</span>
+<div class="flex items-center gap-2.5 shrink-0">
+<button class="px-3.5 py-2 rounded-[6px] border border-[#262c38] bg-[#181d27] hover:bg-[#1f2733] text-[13px] font-medium text-[#e6edf3] transition-colors" type="button">
+          稍后处理
+        </button>
+<button class="px-4 py-2 rounded-[6px] bg-[#70a8ff] hover:bg-[#85b6ff] text-[13px] font-semibold text-[#001a42] transition-colors" type="button">
+          提交已填写的 2 项（共 3 项）
+        </button>
+</div>
+</footer>
+</aside>
+<script>
+    // Toggle expand/collapse for the orchestration assistant markdown card
+    const toggleBtn = document.getElementById('toggle-markdown-btn');
+    const mdContainer = document.getElementById('markdown-container');
+    const mdMask = document.getElementById('markdown-mask');
+    let isExpanded = false;
+
+    if (toggleBtn && mdContainer && mdMask) {
+      toggleBtn.addEventListener('click', () => {
+        isExpanded = !isExpanded;
+        if (isExpanded) {
+          mdContainer.classList.remove('max-h-[240px]', 'overflow-hidden');
+          mdMask.classList.add('hidden');
+          toggleBtn.textContent = '收起 ▴';
+        } else {
+          mdContainer.classList.add('max-h-[240px]', 'overflow-hidden');
+          mdMask.classList.remove('hidden');
+          toggleBtn.textContent = '展开全文 ▾';
+        }
+      });
+    }
+  </script>
+</body></html>

@@ -6,6 +6,13 @@
 
 0.7.0 落地 **设置抽屉双 Tab 的 Agent CLI 管理器（视图 F）**。0.8.0 新增 **手机网页版看板（PWA）**：默认关闭的局域网/Tailscale 免密直连服务、固定端口自动顺延、桌面设置抽屉手机分区（地址/复制/纯地址二维码）、移动端单列 5 泳道全功能操控（待办、看对话与追问、拍板、完成收尾、巡检转交）与离线壳/PWA 资产。0.8.1 把手机网页版聊天升级为**安全 Markdown 渲染**：纯 JS 渲染器只放行 http/https/mailto 链接（`target=_blank rel=noopener noreferrer`）、XSS fail-closed，代码块/表格内部横向滚动、气泡 `min-width:0`，明暗主题 token，PWA/SW 登记 `markdown.js`。0.8.3 修复看板交付态被 0-Item 协助子会话拖累与清理指令卡死发送方关闭的问题。
 
+## 0.17.0 · 编排说明摘要、已交付收尾摘要与双端追问（#85）
+
+- **结构化编排简报（`OrchestratorBrief`）**：`GET /api/chat/:chatId/needs-you-context` 新增可选 `includeOrchestratorBrief` / `includeEarlier` / `earlierBeforeIndex` / `earlierLimit`（钳制 1–50），与既有 `explanation` 复用同一次 `agent read` 窗口（首读 60，必要时扩读一次至 100），不再额外并行读取。简报按「真实用户边界」切分最新回复突发 `latestBurst` 与等待态（`waitingForReply` / `latestUserMarkdown`），内部 Bot / 插件 / Worker / Run 来信不截断连续回复、不误触等待态；窗口内无真实用户时回退末尾连续 assistant，全不可读时 `emptyReason: no_readable_messages`；`windowLimited` 如实透传 `limited`，`earlierEntries` 按需分页不重不漏。
+- **双端「最新说明」与已交付收尾摘要**：桌面抽屉与手机 `needs-you` 页在待确认卡片上方展示编排 Bot 最新说明（动态 `<botName>`；长文溢出渐隐 + 展开/收起且不丢草稿；等待态展示 owner 原话与上一轮有效回复；空态 / 失败态给出引导与重试；更早对话按需分页并提示已达读取上限）。当待确认项清空（已交付·待收尾）时切换为交付摘要视图：完整 Markdown 正文 + 追问输入框，发送成功进入等待态；`closed` 只读禁写，仍可一键完成收尾。
+- **桌面 `taskflow.sendChatMessage` RPC**：复用手机端发送管线（30s `clientRequestId` 幂等、在途 `409 send_in_flight`、`closed 409 chat_closed`、`--now` 校验与保留标记拦截），桌面额外按 Unicode 码点强制 2000 字追问上限（超限 `400 invalid_text`，emoji 计 1），且不收窄手机端既有 8000 UTF-16 上限；手机 `POST /api/chat/:chatId/send` 零回归。
+- **兼容性与权限**：零新增权限（维持原 6 项 `capabilities`）、零存储结构与快照协议变更，旧客户端不请求简报字段即维持 0.16.1 行为。
+
 ## 0.16.1 · 单卡片多问题 `needs-you` 子题级去重、分题背景与联动关闭（#83）
 
 - **子题级 1:N 绑定与唯一归属**：`assignDecisionsToItems` 升级为确定性三阶段匹配（剥离选项末尾 `（推荐）` / `(recommended)`，按 `(createdAt asc, decisionId asc)` 顺序无关，优先子题 prompt + 选项语义集合，次之 prompt-only，最后仅对零命中 Item 做标题/正文兜底），同一 `decisionId` 全会话至多归属 1 张 Item，彻底消除多 `--ask` 合并 Item 重复弹出 `storedDecisions` 卡。

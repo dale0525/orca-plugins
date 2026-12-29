@@ -71,6 +71,11 @@ export type MobileWebHandlers = {
     limit?: number
     decisionId?: string
     itemNumber?: number
+    includeOrchestratorBrief?: boolean
+    includeEarlier?: boolean
+    earlierBeforeIndex?: number
+    earlierBeforeAnchor?: string
+    earlierLimit?: number
   }): unknown
   getChatMessages?(input: { chatId: string; limit: number }): unknown
   sendChatMessage?(input: { chatId: string; text: unknown; clientRequestId?: unknown; now?: unknown }): unknown
@@ -576,6 +581,11 @@ function buildRoute(
       const sourceRaw = searchParams.get('source')
       const decisionIdRaw = searchParams.get('decisionId')
       const itemNumberRaw = searchParams.get('itemNumber')
+      const includeBriefRaw = searchParams.get('includeOrchestratorBrief')
+      const includeEarlierRaw = searchParams.get('includeEarlier')
+      const earlierBeforeIndexRaw = searchParams.get('earlierBeforeIndex')
+      const earlierBeforeAnchorRaw = searchParams.get('earlierBeforeAnchor')
+      const earlierLimitRaw = searchParams.get('earlierLimit')
       return {
         label: 'GET /api/chat/:chatId/needs-you-context',
         write: false,
@@ -606,12 +616,45 @@ function buildRoute(
             }
             itemNumber = parsed
           }
+          const includeOrchestratorBrief = includeBriefRaw === '1' || includeBriefRaw === 'true'
+          const includeEarlier = includeEarlierRaw === '1' || includeEarlierRaw === 'true'
+          let earlierBeforeIndex: number | undefined
+          if (earlierBeforeIndexRaw !== null && earlierBeforeIndexRaw.trim() !== '') {
+            const trimmed = earlierBeforeIndexRaw.trim()
+            const parsed = Number(trimmed)
+            if (!/^\d+$/u.test(trimmed) || !Number.isSafeInteger(parsed)) {
+              throw new MobileHttpError(400, 'invalid_before_index', '更早对话游标无效')
+            }
+            earlierBeforeIndex = parsed
+          }
+          let earlierBeforeAnchor: string | undefined
+          if (earlierBeforeAnchorRaw !== null && earlierBeforeAnchorRaw.trim() !== '') {
+            const trimmedAnchor = earlierBeforeAnchorRaw.trim()
+            if (!/^\d+:[0-9a-f]{8}(?::[0-9a-f]{8})?$/i.test(trimmedAnchor) || trimmedAnchor.length > 40) {
+              throw new MobileHttpError(400, 'invalid_before_anchor', '更早对话锚点无效')
+            }
+            earlierBeforeAnchor = trimmedAnchor
+          }
+          let earlierLimit: number | undefined
+          if (earlierLimitRaw !== null && earlierLimitRaw.trim() !== '') {
+            const trimmed = earlierLimitRaw.trim()
+            const parsed = Number(trimmed)
+            if (!/^\d+$/u.test(trimmed) || !Number.isSafeInteger(parsed) || parsed < 1) {
+              throw new MobileHttpError(400, 'invalid_limit', '更早对话条数无效')
+            }
+            earlierLimit = Math.min(50, parsed)
+          }
           return requireHandler(handlers, 'getNeedsYouContext')({
             chatId,
             ...(source ? { source } : {}),
             ...(decisionId !== undefined ? { decisionId } : {}),
             ...(itemNumber !== undefined ? { itemNumber } : {}),
             limit: parseLimit(queryLimitRaw, 6),
+            ...(includeOrchestratorBrief ? { includeOrchestratorBrief } : {}),
+            ...(includeEarlier ? { includeEarlier } : {}),
+            ...(earlierBeforeIndex !== undefined ? { earlierBeforeIndex } : {}),
+            ...(earlierBeforeAnchor !== undefined ? { earlierBeforeAnchor } : {}),
+            ...(earlierLimit !== undefined ? { earlierLimit } : {}),
           })
         },
       }

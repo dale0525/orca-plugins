@@ -1,0 +1,1158 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { test } from 'node:test'
+import { renderMarkdown } from '../src/mobile/markdown.js'
+
+const mobileDir = new URL('../src/mobile/', import.meta.url)
+const read = (relative: string): string => readFileSync(new URL(relative, mobileDir), 'utf8')
+
+type PureApi = {
+  needsYouContextPath: (chatId: string, opts?: Record<string, unknown>) => string
+  orchestratorBriefBotName: (brief: unknown) => string
+  orchestratorBriefLatestEntries: (brief: unknown) => { markdown?: string }[]
+  mergeOrchestratorEarlierEntries: (existing: unknown, incoming: unknown) => { index?: number; markdown?: string }[]
+  orchestratorEarlierCursor: (entries: unknown) => number | null
+  orchestratorEarlierAnchor: (entries: unknown) => string | null
+  orchestratorEntryAnchor: (entry: unknown) => string
+  orchestratorBriefOverflows: (body: unknown) => boolean
+  decisionFormsModel: (data: unknown) => { key: string; decisionIds?: string[]; question: { decisions: { question: string }[] } }[]
+}
+
+function pureApi(): PureApi {
+  const source = read('app.js')
+  const start = source.indexOf('pure helpers (unit-test seam)')
+  const end = source.indexOf('end pure helpers')
+  assert.ok(start >= 0 && end > start, 'the pure-helper block markers exist')
+  const block = source.slice(source.indexOf('\n', start) + 1, source.lastIndexOf('\n', end))
+  const factory = new Function(
+    `${block}; return { needsYouContextPath, orchestratorBriefBotName, orchestratorBriefLatestEntries, mergeOrchestratorEarlierEntries, orchestratorEarlierCursor, orchestratorEarlierAnchor, orchestratorEntryAnchor, orchestratorBriefOverflows, decisionFormsModel }`,
+  )
+  return factory() as PureApi
+}
+
+type Runtime = {
+  api: Record<string, any>
+  document: { getElementById: (id: string) => any }
+  windowListeners: Record<string, Array<(event: unknown) => void>>
+  fetchHandlers: unknown[]
+  fetchCalls: { url: string; method: string; body: any }[]
+  jsonResponse: (data: unknown, status?: number) => unknown
+  deferred: () => { promise: Promise<unknown>; resolve: (value: unknown) => void; reject: (error: unknown) => void }
+  runPendingTimers: () => void
+  elements: Map<string, any>
+  makeElement: (id: string, props?: Record<string, unknown>) => any
+}
+
+function appRuntime(): Runtime {
+  const source = read('app.js')
+  const boot = source.indexOf('/* ------------------------------------------------------------------ boot */')
+  assert.ok(boot > 0, 'boot marker exists')
+  const body = source.slice(0, boot).replace(/^import .*$/m, '')
+  const elements = new Map<string, any>()
+  class MockClassList {
+    set = new Set<string>()
+    add(...names: string[]) {
+      for (const name of names) this.set.add(name)
+    }
+    remove(...names: string[]) {
+      for (const name of names) this.set.delete(name)
+    }
+    toggle(name: string, force?: boolean) {
+      const next = force === undefined ? !this.set.has(name) : force
+      if (next) this.set.add(name)
+      else this.set.delete(name)
+      return next
+    }
+    contains(name: string) {
+      return this.set.has(name)
+    }
+  }
+  class MockElement {
+    id: string
+    dataset: Record<string, string> = {}
+    classList = new MockClassList()
+    innerHTML = ''
+    hidden = false
+    value = ''
+    textContent = ''
+    scrollTop = 0
+    scrollHeight = 0
+    clientHeight = 0
+    parentElement: MockElement | null = null
+    children: MockElement[] = []
+    disabled = false
+    constructor(id = '') {
+      this.id = id
+    }
+    setAttribute() {}
+    getAttribute() {
+      return null
+    }
+    querySelector() {
+      return null
+    }
+    querySelectorAll() {
+      return []
+    }
+    closest() {
+      return null
+    }
+    addEventListener() {}
+    removeEventListener() {}
+    click() {}
+    remove() {}
+    appendChild() {}
+    focus() {}
+  }
+  class Element extends MockElement {}
+  class HTMLElement extends Element {}
+  class HTMLInputElement extends HTMLElement {}
+  class HTMLTextAreaElement extends HTMLElement {}
+  class HTMLSelectElement extends HTMLElement {}
+  class HTMLFormElement extends HTMLElement {}
+  class HTMLImageElement extends HTMLElement {}
+  const document = {
+    hidden: false,
+    documentElement: new MockElement('html'),
+    body: new MockElement('body'),
+    getElementById(id: string) {
+      if (!elements.has(id)) elements.set(id, new MockElement(id))
+      return elements.get(id)
+    },
+    querySelector() {
+      return null
+    },
+    querySelectorAll() {
+      return []
+    },
+    addEventListener() {},
+  }
+  const location = { search: '', href: 'http://localhost/mobile/', pathname: '/mobile/' }
+  const history = { state: null, replaceState() {}, pushState() {} }
+  const localStorage = { getItem() { return null }, setItem() {} }
+  const windowListeners: Record<string, Array<(event: unknown) => void>> = {}
+  const window = {
+    matchMedia() {
+      return { matches: false, addEventListener() {}, removeEventListener() {} }
+    },
+    addEventListener(type: string, handler: (event: unknown) => void) {
+      windowListeners[type] = windowListeners[type] ?? []
+      windowListeners[type]!.push(handler)
+    },
+    removeEventListener(type: string, handler: (event: unknown) => void) {
+      const list = windowListeners[type] ?? []
+      const index = list.indexOf(handler)
+      if (index >= 0) list.splice(index, 1)
+    },
+    isSecureContext: false,
+  }
+  const fetchHandlers: unknown[] = []
+  const fetchCalls: { url: string; method: string; body: any }[] = []
+  const fetchFn = (url: string, init: any = {}) => {
+    fetchCalls.push({
+      url,
+      method: String(init.method || 'GET').toUpperCase(),
+      body: init.body ? JSON.parse(init.body) : null,
+    })
+    if (fetchHandlers.length === 0) return Promise.reject(new Error(`unexpected fetch ${url}`))
+    const handler = fetchHandlers.shift()
+    try {
+      const result = typeof handler === 'function' ? (handler as (...args: any[]) => unknown)(url, init) : handler
+      return Promise.resolve(result)
+    } catch (error) {
+      return Promise.reject(error)
+    }
+  }
+  let timerSeq = 1
+  const timers = new Map<number, { fn: (...args: any[]) => any; args: any[] }>()
+  const setTimeoutFn = (fn: (...args: any[]) => any, _delay = 0, ...args: any[]) => {
+    const id = timerSeq++
+    timers.set(id, { fn, args })
+    return id
+  }
+  const clearTimeoutFn = (id: number) => {
+    timers.delete(id)
+  }
+  const setIntervalFn = setTimeoutFn
+  const clearIntervalFn = clearTimeoutFn
+  const requestAnimationFrameFn = () => 0
+  const suffix = `
+function makeActionEl(dataset) {
+  const el = new Element()
+  el.dataset = Object.assign({}, dataset)
+  el.closest = (selector) => (selector === '[data-action]' ? el : null)
+  el.disabled = false
+  return el
+}
+;return {
+  makeActionEl, state, createDetailState, getDecisionSession, applyDecisionData, loadDecision, loadDetailData,
+  loadOrchestratorBrief, loadOrchestratorEarlier, renderDecisionZone, renderDetailMain, renderOrchestratorBrief,
+  renderFooter, handleClick, selectOption, viewSourceQuote, clearDecisionTransientLoading,
+  decisionFormsModel, decisionDetailClosed, showBoard, renderApp,
+}`
+  const factory = new Function(
+    'document', 'window', 'fetch', 'localStorage', 'location', 'history', 'requestAnimationFrame',
+    'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval',
+    'Element', 'HTMLElement', 'HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement', 'HTMLFormElement',
+    'HTMLImageElement', 'renderMarkdown',
+    body + suffix,
+  )
+  const makeElement = (id: string, props: Record<string, unknown> = {}) => {
+    const el = new MockElement(id)
+    Object.assign(el, props)
+    return el
+  }
+  const api = factory(
+    document, window, fetchFn, localStorage, location, history, requestAnimationFrameFn,
+    setTimeoutFn, clearTimeoutFn, setIntervalFn, clearIntervalFn,
+    Element, HTMLElement, HTMLInputElement, HTMLTextAreaElement, HTMLSelectElement, HTMLFormElement,
+    HTMLImageElement, renderMarkdown,
+  )
+  const jsonResponse = (data: unknown, status = 200) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    async text() {
+      return JSON.stringify(data)
+    },
+  })
+  const deferred = () => {
+    let resolve!: (value: unknown) => void
+    let reject!: (error: unknown) => void
+    const promise = new Promise((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+    return { promise, resolve, reject }
+  }
+  const runPendingTimers = () => {
+    const pending = Array.from(timers.values())
+    timers.clear()
+    for (const timer of pending) timer.fn(...timer.args)
+  }
+  return {
+    api,
+    document,
+    windowListeners,
+    fetchHandlers,
+    fetchCalls,
+    jsonResponse,
+    deferred,
+    runPendingTimers,
+    elements,
+    makeElement,
+  }
+}
+
+const briefCard = {
+  cardId: 'card-brief',
+  orchestratorChatId: 'chat-brief',
+  orchestratorBotId: 'bot-orc',
+  lane: 'needs_confirm',
+  title: '待确认任务',
+  subStatus: '等待确认',
+  participants: [{ chatId: 'chat-brief', botName: '编排助手', status: 'needs_you', isDelivered: false }],
+  confirmSummary: '确认',
+  projects: [],
+  branches: [],
+  workers: [],
+  embeddedNodes: [],
+  targetBots: [],
+}
+
+function decisionItem(number = 142, options = ['A', 'B']) {
+  return {
+    number,
+    title: `待确认项 ${number}`,
+    status: 'needs_you',
+    version: 1,
+    coreSummary: '核心摘要',
+    sourceChain: [],
+    downstreamChatId: 'chat-pm',
+    downstreamBotName: '下游 Bot',
+    question: {
+      text: `问题 ${number}`,
+      gist: '',
+      imageCount: 0,
+      decisions: [
+        {
+          question: `问题 ${number}`,
+          options: options.map((label, index) => ({ label, recommended: index === 0 })),
+          multi: false,
+        },
+      ],
+    },
+  }
+}
+
+function decisionData(items: unknown[], closed = false) {
+  return { chatId: 'chat-brief', closed, items, storedDecisions: [] }
+}
+
+function setup(runtime: Runtime, options: { decision?: unknown; card?: unknown } = {}) {
+  const card = options.card || briefCard
+  const { api } = runtime
+  api.state.snapshot = { cards: [card], todos: [] }
+  api.state.view = 'detail'
+  api.state.openCardId = (card as any).cardId
+  const detail = api.createDetailState(card)
+  api.state.detail = detail
+  if (options.decision) api.applyDecisionData(detail, options.decision, { replace: true })
+  return detail
+}
+
+function briefPayload(overrides: Record<string, unknown> = {}) {
+  return {
+    orchestratorBrief: {
+      botName: '编排助手',
+      latestBurst: [{ role: 'assistant', markdown: '最新说明正文', index: 1 }],
+      waitingForReply: false,
+      hasMoreEarlier: false,
+      windowLimited: false,
+      closed: false,
+      ...overrides,
+    },
+  }
+}
+
+function clickAction(runtime: Runtime, action: string, dataset: Record<string, string> = {}) {
+  const el = runtime.api.makeActionEl({ action, ...dataset })
+  runtime.api.handleClick({ target: el })
+  return el
+}
+
+const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+
+test('pure helpers: needsYouContextPath carries the four optional brief params and clamps earlierLimit', () => {
+  const api = pureApi()
+  assert.equal(
+    api.needsYouContextPath('chat-brief', {
+      source: 'orchestrator',
+      limit: 6,
+      includeOrchestratorBrief: true,
+      includeEarlier: true,
+      earlierBeforeIndex: 12,
+      earlierLimit: 80,
+    }),
+    '/api/chat/chat-brief/needs-you-context?source=orchestrator&limit=6&includeOrchestratorBrief=true&includeEarlier=true&earlierBeforeIndex=12&earlierLimit=50',
+  )
+  assert.equal(
+    api.needsYouContextPath('chat-brief', { source: 'downstream', limit: 10, itemNumber: 142 }),
+    '/api/chat/chat-brief/needs-you-context?source=downstream&limit=10&itemNumber=142',
+  )
+  assert.equal(api.orchestratorBriefBotName({ botName: '  审阅助手 ' }), '审阅助手')
+  assert.equal(api.orchestratorBriefBotName({ botName: '   ' }), '编排助手')
+  assert.equal(api.orchestratorBriefLatestEntries({ latestBurst: [{ markdown: ' ok ' }, { markdown: '  ' }, null] }).length, 1)
+  const merged = api.mergeOrchestratorEarlierEntries(
+    [{ index: 5, markdown: '五' }, { index: 6, markdown: '六' }],
+    [{ index: 3, markdown: '三' }, { index: 5, markdown: '五' }],
+  )
+  assert.deepEqual(merged.map((entry) => entry.index), [3, 5, 5, 6])
+  assert.equal(api.orchestratorEarlierCursor(merged), 3)
+  assert.equal(api.orchestratorBriefOverflows({ scrollHeight: 219, clientHeight: 210 }), true)
+  assert.equal(api.orchestratorBriefOverflows({ scrollHeight: 218, clientHeight: 210 }), false)
+})
+
+test('scene A renders <botName>最新说明 above decision-zone, hides chat-section and has no second global input', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = setup(runtime, { decision: decisionData([decisionItem()]) })
+  api.renderDetailMain({ preserveScroll: false })
+  const initialHtml = runtime.document.getElementById('view-root').innerHTML
+  assert.match(initialHtml, /编排助手最新说明/, 'loading fallback uses 编排助手')
+  assert.ok(initialHtml.indexOf('orchestrator-brief-zone') < initialHtml.indexOf('decision-zone'))
+  assert.doesNotMatch(initialHtml, /id="chat-section"/)
+  assert.doesNotMatch(initialHtml, /id="followup-form"/)
+
+  runtime.fetchHandlers.push(runtime.jsonResponse(briefPayload({ botName: '审阅助手' })))
+  await api.loadOrchestratorBrief()
+  const html = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+  assert.match(html, /审阅助手最新说明/)
+  assert.match(html, /最新说明正文/)
+  assert.equal(detail.orchestratorBrief.loaded, true)
+
+  runtime.fetchHandlers.push(runtime.jsonResponse(briefPayload({ botName: '   ' })))
+  await api.loadOrchestratorBrief()
+  assert.match(runtime.document.getElementById('orchestrator-brief-zone').innerHTML, /编排助手最新说明/)
+
+  api.renderFooter()
+  assert.doesNotMatch(runtime.document.getElementById('detail-footer').innerHTML, /id="followup-form"/)
+})
+
+test('latestBurst renders in order with safe markdown and no XSS bypass', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  setup(runtime, { decision: decisionData([decisionItem()]) })
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(
+      briefPayload({
+        latestBurst: [
+          { role: 'assistant', markdown: '第一条 <script>alert(1)</script>', index: 2 },
+          { role: 'assistant', markdown: '第二条 **重点**', index: 3 },
+        ],
+      }),
+    ),
+  )
+  await api.loadOrchestratorBrief()
+  const html = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+  assert.ok(html.indexOf('第一条') >= 0 && html.indexOf('第一条') < html.indexOf('第二条'))
+  assert.doesNotMatch(html, /<script>alert\(1\)<\/script>/)
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/)
+  assert.match(html, /<strong>重点<\/strong>/)
+  assert.match(html, /needs-source-entry__md/, 'reuses the shared markdown/source entry styling hook')
+})
+
+test('real overflow gates fade and expand/collapse; short content has no button; expanded hides fade and keeps drafts', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = setup(runtime, { decision: decisionData([decisionItem()]) })
+  api.renderDetailMain({ preserveScroll: false })
+  const bodyEl = runtime.document.getElementById('orchestrator-brief-body')
+  bodyEl.scrollHeight = 120
+  bodyEl.clientHeight = 120
+  runtime.fetchHandlers.push(runtime.jsonResponse(briefPayload({ latestBurst: [{ role: 'assistant', markdown: '短文', index: 1 }] })))
+  await api.loadOrchestratorBrief()
+  let html = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+  assert.doesNotMatch(html, /orchestrator-brief-fade/)
+  assert.doesNotMatch(html, /toggle-orchestrator-brief/)
+  assert.doesNotMatch(html, /展开全文/)
+
+  bodyEl.scrollHeight = 520
+  bodyEl.clientHeight = 210
+  runtime.fetchHandlers.push(runtime.jsonResponse(briefPayload({ latestBurst: [{ role: 'assistant', markdown: '长文\n\n'.repeat(80), index: 1 }] })))
+  await api.loadOrchestratorBrief()
+  html = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+  assert.match(html, /orchestrator-brief-fade/)
+  assert.match(html, /展开全文 ▾/)
+  assert.match(html, /is-collapsed/)
+
+  const dec = detail.decision
+  api.selectOption('item:142', 0, 1, false)
+  dec.textByQuestion['item:142:0'] = '正在填写的草稿'
+  dec.conflicts['item:142'] = { message: '提交冲突' }
+  const decisionHtml = runtime.document.getElementById('decision-zone').innerHTML
+
+  clickAction(runtime, 'toggle-orchestrator-brief')
+  html = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+  assert.match(html, /收起 ▴/)
+  assert.doesNotMatch(html, /orchestrator-brief-fade/)
+  assert.doesNotMatch(html, /is-collapsed/)
+  assert.deepEqual(dec.selections['item:142:0'], [1])
+  assert.equal(dec.textByQuestion['item:142:0'], '正在填写的草稿')
+  assert.deepEqual(dec.conflicts['item:142'], { message: '提交冲突' })
+  assert.equal(runtime.document.getElementById('decision-zone').innerHTML, decisionHtml)
+})
+
+test('view earlier on demand pages earlierBeforeIndex, preserves duplicates and shows windowLimited hint when exhausted', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = setup(runtime, { decision: decisionData([decisionItem()]) })
+  api.renderDetailMain({ preserveScroll: false })
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(briefPayload({ hasMoreEarlier: true, windowLimited: true })),
+  )
+  await api.loadOrchestratorBrief()
+  let html = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+  assert.match(html, /查看更早对话/)
+  assert.doesNotMatch(html, /加载更早/)
+  assert.doesNotMatch(html, /更早记录请去原对话查看/)
+
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(
+      briefPayload({
+        hasMoreEarlier: true,
+        windowLimited: true,
+        earlierEntries: [
+          { role: 'user', markdown: '更早五', index: 5 },
+          { role: 'assistant', markdown: '更早六', index: 6 },
+        ],
+      }),
+    ),
+  )
+  clickAction(runtime, 'toggle-orchestrator-earlier')
+  await flush()
+  assert.equal(detail.orchestratorBrief.earlierOpen, true)
+  const firstEarlierUrl = runtime.fetchCalls[runtime.fetchCalls.length - 1].url
+  assert.match(firstEarlierUrl, /includeEarlier=true/)
+  assert.match(firstEarlierUrl, /earlierLimit=10/)
+  assert.doesNotMatch(firstEarlierUrl, /earlierBeforeIndex=/)
+  html = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+  assert.match(html, /收起更早对话/)
+  assert.match(html, /更早五/)
+  assert.match(html, /更早六/)
+  assert.match(html, /data-action="load-earlier-orchestrator-brief"/)
+
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(
+      briefPayload({
+        hasMoreEarlier: false,
+        windowLimited: true,
+        earlierEntries: [
+          { role: 'user', markdown: '更早三', index: 3 },
+          { role: 'assistant', markdown: '更早四', index: 4 },
+          { role: 'user', markdown: '更早五', index: 5 },
+        ],
+      }),
+    ),
+  )
+  clickAction(runtime, 'load-earlier-orchestrator-brief')
+  await flush()
+  const secondEarlierUrl = runtime.fetchCalls[runtime.fetchCalls.length - 1].url
+  assert.match(secondEarlierUrl, /earlierBeforeIndex=5/)
+  assert.match(secondEarlierUrl, /earlierLimit=10/)
+  assert.deepEqual(
+    detail.orchestratorBrief.earlierEntries.map((entry: any) => entry.index),
+    [3, 4, 5, 5, 6],
+  )
+  html = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+  assert.equal((html.match(/更早五/g) || []).length, 2, 'duplicate earlier entries are preserved')
+  assert.match(html, /更早记录请去原对话查看 ↗/)
+  assert.doesNotMatch(html, /data-action="load-earlier-orchestrator-brief"/)
+
+  const callsBeforeCollapse = runtime.fetchCalls.length
+  clickAction(runtime, 'toggle-orchestrator-earlier')
+  await flush()
+  assert.equal(detail.orchestratorBrief.earlierOpen, false)
+  assert.equal(runtime.fetchCalls.length, callsBeforeCollapse, 'collapsing does not refetch')
+  assert.match(runtime.document.getElementById('orchestrator-brief-zone').innerHTML, /查看更早对话/)
+})
+
+test('waiting status keeps previous reply, empty state guides origin/refresh, failure offers retry', async () => {
+  {
+    const runtime = appRuntime()
+    const { api } = runtime
+    setup(runtime, { decision: decisionData([decisionItem()]) })
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse(
+        briefPayload({
+          botName: '流程助手',
+          waitingForReply: true,
+          latestBurst: [{ role: 'assistant', markdown: '上一轮回复内容', index: 1 }],
+          latestUserMarkdown: '请继续',
+        }),
+      ),
+    )
+    await api.loadOrchestratorBrief()
+    const html = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+    assert.match(html, /已发送最新消息，等待 流程助手 回复…/)
+    assert.match(html, /data-action="refresh-orchestrator-brief"/)
+    assert.match(html, /上一轮回复内容/)
+  }
+  {
+    const runtime = appRuntime()
+    const { api } = runtime
+    setup(runtime, { decision: decisionData([decisionItem()]) })
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse(briefPayload({ latestBurst: [], emptyReason: 'no_readable_messages' })),
+    )
+    await api.loadOrchestratorBrief()
+    const html = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+    assert.match(html, /data-role="orchestrator-brief-empty"/)
+    assert.match(html, /暂无可读/)
+    assert.match(html, /去原对话 ↗/)
+    assert.match(html, /data-action="refresh-orchestrator-brief"/)
+  }
+  {
+    const runtime = appRuntime()
+    const { api } = runtime
+    setup(runtime, { decision: decisionData([decisionItem()]) })
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse({ error: 'orchestrator_brief_unavailable', message: '读取失败' }, 500),
+    )
+    await api.loadOrchestratorBrief()
+    assert.match(
+      runtime.fetchCalls[runtime.fetchCalls.length - 1].url,
+      /\/api\/chat\/chat-brief\/needs-you-context\?source=orchestrator&limit=6&includeOrchestratorBrief=true$/,
+    )
+    let html = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+    assert.match(html, /读取最新说明失败/)
+    assert.match(html, /data-action="retry-orchestrator-brief"/)
+    assert.match(html, /重试/)
+
+    runtime.fetchHandlers.push(runtime.jsonResponse(briefPayload({ latestBurst: [{ role: 'assistant', markdown: '重试成功正文', index: 1 }] })))
+    clickAction(runtime, 'retry-orchestrator-brief')
+    await flush()
+    html = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+    assert.match(html, /重试成功正文/)
+    assert.doesNotMatch(html, /读取最新说明失败/)
+  }
+})
+
+test('brief requests are race-isolated, preserve drafts/conflicts and downstream source quote still uses source=downstream', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = setup(runtime, { decision: decisionData([decisionItem()]) })
+  api.renderDetailMain({ preserveScroll: false })
+  const bodyEl = runtime.document.getElementById('orchestrator-brief-body')
+  bodyEl.scrollHeight = 500
+  bodyEl.clientHeight = 210
+
+  const late = runtime.deferred()
+  const fresh = runtime.deferred()
+  runtime.fetchHandlers.push(() => late.promise, () => fresh.promise)
+  const firstRequest = api.loadOrchestratorBrief()
+  const secondRequest = api.loadOrchestratorBrief()
+  fresh.resolve(runtime.jsonResponse(briefPayload({ botName: '新助手', latestBurst: [{ role: 'assistant', markdown: '新回复', index: 1 }] })))
+  await secondRequest
+  assert.match(runtime.document.getElementById('orchestrator-brief-zone').innerHTML, /新助手最新说明/)
+  late.resolve(runtime.jsonResponse(briefPayload({ botName: '旧助手', latestBurst: [{ role: 'assistant', markdown: '迟到的旧回复', index: 0 }] })))
+  await firstRequest
+  const html = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+  assert.match(html, /新助手最新说明/)
+  assert.doesNotMatch(html, /旧助手最新说明/)
+  assert.doesNotMatch(html, /迟到的旧回复/)
+
+  const dec = detail.decision
+  api.selectOption('item:142', 0, 1, false)
+  dec.textByQuestion['item:142:0'] = '已填草稿'
+  dec.conflicts['item:142'] = { message: '冲突草稿' }
+  api.renderDecisionZone()
+  const decisionHtml = runtime.document.getElementById('decision-zone').innerHTML
+
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(briefPayload({ hasMoreEarlier: true, latestBurst: [{ role: 'assistant', markdown: '刷新后的说明', index: 2 }] })),
+  )
+  clickAction(runtime, 'refresh-orchestrator-brief')
+  await flush()
+  clickAction(runtime, 'toggle-orchestrator-brief')
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(briefPayload({ hasMoreEarlier: false, earlierEntries: [{ role: 'user', markdown: '更早记录', index: 1 }] })),
+  )
+  clickAction(runtime, 'toggle-orchestrator-earlier')
+  await flush()
+  assert.deepEqual(dec.selections['item:142:0'], [1])
+  assert.equal(dec.textByQuestion['item:142:0'], '已填草稿')
+  assert.deepEqual(dec.conflicts['item:142'], { message: '冲突草稿' })
+  assert.equal(runtime.document.getElementById('decision-zone').innerHTML, decisionHtml)
+
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse({
+      downstreamBotName: '下游 Bot',
+      explanation: { source: 'downstream', entries: [{ role: 'assistant', markdown: '下游来源原话内容' }] },
+    }),
+  )
+  await api.viewSourceQuote('item:142')
+  const downstreamCall = runtime.fetchCalls[runtime.fetchCalls.length - 1].url
+  assert.match(downstreamCall, /source=downstream/)
+  assert.match(downstreamCall, /itemNumber=142/)
+  assert.doesNotMatch(downstreamCall, /includeOrchestratorBrief/)
+  assert.match(runtime.document.getElementById('needs-context-zone').innerHTML, /下游来源原话内容/)
+
+  // Session round trip preserves expanded state and stale responses from before the switch are discarded.
+  assert.equal(detail.orchestratorBrief.expanded, true)
+  const session = api.getDecisionSession(runtime.api.state.snapshot.cards[0])
+  assert.equal(session.orchestratorBrief.expanded, true)
+  const pending = runtime.deferred()
+  runtime.fetchHandlers.push(() => pending.promise)
+  const inFlight = api.loadOrchestratorBrief()
+  api.clearDecisionTransientLoading(detail)
+  pending.resolve(runtime.jsonResponse(briefPayload({ botName: '切换后迟到', latestBurst: [{ role: 'assistant', markdown: '不该出现', index: 9 }] })))
+  await inFlight
+  assert.equal(session.orchestratorBrief.expanded, true)
+  assert.doesNotMatch(runtime.document.getElementById('orchestrator-brief-zone').innerHTML, /不该出现/)
+})
+
+test('scene B with zero open forms keeps loadMessages + #chat-section and never fetches the brief', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = setup(runtime, { decision: decisionData([]) })
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(decisionData([])),
+    runtime.jsonResponse({
+      chatId: 'chat-brief',
+      closed: false,
+      entries: [{ kind: 'message', role: 'assistant', text: '场景 B 的最近对话回复' }],
+    }),
+  )
+  await api.loadDetailData()
+  const urls = runtime.fetchCalls.map((call) => call.url)
+  assert.ok(urls.some((url) => url.includes('/api/chat/chat-brief/decision')))
+  assert.ok(urls.some((url) => url.includes('/api/chat/chat-brief/messages?limit=50')))
+  assert.equal(urls.some((url) => url.includes('needs-you-context')), false)
+  assert.equal(detail.orchestratorBrief.loaded, false)
+  const viewHtml = runtime.document.getElementById('view-root').innerHTML
+  assert.match(viewHtml, /id="chat-section"/)
+  assert.doesNotMatch(viewHtml, /orchestrator-brief-zone/)
+  assert.match(runtime.document.getElementById('chat-list').innerHTML, /场景 B 的最近对话回复/)
+  api.renderFooter()
+  assert.match(runtime.document.getElementById('detail-footer').innerHTML, /id="followup-form"/)
+})
+
+test('v0.16.1 multi-question decisionIds keeps merged rendering and submit model unaffected by the brief', () => {
+  const pure = pureApi()
+  const multiItem = {
+    number: 1002,
+    title: '多决策',
+    status: 'needs_you',
+    version: 1,
+    decisionIds: ['dec-a', 'dec-b'],
+    question: {
+      text: '请逐题确认',
+      gist: '',
+      imageCount: 0,
+      decisions: [
+        { question: '子题一', options: [{ label: 'A1' }, { label: 'A2' }], multi: false, decisionId: 'dec-a' },
+        { question: '子题二', options: [{ label: 'B1' }, { label: 'B2' }], multi: true, decisionId: 'dec-b' },
+      ],
+    },
+  }
+  const forms = pure.decisionFormsModel({ items: [multiItem], storedDecisions: [] })
+  assert.equal(forms.length, 1)
+  assert.deepEqual(forms[0]?.decisionIds, ['dec-a', 'dec-b'])
+  assert.equal(forms[0]?.question.decisions.length, 2)
+
+  const runtime = appRuntime()
+  const { api } = runtime
+  setup(runtime, { decision: decisionData([multiItem]) })
+  api.renderDetailMain({ preserveScroll: false })
+  const decisionHtml = runtime.document.getElementById('decision-zone').innerHTML
+  assert.match(decisionHtml, /data-form-key="item:1002"/)
+  assert.match(decisionHtml, /子题一/)
+  assert.match(decisionHtml, /子题二/)
+  assert.match(decisionHtml, /data-q="0"/)
+  assert.match(decisionHtml, /data-q="1"/)
+})
+
+test('CSS tokens, collapse/fade, internal markdown scrolling, 44px tap targets and contrast meet the contract', () => {
+  const css = read('app.css')
+  for (const token of [
+    ['--tf-assistant-card-bg', '#f8fafc'],
+    ['--tf-assistant-card-border', '#cbd5e1'],
+    ['--tf-assistant-avatar-bg', '#eff6ff'],
+    ['--tf-assistant-avatar-text', '#1d4ed8'],
+    ['--tf-assistant-fade-to', '#f8fafc'],
+  ]) {
+    assert.match(css, new RegExp(`${token[0]}:\\s*${token[1]}`, 'i'))
+  }
+  for (const token of [
+    ['--tf-assistant-card-bg', '#141b26'],
+    ['--tf-assistant-card-border', '#2b384d'],
+    ['--tf-assistant-avatar-bg', '#1e2f4d'],
+    ['--tf-assistant-avatar-text', '#93c5fd'],
+    ['--tf-assistant-fade-to', '#141b26'],
+  ]) {
+    assert.match(css, new RegExp(`${token[0]}:\\s*${token[1]}`, 'i'))
+  }
+  assert.match(css, /--tf-assistant-fade-from:\s*rgba\(248,\s*250,\s*252,\s*0\)/i)
+  assert.match(css, /--tf-assistant-fade-from:\s*rgba\(20,\s*27,\s*38,\s*0\)/i)
+  assert.match(css, /\.orchestrator-brief__body\.is-collapsed\s*\{[\s\S]*?max-height:\s*210px[\s\S]*?overflow:\s*hidden/)
+  assert.match(css, /\.orchestrator-brief__fade\s*\{[\s\S]*?linear-gradient\([^;]*var\(--tf-assistant-fade-from\)[^;]*var\(--tf-assistant-fade-to\)/)
+  assert.match(css, /\.orchestrator-brief__body pre[\s\S]*?max-width:\s*100%[\s\S]*?overflow-x:\s*auto/)
+  assert.match(css, /\.orchestrator-brief__body table[\s\S]*?max-width:\s*100%[\s\S]*?overflow-x:\s*auto/)
+  for (const selector of [
+    '.orchestrator-brief__action',
+    '.orchestrator-brief__toggle',
+    '.orchestrator-brief__more',
+    '.orchestrator-brief__origin-link',
+  ]) {
+    assert.match(css, new RegExp(`${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[\\s\\S]*?\\{[\\s\\S]*?min-height:\\s*44px`), selector)
+  }
+  assert.match(css, /\.orchestrator-brief__action,[\s\S]*?\.orchestrator-brief__origin-link\s*\{[\s\S]*?min-height:\s*44px;[\s\S]*?min-width:\s*44px/)
+
+  const hexToRgb = (h: string): [number, number, number] => {
+    const s = h.replace('#', '')
+    return [parseInt(s.slice(0, 2), 16), parseInt(s.slice(2, 4), 16), parseInt(s.slice(4, 6), 16)]
+  }
+  const lin = (v: number): number => {
+    const x = v / 255
+    return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4)
+  }
+  const lum = ([r, g, b]: [number, number, number]): number => 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+  const contrast = (fg: string, bg: string): number => {
+    const a = lum(hexToRgb(fg))
+    const b = lum(hexToRgb(bg))
+    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
+  }
+  const cases: [string, string, string][] = [
+    ['light card text', '#1f2328', '#f8fafc'],
+    ['light card secondary text', '#4b5563', '#f8fafc'],
+    ['light card avatar', '#1d4ed8', '#eff6ff'],
+    ['light card accent action', '#2563eb', '#f8fafc'],
+    ['dark card text', '#e6edf3', '#141b26'],
+    ['dark card secondary text', '#a8b3c2', '#141b26'],
+    ['dark card avatar', '#93c5fd', '#1e2f4d'],
+    ['dark card accent action', '#70a8ff', '#141b26'],
+  ]
+  for (const [name, fg, bg] of cases) {
+    assert.ok(contrast(fg, bg) >= 4.5, `${name} contrast ${contrast(fg, bg).toFixed(2)} must be >= 4.5`)
+  }
+})
+
+test('#85 FIX1 P2-3 纯函数：anchor 路径、指纹去重与锚点生成', () => {
+  const api = pureApi()
+  assert.match(
+    api.needsYouContextPath('chat-brief', {
+      source: 'orchestrator',
+      includeOrchestratorBrief: true,
+      includeEarlier: true,
+      earlierBeforeAnchor: '12:abcdef01',
+      earlierLimit: 5,
+    }),
+    /earlierBeforeAnchor=12%3Aabcdef01/,
+  )
+  assert.equal(api.orchestratorEarlierAnchor(null), null)
+  const merged = api.mergeOrchestratorEarlierEntries(
+    [
+      { role: 'assistant', index: 8, markdown: '同' },
+      { role: 'assistant', index: 9, markdown: '尾' },
+    ],
+    [
+      { role: 'assistant', index: 6, markdown: '新' },
+      { role: 'assistant', index: 7, markdown: '同' },
+    ],
+  )
+  assert.deepEqual(merged.map((entry) => entry.index), [6, 7, 8, 9])
+  assert.match(api.orchestratorEarlierAnchor(merged) ?? '', /^6:[0-9a-f]{8}$/)
+  assert.equal(
+    api.orchestratorEntryAnchor({ role: 'assistant', index: 7, markdown: '同' }).split(':')[1],
+    api.orchestratorEntryAnchor({ role: 'assistant', index: 8, markdown: '同' }).split(':')[1],
+  )
+})
+
+test('#85 FIX1 P1-4 场景 A 简报 loadError 就地展示错误与重试，决策表单仍可答', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  setup(runtime, { decision: decisionData([decisionItem()]) })
+  api.renderDetailMain({ preserveScroll: false })
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(briefPayload({ loadError: '读取会话消息失败：boom', latestBurst: [] })),
+  )
+  await api.loadOrchestratorBrief()
+  const zone = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+  assert.match(zone, /读取最新说明失败：读取会话消息失败：boom/)
+  assert.match(zone, /data-action="retry-orchestrator-brief"/)
+  assert.doesNotMatch(zone, /orchestrator-brief-empty/)
+  assert.match(runtime.document.getElementById('decision-zone').innerHTML, /data-form-key="item:142"/)
+})
+
+test('#85 FIX1 P2-3 翻页携带边界锚点，windowShifted 重置历史并提示刷新', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = setup(runtime, { decision: decisionData([decisionItem()]) })
+  api.renderDetailMain({ preserveScroll: false })
+  runtime.fetchHandlers.push(runtime.jsonResponse(briefPayload({ hasMoreEarlier: true })))
+  await api.loadOrchestratorBrief()
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(
+      briefPayload({
+        hasMoreEarlier: true,
+        earlierEntries: [
+          { role: 'user', markdown: '更早五', index: 5 },
+          { role: 'assistant', markdown: '更早六', index: 6 },
+        ],
+      }),
+    ),
+  )
+  clickAction(runtime, 'toggle-orchestrator-earlier')
+  await flush()
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(briefPayload({ windowShifted: true, hasMoreEarlier: false, earlierEntries: [] })),
+  )
+  clickAction(runtime, 'load-earlier-orchestrator-brief')
+  await flush()
+  const lastUrl = runtime.fetchCalls[runtime.fetchCalls.length - 1].url
+  assert.match(lastUrl, /earlierBeforeAnchor=5%3A[0-9a-f]{8}/)
+  assert.match(lastUrl, /earlierBeforeIndex=5/)
+  assert.deepEqual(detail.orchestratorBrief.earlierEntries, [])
+  const html = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+  assert.match(html, /历史窗口已变化/)
+  assert.match(html, /data-action="retry-orchestrator-earlier"/)
+})
+
+test('#85 FIX1 P2-5 移动端 ResizeObserver 防抖重测并在展开时断连', async () => {
+  const instances: Array<{ cb: () => void; target: unknown; disconnectCount: number }> = []
+  class FakeResizeObserver {
+    cb: () => void
+    target: unknown = null
+    disconnectCount = 0
+    constructor(cb: () => void) {
+      this.cb = cb
+      instances.push(this)
+    }
+    observe(target: unknown) {
+      this.target = target
+    }
+    disconnect() {
+      this.disconnectCount += 1
+    }
+  }
+  const prevRO = (globalThis as { ResizeObserver?: unknown }).ResizeObserver
+  ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = FakeResizeObserver
+  try {
+    const runtime = appRuntime()
+    const { api } = runtime
+    const detail = setup(runtime, { decision: decisionData([decisionItem()]) })
+    api.renderDetailMain({ preserveScroll: false })
+    const bodyEl = runtime.document.getElementById('orchestrator-brief-body')
+    bodyEl.scrollHeight = 100
+    bodyEl.clientHeight = 100
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse(
+        briefPayload({ latestBurst: [{ role: 'assistant', markdown: '长文内容', index: 1 }] }),
+      ),
+    )
+    await api.loadOrchestratorBrief()
+    assert.equal(instances.length, 1)
+    assert.equal(instances[0]!.target, bodyEl)
+    bodyEl.scrollHeight = 520
+    bodyEl.clientHeight = 210
+    instances[0]!.cb()
+    runtime.runPendingTimers()
+    const html = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+    assert.match(html, /orchestrator-brief-fade/)
+    assert.match(html, /展开全文 ▾/)
+    clickAction(runtime, 'toggle-orchestrator-brief')
+    assert.equal(detail.orchestratorBrief.expanded, true)
+    assert.ok(instances[0]!.disconnectCount >= 1)
+  } finally {
+    ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = prevRO
+  }
+})
+
+test('#85 FIX1 P2-5 移动端回退 window resize 并在离开详情时移除监听', async () => {
+  const prevRO = (globalThis as { ResizeObserver?: unknown }).ResizeObserver
+  ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = undefined
+  try {
+    const runtime = appRuntime()
+    const { api } = runtime
+    setup(runtime, { decision: decisionData([decisionItem()]) })
+    api.renderDetailMain({ preserveScroll: false })
+    const bodyEl = runtime.document.getElementById('orchestrator-brief-body')
+    bodyEl.scrollHeight = 100
+    bodyEl.clientHeight = 100
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse(
+        briefPayload({ latestBurst: [{ role: 'assistant', markdown: '长文内容', index: 1 }] }),
+      ),
+    )
+    await api.loadOrchestratorBrief()
+    assert.equal(runtime.windowListeners.resize?.length, 1)
+    bodyEl.scrollHeight = 520
+    bodyEl.clientHeight = 210
+    runtime.windowListeners.resize![0]!({})
+    runtime.runPendingTimers()
+    assert.match(
+      runtime.document.getElementById('orchestrator-brief-zone').innerHTML,
+      /orchestrator-brief-fade/,
+    )
+    api.showBoard()
+    assert.equal(runtime.windowListeners.resize?.length, 0)
+  } finally {
+    ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = prevRO
+  }
+})
+
+
+test('#85 FIX2 P2-5 同溢出状态整页重绘后观察器改绑新节点', async () => {
+  const instances: Array<{ cb: () => void; target: unknown; disconnectCount: number }> = []
+  class FakeResizeObserver {
+    cb: () => void
+    target: unknown = null
+    disconnectCount = 0
+    constructor(cb: () => void) {
+      this.cb = cb
+      instances.push(this)
+    }
+    observe(target: unknown) {
+      this.target = target
+    }
+    disconnect() {
+      this.disconnectCount += 1
+    }
+  }
+  const prevRO = (globalThis as { ResizeObserver?: unknown }).ResizeObserver
+  ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = FakeResizeObserver
+  try {
+    const runtime = appRuntime()
+    const { api } = runtime
+    setup(runtime, { decision: decisionData([decisionItem()]) })
+    api.renderDetailMain({ preserveScroll: false })
+    const oldBody = runtime.document.getElementById('orchestrator-brief-body')
+    oldBody.scrollHeight = 520
+    oldBody.clientHeight = 210
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse(
+        briefPayload({ latestBurst: [{ role: 'assistant', markdown: '长文内容', index: 1 }] }),
+      ),
+    )
+    await api.loadOrchestratorBrief()
+    assert.equal(instances.length, 1)
+    assert.equal(instances[0]!.target, oldBody)
+
+    const newBody = runtime.makeElement('orchestrator-brief-body', {
+      scrollHeight: 520,
+      clientHeight: 210,
+    })
+    runtime.elements.set('orchestrator-brief-body', newBody)
+    api.renderApp()
+    assert.ok(instances[0]!.disconnectCount >= 1, 'old detached body is disconnected')
+    assert.ok(
+      instances.some((instance, index) => index > 0 && instance.target === newBody),
+      'new body is observed after same-overflow full render',
+    )
+  } finally {
+    ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = prevRO
+  }
+})
+
+test('#85 FIX2 P2-5 A→B 移除说明区后观察器立即断开', async () => {
+  const instances: Array<{ cb: () => void; target: unknown; disconnectCount: number }> = []
+  class FakeResizeObserver {
+    cb: () => void
+    target: unknown = null
+    disconnectCount = 0
+    constructor(cb: () => void) {
+      this.cb = cb
+      instances.push(this)
+    }
+    observe(target: unknown) {
+      this.target = target
+    }
+    disconnect() {
+      this.disconnectCount += 1
+    }
+  }
+  const prevRO = (globalThis as { ResizeObserver?: unknown }).ResizeObserver
+  ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = FakeResizeObserver
+  try {
+    const runtime = appRuntime()
+    const { api } = runtime
+    setup(runtime, { decision: decisionData([decisionItem()]) })
+    api.renderDetailMain({ preserveScroll: false })
+    const body = runtime.document.getElementById('orchestrator-brief-body')
+    body.scrollHeight = 520
+    body.clientHeight = 210
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse(
+        briefPayload({ latestBurst: [{ role: 'assistant', markdown: '长文内容', index: 1 }] }),
+      ),
+    )
+    await api.loadOrchestratorBrief()
+    assert.equal(instances.length, 1)
+    const originalGet = runtime.document.getElementById
+    runtime.document.getElementById = (id: string) =>
+      id === 'orchestrator-brief-body' ? null : originalGet(id)
+    api.renderApp()
+    assert.ok(instances[0]!.disconnectCount >= 1)
+  } finally {
+    ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = prevRO
+  }
+})
+
+test('#85 FIX2 P2-7 移动端首批查看更早 200 loadError 保留 hasMore 与历史并可重试', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = setup(runtime, { decision: decisionData([decisionItem()]) })
+  api.renderDetailMain({ preserveScroll: false })
+  runtime.fetchHandlers.push(runtime.jsonResponse(briefPayload({ hasMoreEarlier: true })))
+  await api.loadOrchestratorBrief()
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(
+      briefPayload({
+        loadError: '读取 <bad> 失败',
+        earlierEntries: [],
+        hasMoreEarlier: false,
+      }),
+    ),
+  )
+  clickAction(runtime, 'toggle-orchestrator-earlier')
+  await flush()
+  assert.deepEqual(detail.orchestratorBrief.earlierEntries, [])
+  assert.equal(detail.orchestratorBrief.hasMoreEarlier, true)
+  assert.equal(detail.orchestratorBrief.earlierError, '读取 <bad> 失败')
+  let html = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+  assert.match(html, /读取 &lt;bad&gt; 失败/)
+  assert.doesNotMatch(html, /读取 <bad> 失败/)
+  assert.match(html, /data-action="retry-orchestrator-earlier"/)
+
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(
+      briefPayload({
+        earlierEntries: [{ role: 'assistant', markdown: '首批恢复', index: 24 }],
+        earlierCursor: '24:aaaaaaaa:bbbbbbbb',
+        hasMoreEarlier: false,
+      }),
+    ),
+  )
+  clickAction(runtime, 'retry-orchestrator-earlier')
+  await flush()
+  assert.equal(detail.orchestratorBrief.earlierEntries?.length, 1)
+  const retryUrl = runtime.fetchCalls[runtime.fetchCalls.length - 1]?.url ?? ''
+  assert.doesNotMatch(retryUrl, /earlierBeforeAnchor=/)
+  html = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+  assert.match(html, /首批恢复/)
+  assert.doesNotMatch(html, /读取 &lt;bad&gt; 失败/)
+})
+
+test('#85 FIX2 P2-7 移动端第 2 页 200 loadError 保留第 1 页/游标/hasMore 并按原游标重试', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = setup(runtime, { decision: decisionData([decisionItem()]) })
+  api.renderDetailMain({ preserveScroll: false })
+  runtime.fetchHandlers.push(runtime.jsonResponse(briefPayload({ hasMoreEarlier: true })))
+  await api.loadOrchestratorBrief()
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(
+      briefPayload({
+        earlierEntries: [
+          { role: 'assistant', markdown: '第一批-30', index: 30 },
+          { role: 'assistant', markdown: '第一批-31', index: 31 },
+        ],
+        earlierCursor: '30:11111111:22222222',
+        hasMoreEarlier: true,
+      }),
+    ),
+  )
+  clickAction(runtime, 'toggle-orchestrator-earlier')
+  await flush()
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(
+      briefPayload({
+        loadError: '读取第二页失败',
+        earlierEntries: [],
+        hasMoreEarlier: false,
+      }),
+    ),
+  )
+  clickAction(runtime, 'load-earlier-orchestrator-brief')
+  await flush()
+  assert.deepEqual(detail.orchestratorBrief.earlierEntries?.map((entry: any) => entry.index), [30, 31])
+  assert.equal(detail.orchestratorBrief.earlierCursor, '30:11111111:22222222')
+  assert.equal(detail.orchestratorBrief.hasMoreEarlier, true)
+  assert.match(
+    runtime.document.getElementById('orchestrator-brief-zone').innerHTML,
+    /读取第二页失败/,
+  )
+  assert.match(
+    runtime.document.getElementById('orchestrator-brief-zone').innerHTML,
+    /data-action="retry-orchestrator-earlier"/,
+  )
+
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(
+      briefPayload({
+        earlierEntries: [
+          { role: 'assistant', markdown: '第二批-28', index: 28 },
+          { role: 'assistant', markdown: '第二批-29', index: 29 },
+        ],
+        earlierCursor: '28:33333333:44444444',
+        hasMoreEarlier: false,
+      }),
+    ),
+  )
+  clickAction(runtime, 'retry-orchestrator-earlier')
+  await flush()
+  const contextCalls = runtime.fetchCalls.filter((call) => call.url.includes('needs-you-context'))
+  assert.match(
+    contextCalls[contextCalls.length - 2]?.url ?? '',
+    /earlierBeforeAnchor=30%3A11111111%3A22222222/,
+  )
+  assert.match(
+    contextCalls[contextCalls.length - 1]?.url ?? '',
+    /earlierBeforeAnchor=30%3A11111111%3A22222222/,
+  )
+  assert.deepEqual(
+    detail.orchestratorBrief.earlierEntries?.map((entry: any) => entry.index),
+    [28, 29, 30, 31],
+  )
+  assert.equal(detail.orchestratorBrief.hasMoreEarlier, false)
+})
