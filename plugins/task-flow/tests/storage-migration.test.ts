@@ -1548,3 +1548,186 @@ test('R2 H: v2 startup is ready during legacy residual failure, retries on backo
     await worker.deactivate()
   }
 })
+
+test('R3 P1-4 initial hung meta read times out writes, serves a read-only snapshot and never writes cards late', async () => {
+  let releaseMeta!: () => void
+  const metaGate = new Promise<void>((resolve) => {
+    releaseMeta = resolve
+  })
+  let hitMeta!: () => void
+  const metaBlocked = new Promise<void>((resolve) => {
+    hitMeta = resolve
+  })
+  let blockedOnce = false
+  const events: string[] = []
+  const { worker, host } = await mountRuntime({
+    storage: v2Storage(),
+    deps: { storageWaitTimeoutMs: 40 },
+    hooks: {
+      events,
+      beforeGet: async (key) => {
+        if (!blockedOnce && key === STORAGE_SHARD_KEYS.meta) {
+          blockedOnce = true
+          hitMeta()
+          await metaGate
+        }
+      },
+    },
+  })
+  try {
+    await metaBlocked
+    const snapshot = (await Promise.race([
+      worker.request('taskflow.getSnapshot', {}) as Promise<{ warnings: string[]; todos: unknown[] }>,
+      delay(200).then(() => {
+        throw new Error('getSnapshot hung behind the first read')
+      }),
+    ])) as { warnings: string[]; todos: unknown[] }
+    assert.ok(
+      snapshot.warnings.some((warning) => warning.includes('本地存储')),
+      'read-only warning frame is served immediately',
+    )
+
+    const startedAt = Date.now()
+    const outcome = await Promise.race([
+      (worker.request('taskflow.createTodo', { title: '过期写' }) as Promise<{
+        ok: boolean
+        error?: string
+      }>).then((res) => ({ kind: 'result' as const, res })),
+      delay(300).then(() => ({ kind: 'hang' as const })),
+    ])
+    const elapsed = Date.now() - startedAt
+    assert.notEqual(outcome.kind, 'hang', 'write request rejects promptly on its deadline')
+    assert.ok(elapsed < 250, `write respects the configured 40ms deadline (took ${elapsed}ms)`)
+    if (outcome.kind === 'result') {
+      assert.equal(outcome.res.ok, false)
+      assert.equal(outcome.res.error, 'storage_unavailable')
+    }
+
+    releaseMeta()
+    await waitUntil(async () => {
+      const current = (await worker.request('taskflow.getSnapshot', { refresh: true })) as {
+        todos: { id: string }[]
+      }
+      return current.todos.some((todo) => todo.id === 'v2-todo')
+    }, 'release of the first meta read')
+    await delay(150)
+
+    const storage = host.data().storage as Record<string, unknown>
+    const cards = storage[STORAGE_SHARD_KEYS.cards] as {
+      todos?: { title?: string }[]
+    }
+    assert.equal(
+      (cards.todos ?? []).some((todo) => todo.title === '过期写'),
+      false,
+      'the expired write never runs after recovery',
+    )
+    assert.equal(
+      events.some((event) => event.startsWith('set:')),
+      false,
+      'no late storage.set runs for the expired request',
+    )
+  } finally {
+    releaseMeta()
+    await worker.deactivate()
+  }
+})
+
+test('R3 P2-5 legacy residual cleanup and ordinary shard errors stay independent across recovery order', async () => {
+  const runScenario = async (legacyRecoversFirst: boolean): Promise<void> => {
+    let failLegacy = true
+    let failCards = false
+    const storage = v2Storage('card-v2')
+    storage[STORAGE_SHARD_KEYS.meta] = {
+      schemaVersion: 2,
+      onboardingOpened: true,
+      migratedFromLegacyAt: Date.now() - 5000,
+    }
+    storage[LEGACY_STORAGE_KEY] = {
+      cards: { 'stale-card': { cleanup: { state: 'idle', updatedAt: Date.now() - 60_000 } } },
+      todos: [],
+      bindings: [],
+      decisions: [],
+      discoveredEdges: [],
+    }
+    const { worker } = await mountRuntime({
+      storage,
+      deps: { legacyCleanupBackoffMs: [500, 1000] },
+      hooks: {
+        beforeGet: (key) => {
+          if (failLegacy && key === LEGACY_STORAGE_KEY) throw new Error('/Users/alice/legacy-secret')
+        },
+        beforeSet: (key) => {
+          if (failCards && key === STORAGE_SHARD_KEYS.cards) throw new Error('EACCES cards')
+        },
+      },
+    })
+    const persistWarnings = async (): Promise<string[]> => {
+      const snapshot = (await worker.request('taskflow.getSnapshot', { refresh: true })) as {
+        warnings: string[]
+      }
+      return snapshot.warnings.filter((warning) => warning.includes('本地存储'))
+    }
+    const cardsWarning = 'cards 分片保存未完成'
+    const legacyWarning = 'legacy 分片删除未完成'
+    try {
+      await waitUntil(async () => {
+        const warnings = await persistWarnings()
+        return warnings.some((warning) => warning.includes(legacyWarning))
+      }, 'initial legacy residual warning')
+
+      failCards = true
+      await worker.request('taskflow.createTodo', { title: '写卡失败' })
+      await waitUntil(async () => {
+        const warnings = await persistWarnings()
+        return (
+          warnings.some((warning) => warning.includes(cardsWarning)) &&
+          warnings.some((warning) => warning.includes(legacyWarning))
+        )
+      }, 'both warnings coexist')
+      const both = (await persistWarnings()).join('\n')
+      assert.match(both, /cards 分片保存未完成/)
+      assert.match(both, /legacy 分片删除未完成/)
+
+      if (legacyRecoversFirst) {
+        failLegacy = false
+        await waitUntil(async () => {
+          const warnings = await persistWarnings()
+          return (
+            warnings.some((warning) => warning.includes(cardsWarning)) &&
+            !warnings.some((warning) => warning.includes(legacyWarning))
+          )
+        }, 'legacy recovers while cards error remains')
+        const remaining = (await persistWarnings()).join('\n')
+        assert.match(remaining, /cards 分片保存未完成/)
+        assert.equal(remaining.includes(legacyWarning), false)
+
+        failCards = false
+        await worker.request('taskflow.createTodo', { title: '再次写卡成功' })
+        await waitUntil(async () => (await persistWarnings()).length === 0, 'both errors cleared')
+        assert.equal((await persistWarnings()).length, 0)
+      } else {
+        failCards = false
+        await worker.request('taskflow.createTodo', { title: '单独恢复写卡' })
+        await waitUntil(async () => {
+          const warnings = await persistWarnings()
+          return (
+            warnings.some((warning) => warning.includes(legacyWarning)) &&
+            !warnings.some((warning) => warning.includes(cardsWarning))
+          )
+        }, 'cards recovers while legacy error remains')
+        const remaining = (await persistWarnings()).join('\n')
+        assert.match(remaining, /legacy 分片删除未完成/)
+        assert.equal(remaining.includes(cardsWarning), false)
+
+        failLegacy = false
+        await waitUntil(async () => (await persistWarnings()).length === 0, 'legacy clears last')
+        assert.equal((await persistWarnings()).length, 0)
+      }
+    } finally {
+      await worker.deactivate()
+    }
+  }
+
+  await runScenario(false)
+  await runScenario(true)
+})

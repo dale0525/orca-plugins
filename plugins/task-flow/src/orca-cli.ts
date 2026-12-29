@@ -848,13 +848,14 @@ const SENSITIVE_KEY_NAMES =
   'api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|secret|password|passwd|pass|token|credential(?:s)?|authorization|proxy-authorization|bearer|key|path|路径|密钥|令牌|密码|口令|凭据|凭证|授权|私钥'
 /** Complete authorization headers first, so a generic key:value rule never leaves the token behind. */
 const AUTHORIZATION_HEADER_PATTERN =
-  /\b((?:Proxy-)?Authorization)\s*[:：]\s*(?:(?:Bearer|Basic|Token)\s+)?[^\s,;，；)）\]}"']+/i
+  /\b((?:Proxy-)?Authorization)\s*[:：]\s*(?!(?:\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]|(?:Bearer|Basic|Token)\s+\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]))(?:(?:Bearer|Basic|Token)\s+)?(?:"[^"\\\r\n]*"|'[^'\\\r\n]*'|[^\s,;，；)）\]}"']+)/i
 const AUTHORIZATION_HEADER_GLOBAL =
-  /\b((?:Proxy-)?Authorization)\s*[:：]\s*(?:(?:Bearer|Basic|Token)\s+)?[^\s,;，；)）\]}"']+/gi
-const SENSITIVE_JSON_KEY_VALUE_SOURCE = `(["'](?:${SENSITIVE_KEY_NAMES})["']\\s*[:：]\\s*)("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、)）\\]}]+)`
+  /\b((?:Proxy-)?Authorization)\s*[:：]\s*(?!(?:\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]|(?:Bearer|Basic|Token)\s+\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]))(?:(?:Bearer|Basic|Token)\s+)?(?:"[^"\\\r\n]*"|'[^'\\\r\n]*'|[^\s,;，；)）\]}"']+)/gi
+const PLACEHOLDER_GUARD_SOURCE = `(?!\\[(?:已脱敏|路径已脱敏|凭据已脱敏)\\])`
+const SENSITIVE_JSON_KEY_VALUE_SOURCE = `(["'](?:${SENSITIVE_KEY_NAMES})["']\\s*[:：]\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、)）\\]}]+)`
 const SENSITIVE_JSON_KEY_VALUE_PATTERN = new RegExp(SENSITIVE_JSON_KEY_VALUE_SOURCE, 'i')
 const SENSITIVE_JSON_KEY_VALUE_GLOBAL = new RegExp(SENSITIVE_JSON_KEY_VALUE_SOURCE, 'gi')
-const SENSITIVE_KEY_VALUE_SOURCE = `(^|[\\s,;，；、|"'\`(\\[（{:=：])((?:${SENSITIVE_KEY_NAMES})\\s*(?:=|:|：)\\s*)("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、)）\\]}"']+)`
+const SENSITIVE_KEY_VALUE_SOURCE = `(^|[\\s,;，；、|"'\`(\\[（{:=：\\u4e00-\\u9fff])((?:${SENSITIVE_KEY_NAMES})\\s*(?:=|:|：)\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、)）\\]}"']+)`
 const SENSITIVE_KEY_VALUE_PATTERN = new RegExp(SENSITIVE_KEY_VALUE_SOURCE, 'i')
 const SENSITIVE_KEY_VALUE_GLOBAL = new RegExp(SENSITIVE_KEY_VALUE_SOURCE, 'gi')
 const CREDENTIAL_TOKEN_PATTERN = /\b(?:sk|ghp|gho|ghs|ghu|glpat|xox[baprs])[-_][A-Za-z0-9_-]{8,}\b/i
@@ -864,13 +865,14 @@ const BEARER_TOKEN_GLOBAL = /\bBearer\s+[A-Za-z0-9._~+\/=-]{4,}/gi
 const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/i
 const JWT_GLOBAL = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/gi
 /**
- * Absolute POSIX paths (at least two ASCII-ish segments), `~/…` and Windows drive paths, only at
- * an explicit boundary or after a Chinese path label. A bare slash between Chinese words such as
- * `开发/测试/上线` is prose, never a path.
+ * Absolute paths at an explicit boundary or after a Chinese path label. Segments accept full
+ * Unicode names and stop at whitespace, quotes and Chinese/English punctuation. A bare slash between
+ * Chinese words such as `开发/测试/上线` is prose, never a path.
  */
-const SENSITIVE_PATH_SOURCE = `(^|[\\s"'\`(\\[=,，;；、|（{：。？！【】「」]|(?:路径|文件|目录|文件夹|位置)(?:为|是|\\s*[:：=]\\s*))((?:\\/[A-Za-z0-9._~@%+\\-]+){2,}|~\\/[A-Za-z0-9._~@%+\\-]+(?:\\/[A-Za-z0-9._~@%+\\-]+)*|[A-Za-z]:[\\\\/][A-Za-z0-9._~@%+\\-]+(?:[\\\\/][A-Za-z0-9._~@%+\\-]+)*)`
-const SENSITIVE_PATH_PATTERN = new RegExp(SENSITIVE_PATH_SOURCE, 'i')
-const SENSITIVE_PATH_GLOBAL = new RegExp(SENSITIVE_PATH_SOURCE, 'gi')
+const SENSITIVE_PATH_PATTERN =
+  /(^|[\s"'`(\[=:,，;；、|（{：。？！【】「」]|(?:路径|文件|目录|文件夹|位置)(?:为|是|\s*[:：=]\s*))(\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+(?:\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+)+|~\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+(?:\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+)*|[A-Za-z]:[\\/][^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+(?:[\\/][^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+)*)/i
+const SENSITIVE_PATH_GLOBAL =
+  /(^|[\s"'`(\[=:,，;；、|（{：。？！【】「」]|(?:路径|文件|目录|文件夹|位置)(?:为|是|\s*[:：=]\s*))(\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+(?:\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+)+|~\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+(?:\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+)*|[A-Za-z]:[\\/][^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+(?:[\\/][^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+)*)/gi
 
 /** True when a string carries a credential field, token, or local path — never shown raw to a person. */
 export function containsSensitiveText(text: string): boolean {

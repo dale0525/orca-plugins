@@ -135,7 +135,7 @@ test('#70 board-note renders filter, persistence warning and degradation hints t
   const persist =
     '部分状态暂未写入本地存储（已保留内存状态，正在自动重试）：decisions 分片保存未完成（quota） <tag attr="x"> & \'single\''
   const degrade = '当前 Orca 版本不支持自动关闭会话，已回退为手动收尾提示 <def> "D"'
-  const cards = [{ id: 'a' }]
+  const cards = [{ cardId: 'a', title: '卡片 A' }]
   const noneMatch = () => false
   const allHints = renderBoardNote(cards, [persist, degrade], true, noneMatch)
   assert.equal(allHints.hidden, false)
@@ -162,6 +162,8 @@ test('#70 board-note renders filter, persistence warning and degradation hints t
   assert.match(degradationOnly.html, /不支持自动关闭会话/)
   assert.equal(degradationOnly.html.includes('本地存储'), false)
 
+  const matchedById = renderBoardNote(cards, [], true, (card) => card.cardId === 'a')
+  assert.equal(matchedById.hidden, true, 'a real cardId filter match shows no empty hint')
   const recovered = renderBoardNote(cards, [degrade], true, noneMatch)
   assert.equal(recovered.hidden, false)
   assert.equal(recovered.warningTone, false)

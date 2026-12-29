@@ -2793,6 +2793,55 @@ test('#70 sensitive helper redacts = fields, Chinese punctuation, paths and plai
   assert.match(pathOut, /按开发\/测试\/上线顺序执行。/)
 })
 
+test('R3 P1-2/P2-6 Chinese-adjacent credentials, quoted auth, full Unicode paths and idempotent redaction', () => {
+  const tokenSecret = 'SYN_TOKEN_CASE'
+  const passSecret = 'SYN_PASS_CASE'
+  const authSecret = 'SYN_AUTH_CASE'
+  const prose = '按开发/测试/上线顺序执行，不得跳过测试。'
+  const input = `请用token="${tokenSecret}" 配置password='${passSecret}' Authorization: Bearer "${authSecret}" 文件=/tmp/配置.json 路径为/Users/foo/项目/配置.json ${prose}`
+  assert.equal(containsSensitiveText(input), true)
+  const once = redactSensitiveText(input)
+  for (const secret of [tokenSecret, passSecret, authSecret]) {
+    assert.equal(once.includes(secret), false, `raw value ${secret} must be gone`)
+  }
+  assert.equal(once.includes('配置.json'), false, 'full Unicode filename must be consumed')
+  assert.equal(once.includes('/tmp/配置'), false)
+  assert.equal(once.includes('/Users/foo'), false)
+  assert.equal(once.includes('"SYN_AUTH_CASE"'), false)
+  assert.match(once, /请用token=\[已脱敏\]/)
+  assert.match(once, /配置password=\[已脱敏\]/)
+  assert.match(once, /Authorization: \[已脱敏\]/)
+  assert.match(once, /文件=\[路径已脱敏\]/)
+  assert.match(once, /路径为\[路径已脱敏\]/)
+  assert.ok(once.includes(prose), 'Chinese slash enumeration stays intact')
+  const twice = redactSensitiveText(once)
+  const thrice = redactSensitiveText(twice)
+  assert.equal(twice, once, 'second redaction is identical (no extra right bracket)')
+  assert.equal(thrice, once, 'third redaction is identical')
+  assert.equal(containsSensitiveText(once), false)
+  assert.equal(containsSensitiveText(twice), false)
+
+  const samples = [
+    `Authorization: Bearer ${tokenSecret}`,
+    `Authorization: Bearer "${tokenSecret}"`,
+    `Authorization: Bearer '${tokenSecret}'`,
+    `proxy-authorization: Basic "${tokenSecret}"`,
+    `token=${tokenSecret}`,
+    `token="${tokenSecret}"`,
+    `请用token='${tokenSecret}'`,
+    JSON.stringify({ token: tokenSecret, password: passSecret }),
+    `文件=/tmp/配置.json ${prose}`,
+    `路径：/Users/foo/项目/配置.json ${prose}`,
+    'Bearer syntheticTokenValue',
+  ]
+  for (const sample of samples) {
+    const redacted = redactSensitiveText(sample)
+    assert.equal(redactSensitiveText(redacted), redacted, `redaction idempotent for ${sample}`)
+    assert.equal(redactSensitiveText(redactSensitiveText(redacted)), redacted)
+    assert.equal(redacted.includes(']]'), false, `no accumulated brackets for ${sample}`)
+  }
+})
+
 test('#70 botChatsChecked distinguishes a failed query from a genuinely empty chat list', async () => {
   const failed = createOrcaCli({
     execFile: fakeExec(() => fail('boom')).execFile,

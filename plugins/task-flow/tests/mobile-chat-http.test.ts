@@ -40,6 +40,7 @@ type ChatState = {
   sendGate: { promise: Promise<void>; hit: () => void } | null
   sendGateHit: (() => void) | null
   sendResult: { ok: boolean; requestId?: string | null; delivery?: string | null; error?: string }
+  botChatsFail?: boolean
 }
 
 const NOW = Date.now()
@@ -118,6 +119,7 @@ function fakeCli(target: ChatState): OrcaCli {
       return []
     },
     async botChats(botId: string) {
+      if (target.botChatsFail) throw new Error('synthetic chats query failure')
       return clone(target.chatsByBot[botId] ?? [])
     },
     async closeChats() {
@@ -346,6 +348,8 @@ async function mountChatRuntime(options: {
   avatarDataUrl?: RuntimeDeps['avatarDataUrl']
   prepareState?: (target: ChatState) => void
   now?: () => number
+  storageReadFailure?: () => boolean
+  storageWaitTimeoutMs?: number
 } = {}): Promise<{
   worker: TestWorker
   runtime: () => WorkerRuntime | null
@@ -380,7 +384,33 @@ async function mountChatRuntime(options: {
   let runtime: WorkerRuntime | null = null
   const module = {
     default: (orca: OrcaWorkerApi) => {
-      runtime = createWorkerRuntime(orca, {
+      const runtimeOrca = options.storageReadFailure
+        ? (new Proxy({} as OrcaWorkerApi, {
+            get(_target, property) {
+              if (property === 'storage') {
+                const base = orca.storage
+                return {
+                  get: async (key: string) => {
+                    if (options.storageReadFailure?.()) {
+                      throw Object.assign(new Error('synthetic storage read timeout'), {
+                        code: 'ETIMEDOUT',
+                      })
+                    }
+                    return await base.get(key)
+                  },
+                  set: async (key: string, value: unknown) => await base.set(key, value as never),
+                  delete: async (key: string) => await base.delete(key),
+                  keys: () => base.keys(),
+                  onDidChange: (handler: (change: { key: string }) => void) =>
+                    base.onDidChange(handler),
+                }
+              }
+              const value = Reflect.get(orca, property)
+              return typeof value === 'function' ? value.bind(orca) : value
+            },
+          }) as OrcaWorkerApi)
+        : orca
+      runtime = createWorkerRuntime(runtimeOrca, {
         cli: fakeCli(target),
         now: options.now ?? (() => Date.now()),
         profileStateDbPath: null,
@@ -392,6 +422,9 @@ async function mountChatRuntime(options: {
         } as never,
         mobileHostname: 'test-mac',
         mobileLogger: () => undefined,
+        ...(options.storageWaitTimeoutMs !== undefined
+          ? { storageWaitTimeoutMs: options.storageWaitTimeoutMs }
+          : {}),
         ...(options.workerRead ? { workerRead: options.workerRead } : {}),
         ...(options.workerReadExecFile ? { workerReadExecFile: options.workerReadExecFile } : {}),
         ...(options.avatarDataUrl ? { avatarDataUrl: options.avatarDataUrl } : {}),
@@ -4278,6 +4311,61 @@ test('#62 R3 legacy single rejects a closed decisionId and a cross-wired dual ta
     assert.equal(cross.status, 409)
     assert.equal((cross.json() as { error: string }).error, 'decision_mismatch')
     assert.equal(target.agentSends.length, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R3 P1-3 cold-start /send resolves ownership read-only and returns 503 for orchestrated sessions while storage is unavailable', async () => {
+  let failRead = true
+  const { worker, target, port } = await mountChatRuntime({
+    storageReadFailure: () => failRead,
+    storageWaitTimeoutMs: 60,
+  })
+  try {
+    const snapshot = (await worker.request('taskflow.getSnapshot', {})) as Snapshot
+    assert.ok(
+      snapshot.warnings.some((warning) => warning.includes('本地存储')),
+      'cold-start snapshot carries the storage warning instead of hanging',
+    )
+
+    const root = await postJson(port, '/api/chat/chat-root/send', { text: '等存储恢复再发' })
+    assert.equal(root.status, 503)
+    assert.equal((root.json() as { error: string }).error, 'storage_unavailable')
+    assert.equal(target.agentSends.length, 0, 'orchestrated send never bypasses storage')
+
+    const pm = await postJson(port, '/api/chat/chat-pm/send', { text: '普通下游消息' })
+    assert.equal(pm.status, 200)
+    assert.equal(target.agentSends.at(-1)?.chatId, 'chat-pm')
+    assert.equal(target.agentSends.at(-1)?.text, '普通下游消息', 'confirmed plain chat sends without waiting')
+
+    const missing = await postJson(port, '/api/chat/chat-missing/send', { text: '在吗' })
+    assert.equal(missing.status, 404)
+    assert.equal((missing.json() as { error: string }).error, 'chat_not_found')
+
+    target.botChatsFail = true
+    const failedQuery = await postJson(port, '/api/chat/chat-missing/send', { text: '查询失败也不能误报404' })
+    assert.equal(failedQuery.status, 503)
+    assert.equal((failedQuery.json() as { error: string }).error, 'storage_unavailable')
+    const failedOrchestrator = await postJson(port, '/api/chat/chat-root/send', { text: '查询失败' })
+    assert.equal(failedOrchestrator.status, 503)
+    assert.equal((failedOrchestrator.json() as { error: string }).error, 'storage_unavailable')
+    target.botChatsFail = false
+
+    target.chatsByBot['bot-orch']![0]!.closed = true
+    const closed = await postJson(port, '/api/chat/chat-root/send', { text: '已关闭' })
+    assert.equal(closed.status, 409)
+    assert.equal((closed.json() as { error: string }).error, 'chat_closed')
+    target.chatsByBot['bot-orch']![0]!.closed = false
+
+    failRead = false
+    await waitUntil(async () => {
+      const current = (await worker.request('taskflow.getSnapshot', {})) as Snapshot
+      return current.warnings.every((warning) => !warning.includes('本地存储'))
+    }, 'storage recovers')
+    const recovered = await postJson(port, '/api/chat/chat-root/send', { text: '恢复后发送' })
+    assert.equal(recovered.status, 200)
+    assert.equal(target.agentSends.at(-1)?.chatId, 'chat-root')
   } finally {
     await worker.deactivate()
   }

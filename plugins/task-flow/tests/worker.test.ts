@@ -8996,6 +8996,190 @@ test('R2 G: malformed chats rows fail closed and dismiss never falls back to a n
   }
 })
 
+test('R3 P1-1 distinct sensitive requests stay distinct, true duplicates dedupe and colliding option labels are rejected', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.handoffReceipt = { message: '', messageId: 'msg-r3-p11' }
+  const { worker, runtime } = await mount(target, { mcpPort: 0 })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(runtime)
+    const base = {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      options: [{ label: '删除' }, { label: '取消' }],
+      recommended: '删除',
+      sourceBot: 'PM',
+    }
+    const first = await mcpCall(url, 'taskflow_request_decision', {
+      ...base,
+      ask: '是否删除 /tmp/one.db？',
+    })
+    assert.equal(first.result.ok, true)
+    const firstId = first.result.decisionId as string
+    assert.ok(firstId)
+    const handoffsAfterFirst = target.handoffs.length
+    assert.equal(
+      target.handoffs.at(-1)?.body.includes('/tmp/one.db'),
+      false,
+      'request notification redacts the path',
+    )
+
+    const second = await mcpCall(url, 'taskflow_request_decision', {
+      ...base,
+      ask: '是否删除 /tmp/two.db？',
+    })
+    assert.equal(second.result.ok, true)
+    const secondId = second.result.decisionId as string
+    assert.ok(secondId)
+    assert.notEqual(secondId, firstId, 'two different path requests are not merged')
+    assert.notEqual(second.result.idempotent, true, 'second request is not marked idempotent')
+    assert.equal(target.handoffs.length, handoffsAfterFirst + 1, 'second request sends its own notification')
+
+    const duplicate = await mcpCall(url, 'taskflow_request_decision', {
+      ...base,
+      ask: '是否删除 /tmp/two.db？',
+    })
+    assert.equal(duplicate.result.ok, true)
+    assert.equal(duplicate.result.decisionId, secondId)
+    assert.equal(duplicate.result.idempotent, true)
+    assert.equal(target.handoffs.length, handoffsAfterFirst + 1, 'true duplicate sends no extra notification')
+
+    const persisted = persistedState(worker) as {
+      decisions?: { decisionId: string; ask: string; requestFingerprint?: string }[]
+    }
+    const rows = persisted.decisions ?? []
+    assert.equal(rows.length, 2)
+    const firstRow = rows.find((row) => row.decisionId === firstId)
+    const secondRow = rows.find((row) => row.decisionId === secondId)
+    assert.match(firstRow?.requestFingerprint ?? '', /^[0-9a-f]{64}$/)
+    assert.match(secondRow?.requestFingerprint ?? '', /^[0-9a-f]{64}$/)
+    assert.notEqual(firstRow?.requestFingerprint, secondRow?.requestFingerprint)
+    for (const row of [firstRow, secondRow]) {
+      assert.equal(row?.ask.includes('/tmp/'), false)
+      assert.ok(row?.ask.includes('是否删除'))
+      assert.equal((row?.requestFingerprint ?? '').includes('/tmp'), false)
+    }
+
+    const handoffsBeforeCollision = target.handoffs.length
+    const collision = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '选择要删除的临时文件？',
+      options: [{ label: '/tmp/one.db' }, { label: '/tmp/two.db' }],
+      recommended: '/tmp/one.db',
+      sourceBot: 'PM',
+    })
+    assert.equal(collision.result.ok, false)
+    assert.match(String(collision.result.error), /脱敏后 label 重复/)
+    assert.match(String(collision.result.error), /别名|短标签/)
+    assert.equal(target.handoffs.length, handoffsBeforeCollision, 'collision creates no notification')
+    const afterCollision = persistedState(worker) as { decisions?: { decisionId: string }[] }
+    assert.equal(afterCollision.decisions?.length, 2, 'collision creates no decision')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R3 P1-2 final notification bodies and re-mounted audit reasons expose no Chinese-adjacent credentials or Unicode paths', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.handoffReceipt = { message: '', messageId: 'msg-r3-p12' }
+  const first = await mount(target, { mcpPort: 0 })
+  const tokenSecret = 'SYN_TOKEN_ASK'
+  const authSecret = 'SYN_AUTH_CTX'
+  const reasonToken = 'SYN_TOKEN_REASON'
+  const reasonAuth = 'SYN_AUTH_REASON'
+  const filePath = '/tmp/配置.json'
+  const userPath = '/Users/foo/项目/配置.json'
+  const prose = '按开发/测试/上线顺序执行，不得跳过测试。'
+  let decisionId = ''
+  let persistedStorage: Record<string, unknown> = {}
+  let dismissBody = ''
+  try {
+    await settle(first.worker)
+    await first.worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(first.runtime)
+    const requested = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: `${prose} 请用token="${tokenSecret}"`,
+      options: [{ label: '好' }],
+      context: `Authorization: Bearer "${authSecret}" 文件=${filePath}`,
+      sourceBot: 'PM',
+    })
+    assert.equal(requested.result.ok, true)
+    decisionId = requested.result.decisionId as string
+    const requestHandoff = target.handoffs.at(-1)!
+    for (const text of [requestHandoff.subject, requestHandoff.body]) {
+      assert.equal(text.includes(tokenSecret), false)
+      assert.equal(text.includes(authSecret), false)
+      assert.equal(text.includes('配置.json'), false)
+      assert.equal(text.includes('/tmp/'), false)
+      assert.ok(text.includes(prose), 'Chinese slash prose survives in request notification')
+      assert.match(text, /已脱敏/)
+    }
+
+    const dismissed = await mcpCall(url, 'taskflow_dismiss_decision', {
+      decisionId,
+      reason: `请用token="${reasonToken}" Authorization: Bearer "${reasonAuth}" 文件=${filePath} 路径为${userPath} ${prose}`,
+      sessionId: 'chat-root',
+    })
+    assert.equal(dismissed.result.ok, true)
+    const dismissHandoff = target.handoffs.at(-1)!
+    dismissBody = dismissHandoff.body
+    for (const text of [dismissHandoff.subject, dismissHandoff.body]) {
+      for (const raw of [tokenSecret, authSecret, reasonToken, reasonAuth, '配置.json', '/Users/foo', '/tmp/']) {
+        assert.equal(text.includes(raw), false, `dismiss notification leaks ${raw}`)
+      }
+      assert.ok(text.includes(prose))
+      assert.match(text, /已脱敏/)
+    }
+    assert.match(dismissHandoff.body, /原因含敏感信息，已脱敏/)
+    const saved = (
+      persistedState(first.worker) as {
+        decisions?: { decisionId: string; ask?: string; context?: string; dismissReason?: string }[]
+      }
+    ).decisions?.find((row) => row.decisionId === decisionId)
+    assert.ok(saved?.ask?.includes(prose))
+    assert.equal(saved?.ask?.includes(tokenSecret), false)
+    assert.equal(saved?.context?.includes(authSecret), false)
+    assert.equal(saved?.context?.includes('配置.json'), false)
+    assert.equal(saved?.dismissReason, '原因含敏感信息，已脱敏')
+    persistedStorage = JSON.parse(
+      JSON.stringify(first.worker.host.data().storage),
+    ) as Record<string, unknown>
+  } finally {
+    await first.worker.deactivate()
+  }
+
+  const target2 = state()
+  keepRootOpen(target2)
+  settleDownstreamWorker(target2)
+  target2.handoffReceipt = { message: '', messageId: 'msg-r3-p12-remount' }
+  const host2 = mockHost({
+    settings: { orchestratorBot: 'Orch' },
+    storage: persistedStorage as never,
+  })
+  const second = await mount(target2, { mcpPort: 0, host: host2 })
+  try {
+    await settle(second.worker)
+    await second.worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const remounted = (
+      persistedState(second.worker) as {
+        decisions?: { decisionId: string; dismissReason?: string }[]
+      }
+    ).decisions?.find((row) => row.decisionId === decisionId)
+    assert.equal(remounted?.dismissReason, '原因含敏感信息，已脱敏')
+    assert.equal(dismissBody.includes(reasonToken), false)
+  } finally {
+    await second.worker.deactivate()
+  }
+})
+
 test('v0.15.0 a dismissed decision survives a fresh runtime mount, stays idempotent and rejects answer', async () => {
   const target = state()
   keepRootOpen(target)

@@ -1003,7 +1003,7 @@ function renderNote(): void {
     snapshot?.cards ?? [],
     snapshot?.warnings ?? [],
     anyFilterActive(),
-    matches as (card: never) => boolean,
+    matches,
   )
   noteBar.classList.toggle('tf-hidden', view.hidden)
   noteBar.classList.toggle('tf-board-note--warning', view.warningTone)

@@ -3,6 +3,7 @@
 // worker API, so the whole runtime can be mounted in a test with a fake CLI.
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { IncomingMessage } from 'node:http'
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import {
   hostname as osHostname,
@@ -687,6 +688,10 @@ export function sanitizeDecisions(raw: unknown): StoredDecision[] {
     const context = typeof record.context === 'string' ? record.context.trim().slice(0, 1000) : ''
     const answer = typeof record.answer === 'string' ? record.answer.trim().slice(0, 1000) : ''
     const routedToChatId = typeof record.routedToChatId === 'string' ? record.routedToChatId.trim().slice(0, 128) : ''
+    const requestFingerprint =
+      typeof record.requestFingerprint === 'string' && /^[0-9a-f]{64}$/i.test(record.requestFingerprint)
+        ? record.requestFingerprint.toLowerCase()
+        : ''
     const status =
       record.status === 'resolved' ? 'resolved' : record.status === 'dismissed' ? 'dismissed' : 'open'
     const stamp = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) ? value : 0)
@@ -705,6 +710,7 @@ export function sanitizeDecisions(raw: unknown): StoredDecision[] {
       ...(record.multi === true ? { multi: true } : {}),
       ...(context ? { context } : {}),
       status,
+      ...(requestFingerprint ? { requestFingerprint } : {}),
       ...(answer ? { answer } : {}),
       ...(routedToChatId ? { routedToChatId } : {}),
       createdAt: stamp(record.createdAt),
@@ -4971,6 +4977,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const migrationPendingShards = new Set<StorageShard>()
   const pendingRetryShards = new Set<StorageShard>()
   let lastPersistError: string | null = null
+  let lastLegacyCleanupError: string | null = null
   /**
    * Storage reads must finish successfully before any write is allowed. `loadPromise` is the one
    * initialization promise shared by panel writes, event refreshes and persist; waiters are bounded
@@ -4995,13 +5002,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       storageReady = true
       storageEpoch += 1
     }
-    settleStorageReadyWaiters('ready')
+    if (loadPromiseResolved) settleStorageReadyWaiters('ready')
   }
   const waitForStorageReady = async (
     timeoutMs: number = storageWaitTimeoutMs,
   ): Promise<{ ok: true } | { ok: false; error: 'disposed' | 'storage_unavailable' }> => {
     if (disposed) return { ok: false, error: 'disposed' }
-    if (storageReady) return { ok: true }
+    if (storageReady && loadPromiseResolved) return { ok: true }
     return await new Promise((resolve) => {
       let settled = false
       let timer: ReturnType<typeof setTimeout> | null = null
@@ -5455,8 +5462,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           !failedInRun &&
           pendingRetryShards.size === 0 &&
           !legacyMigrationPending &&
-          !pendingLegacyDelete &&
-          !(legacyResidualPending && lastPersistError?.startsWith('legacy '))
+          !pendingLegacyDelete
         ) {
           lastPersistError = null
         }
@@ -6739,10 +6745,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   /** Snapshot warnings, always carrying the one stable degradation hint when closeChats is absent. */
   const snapshotWarnings = (): string[] => {
     const list = [...warnings]
-    const persistDetail =
-      lastPersistError ?? (!storageReady ? '分片读取未完成（storage_unavailable）' : null)
-    if (persistDetail) {
-      const persistWarning = `${PERSIST_WARNING_PREFIX}：${persistDetail}`
+    const persistDetails: string[] = []
+    if (lastPersistError) persistDetails.push(lastPersistError)
+    if (lastLegacyCleanupError) persistDetails.push(lastLegacyCleanupError)
+    if (!storageReady && !lastPersistError) {
+      persistDetails.push('分片读取未完成（storage_unavailable）')
+    }
+    for (const detail of persistDetails) {
+      const persistWarning = `${PERSIST_WARNING_PREFIX}：${detail}`
       if (!list.includes(persistWarning)) list.push(persistWarning)
     }
     if (getCli().closeChatsSupported?.() === false && !list.includes(CLOSE_UNSUPPORTED_WARNING)) {
@@ -7725,12 +7735,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // they can never publish an empty board before storage has been read (or migrated). Once the
     // initial load has settled, keep refresh synchronous up to `inFlight` assignment so a queued fresh
     // run starts in the same turn (the existing queue contract relies on that).
-    if (!loadPromiseResolved) {
-      if (!(await awaitLoadReady())) return lastSnapshot
-    } else if (disposed) {
-      return lastSnapshot
-    }
-    if (!storageReady) return storageUnavailableSnapshot()
+    if (disposed) return lastSnapshot
+    if (!storageReady || !loadPromiseResolved) return storageUnavailableSnapshot()
     const refreshEpoch = storageEpoch
     const watchdogScan = options?.watchdogScan === true
     // A manual/fresh refresh (and an explicit user write / watchdog scan) must never wait on the
@@ -7904,7 +7910,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (disposed) return
     if (!probe.ok) {
       const category = storageErrorCategory(probe.error)
-      lastPersistError = `legacy 分片删除未完成（${category}）`
+      lastLegacyCleanupError = `legacy 分片删除未完成（${category}）`
       orca.log(`task-flow: 旧版单一存储键残留检查未完成（${category}），将退避重试`)
       scheduleLegacyResidualCleanup()
       notifyStorageWarningChanged()
@@ -7915,7 +7921,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       if (disposed) return
       if (!deleted.ok) {
         const category = storageErrorCategory(deleted.error)
-        lastPersistError = `legacy 分片删除未完成（${category}）`
+        lastLegacyCleanupError = `legacy 分片删除未完成（${category}）`
         orca.log(`task-flow: 旧版单一存储键删除未完成（${category}），将退避重试`)
         scheduleLegacyResidualCleanup()
         notifyStorageWarningChanged()
@@ -7924,7 +7930,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
     legacyResidualPending = false
     legacyResidualAttempt = 0
-    if (lastPersistError?.startsWith('legacy ')) lastPersistError = null
+    lastLegacyCleanupError = null
     notifyStorageWarningChanged()
   }
 
@@ -8004,6 +8010,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         legacyResidualAttempt = 0
         lastPersistedWatchdogJson = JSON.stringify(stored.watchdog)
         lastPersistError = null
+        lastLegacyCleanupError = null
         markStorageReady()
         if (metaMigratedAt !== undefined) {
           legacyResidualPending = true
@@ -8052,6 +8059,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         for (const shard of DATA_SHARDS) migrationPendingShards.add(shard)
         pendingRetryShards.clear()
         lastPersistError = null
+        lastLegacyCleanupError = null
         markStorageReady()
         await persist(DATA_SHARDS, { bypassLoadGate: true })
         return !disposed
@@ -8067,6 +8075,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       migrationPendingShards.clear()
       pendingRetryShards.clear()
       lastPersistError = null
+      lastLegacyCleanupError = null
       lastPersistedWatchdogJson = JSON.stringify(stored.watchdog)
       markStorageReady()
       return !disposed
@@ -8627,8 +8636,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         message: error === 'disposed' ? '插件已停止，操作已取消' : '本地存储尚未就绪，请稍后重试',
       }) as T
     const guarded = async (): Promise<T> => {
-      if (!(await awaitLoadReady())) return unavailable('disposed')
-      const ready = await waitForStorageReady()
+      const ready = await waitForStorageReady(storageWaitTimeoutMs)
       if (!ready.ok) return unavailable(ready.error)
       if (disposed) return unavailable('disposed')
       return fn()
@@ -8691,6 +8699,25 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
     return null
   }
+
+  /** Stable non-plaintext request identity: differs on original fields even when redaction collides. */
+  const decisionRequestFingerprint = (
+    input: Pick<RequestDecisionInput, 'ask' | 'options' | 'recommended' | 'multi' | 'context'>,
+  ): string =>
+    createHash('sha256')
+      .update(
+        JSON.stringify({
+          ask: String(input.ask ?? '').trim(),
+          options: (input.options ?? []).map((option) => [
+            String(option.label ?? '').trim(),
+            String(option.detail ?? '').trim(),
+          ]),
+          recommended: String(input.recommended ?? '').trim(),
+          multi: input.multi === true,
+          context: String(input.context ?? '').trim(),
+        }),
+      )
+      .digest('hex')
 
   const mcpTools: TaskFlowMcpTools = {
     async dispatch(input: DispatchInput): Promise<ToolResult> {
@@ -8918,8 +8945,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         }))
         const safeRecommended = input.recommended ? redactSensitiveText(input.recommended) : undefined
         const safeContext = input.context ? redactSensitiveText(input.context) : undefined
-        const optionKey = (options: readonly DecisionOption[]): string =>
-          options.map((option) => `${option.label}\u0000${option.detail ?? ''}`).join('\u0001')
+        const seenSafeLabels = new Set<string>()
+        for (const option of safeOptions) {
+          if (seenSafeLabels.has(option.label)) {
+            return {
+              ok: false,
+              error: `options 脱敏后 label 重复（${option.label}），请改用不敏感别名/短标签区分选项`,
+            }
+          }
+          seenSafeLabels.add(option.label)
+        }
+        const requestFingerprint = decisionRequestFingerprint(input)
         const normalizedSession = normalizeSessionId(input.sessionId) ?? input.sessionId.toLowerCase()
         const normalizedChat = normalizeSessionId(input.chatId) ?? input.chatId.toLowerCase()
         const existing = stored.decisions.find(
@@ -8927,11 +8963,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             decision.status === 'open' &&
             (normalizeSessionId(decision.sessionId) ?? decision.sessionId.toLowerCase()) === normalizedSession &&
             (normalizeSessionId(decision.targetChatId) ?? decision.targetChatId.toLowerCase()) === normalizedChat &&
-            decision.ask === safeAsk &&
-            optionKey(decision.options) === optionKey(safeOptions) &&
-            (decision.recommended ?? '') === (safeRecommended ?? '') &&
-            Boolean(decision.multi) === Boolean(input.multi) &&
-            (decision.context ?? '') === (safeContext ?? ''),
+            decision.requestFingerprint === requestFingerprint,
         )
         if (existing) {
           return {
@@ -8958,6 +8990,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           ...(input.multi ? { multi: true } : {}),
           ...(safeContext ? { context: safeContext } : {}),
           status: 'open',
+          requestFingerprint,
           createdAt: stamp,
           updatedAt: stamp,
         }
@@ -9074,16 +9107,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
     async listDecisions(input: ListDecisionsInput): Promise<ToolResult> {
       if (disposed) return { ok: false, error: 'disposed', message: '插件已停止，操作已取消' }
-      if (!storageReady) {
-        if (loadPromiseResolved) {
-          return {
-            ok: false,
-            error: 'storage_unavailable',
-            retryable: true,
-            message: '本地存储尚未就绪，请稍后重试',
-          }
-        }
-        const ready = await waitForStorageReady(READ_STORAGE_WAIT_TIMEOUT_MS)
+      if (!storageReady || !loadPromiseResolved) {
+        const ready = await waitForStorageReady(
+          Math.min(storageWaitTimeoutMs, READ_STORAGE_WAIT_TIMEOUT_MS),
+        )
         if (!ready.ok || !storageReady) {
           return {
             ok: false,
@@ -10093,11 +10120,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const requestHandlers = new Map<string, (input: unknown, context: unknown) => unknown>()
   const handle = (name: string, handler: (input: never, context: never) => unknown): void => {
     const wrapped = async (input: unknown, context: unknown): Promise<unknown> => {
-      if (!(await awaitLoadReady())) {
-        return { ok: false, error: 'disposed', message: '插件已停止，操作已取消' }
-      }
+      if (disposed) return { ok: false, error: 'disposed', message: '插件已停止，操作已取消' }
       if (!READ_ONLY_HANDLERS.has(name)) {
-        const ready = await waitForStorageReady()
+        const ready = await waitForStorageReady(storageWaitTimeoutMs)
         if (!ready.ok) {
           return {
             ok: false,
@@ -10239,6 +10264,78 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return { snapshot, info }
   }
 
+  /**
+   * Restricted read-only chat lookup used while storage is unavailable: asks the CLI directly for
+   * chat ownership/closed state without starting a full scan, mutating caches or writing storage.
+   */
+  const resolveMobileChatReadOnly = async (
+    chatId: string,
+  ): Promise<{ info: MobileChatInfo; isOrchestrator: boolean }> => {
+    const raw = (chatId ?? '').trim()
+    const wanted = normalizeSessionId(raw) ?? raw.toLowerCase()
+    if (!wanted) throw new MobileHttpError(404, 'chat_not_found', '找不到该会话')
+    const client = getCli()
+    const unavailable = (): MobileHttpError =>
+      new MobileHttpError(503, 'storage_unavailable', '本地存储尚未就绪，请稍后重试')
+    let bots: RawBot[]
+    try {
+      bots = await client.botList()
+    } catch {
+      throw unavailable()
+    }
+    if (!Array.isArray(bots)) throw unavailable()
+    if (
+      bots.length === 0 &&
+      typeof client.lastError === 'function' &&
+      client.lastError() !== null
+    ) {
+      throw unavailable()
+    }
+    let orchestratorName = settings.orchestratorBot.trim()
+    if (orchestratorName.length === 0) {
+      const rawSettings = await orca.settings.get().catch(() => ({}) as Record<string, unknown>)
+      const configured =
+        rawSettings && typeof rawSettings === 'object'
+          ? (rawSettings as { orchestratorBot?: unknown }).orchestratorBot
+          : undefined
+      if (typeof configured === 'string') orchestratorName = configured.trim()
+    }
+    const orchestrator = orchestratorName ? resolveBot(bots, orchestratorName) : null
+    let sawQueryFailure = false
+    for (const bot of bots.slice(0, MAX_BOTS)) {
+      if (!bot || typeof bot.id !== 'string' || bot.id.trim().length === 0) {
+        sawQueryFailure = true
+        continue
+      }
+      const result = await queryBotChats(client, bot.id)
+      if (!result.ok) {
+        sawQueryFailure = true
+        continue
+      }
+      const hit = result.chats.find((chat) => (normalizeSessionId(chat.id) ?? chat.id.toLowerCase()) === wanted)
+      if (!hit) continue
+      const botName = typeof bot.name === 'string' && bot.name.trim().length > 0 ? bot.name.trim() : bot.id
+      const isOrchestrator =
+        orchestrator !== null &&
+        (bot.id === orchestrator.id ||
+          (orchestratorName.length > 0 &&
+            (bot.id === orchestratorName ||
+              botName.toLowerCase() === orchestratorName.toLowerCase())))
+      return {
+        info: {
+          chatId: hit.id,
+          title: hit.title || hit.id,
+          botId: bot.id,
+          botName,
+          closed: hit.closed === true,
+        },
+        isOrchestrator,
+      }
+    }
+    if (sawQueryFailure) throw unavailable()
+    throw new MobileHttpError(404, 'chat_not_found', '找不到该会话')
+  }
+
   const mobileBotIdForChat = (info: MobileChatInfo): string | null => {
     if (info.botId) return info.botId
     const wanted = normalizeSessionId(info.chatId) ?? info.chatId.toLowerCase()
@@ -10289,7 +10386,16 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     ) {
       throw new MobileHttpError(400, 'reserved_marker', '消息不能包含 Task Flow 保留的拍板标记')
     }
-    const { info } = await requireMobileChat(input.chatId)
+    let info: MobileChatInfo
+    let unreadyOrchestrator = false
+    if (!storageReady || !loadPromiseResolved) {
+      const resolved = await resolveMobileChatReadOnly(input.chatId)
+      info = resolved.info
+      unreadyOrchestrator = resolved.isOrchestrator
+    } else {
+      const required = await requireMobileChat(input.chatId)
+      info = required.info
+    }
     if (info.closed) {
       throw new MobileHttpError(409, 'chat_closed', '该会话已关闭，仅支持查看历史')
     }
@@ -10319,6 +10425,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       let outboundText = input.text
       const orchestrator = orchestratorBotIdentity()
       const isOrchestratorChat =
+        unreadyOrchestrator ||
         lastOrchestratorChatIds.some(
           (id) => (normalizeSessionId(id) ?? id.toLowerCase()) === normalizedChat,
         ) ||
@@ -10330,15 +10437,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               )),
         )
       if (isOrchestratorChat) {
-        if (!storageReady) {
-          if (!loadPromiseResolved) {
-            await waitForStorageReady(READ_STORAGE_WAIT_TIMEOUT_MS)
-          }
-          if (!storageReady) {
+        if (!storageReady || !loadPromiseResolved) {
+          const ready = await waitForStorageReady(
+            Math.min(storageWaitTimeoutMs, READ_STORAGE_WAIT_TIMEOUT_MS),
+          )
+          if (!ready.ok || !storageReady || !loadPromiseResolved) {
             throw new MobileHttpError(
               503,
-              'storage_unavailable',
-              '本地存储尚未就绪，请稍后重试',
+              ready.error === 'disposed' ? 'disposed' : 'storage_unavailable',
+              ready.error === 'disposed' ? '插件已停止，操作已取消' : '本地存储尚未就绪，请稍后重试',
             )
           }
         }
@@ -13259,6 +13366,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     await loadSettings()
   })().finally(() => {
     loadPromiseResolved = true
+    if (storageReady && !disposed) settleStorageReadyWaiters('ready')
   })
   void (async () => {
     if (!(await awaitLoadReady())) return

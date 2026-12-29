@@ -571,6 +571,8 @@ export type StoredDecision = {
    */
   context?: string
   status: 'open' | 'resolved' | 'dismissed'
+  /** Stable sha256 of the original normalized request fields; distinguishes redacted-equal requests. */
+  requestFingerprint?: string
   answer?: string
   routedToChatId?: string
   createdAt: number

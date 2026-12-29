@@ -260,13 +260,13 @@ export type BoardNoteView = {
  * auto-close degradation hint are independent items and never mask one another. Pure and DOM-free
  * so the real escaping + template code is executed directly in tests.
  */
-export function renderBoardNote(
-  cards: readonly { id?: string }[],
+export function renderBoardNote<T>(
+  cards: readonly T[],
   warnings: readonly string[],
   anyFilterActive: boolean,
-  matches: (card: never) => boolean,
+  matches: (card: T) => boolean,
 ): BoardNoteView {
-  const empty = anyFilterActive && cards.length > 0 && cards.filter((card) => matches(card as never)).length === 0
+  const empty = anyFilterActive && cards.length > 0 && cards.filter((card) => matches(card)).length === 0
   const persistWarning = warnings.find((warning) => warning.includes('本地存储'))
   const degradation = warnings.find((warning) => warning.includes('不支持自动关闭会话'))
   const parts: string[] = []
