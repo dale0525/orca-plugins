@@ -28,8 +28,11 @@ import {
   sanitizeBotChoicesForWire,
 } from '../src/runtime.ts'
 import {
+  applyWatchdogState,
   recordHardRefusalForAlert,
   scanWatchdog,
+  watchdogSignature,
+  watchdogStateSignature,
   type WatchdogScanInput,
 } from '../src/watchdog.ts'
 import type {
@@ -1062,29 +1065,36 @@ test('v0.16 R2 P1-4/P1-5: pending persists before send, survives bindings failur
   }
 })
 
-test('v0.16 R2 P1-4/P1-5: pre-persist failure aborts the host call and keeps no silent new id', async () => {
+test('v0.16 R3 P2-1: pre-persist failure aborts send, rolls back placeholders, and never locks the 64 cap', async () => {
   let sends = 0
+  let failCards = true
   const cli = r2ReportCli(async () => {
     sends += 1
-    return { ok: true, message: 'chat-root', messageId: 'msg-never' }
+    return { ok: true, message: 'chat-root', messageId: `msg-${sends}` }
   })
   const mounted = await r2MountRuntime({
     storage: r2SeedStorage(),
     cli,
     hooks: {
-      beforeSet: (key) => (key === STORAGE_SHARD_KEYS.cards ? { ok: false } : undefined),
+      beforeSet: (key) => (failCards && key === STORAGE_SHARD_KEYS.cards ? { ok: false } : undefined),
     },
   })
   try {
     await r2Settle(mounted.worker)
     const url = await r2McpUrl(mounted.runtime)
-    const failed = await r2McpCall(url, 'taskflow_report', {
-      sessionId: 'chat-root',
-      chatId: 'chat-pm',
-      body: 'R2 pre-persist failure',
-    })
-    assert.equal(failed.result.ok, false)
+    const report = (body: string) =>
+      r2McpCall(url, 'taskflow_report', { sessionId: 'chat-root', chatId: 'chat-pm', body })
+    for (let index = 0; index < 64; index += 1) {
+      const failed = await report(`R3 pre-persist failure ${index}`)
+      assert.equal(failed.result.ok, false)
+    }
     assert.equal(sends, 0, 'a pending row that cannot be persisted never reaches the host')
+    failCards = false
+    const recovered = await report('R3 pre-persist recovered 65')
+    assert.equal(recovered.result.ok, true, 'recovered storage accepts the 65th request without pending_limit')
+    assert.equal(sends, 1)
+    const cards = r2Persisted(mounted.host)[STORAGE_SHARD_KEYS.cards] as { pendingRequests?: unknown[] }
+    assert.equal(cards.pendingRequests, undefined)
   } finally {
     await mounted.worker.deactivate()
   }
@@ -1146,7 +1156,7 @@ test('v0.16 R2 P1-2/P1-5: absent/query failure keeps the id, completed replays s
   }
 })
 
-test('v0.16 R2 P1-3/P1-5: new dispatch generation changes the report fingerprint and request id', async () => {
+test('v0.16 R3 P1-1/P2-3: dispatch generation survives six-key restart and new dispatch mints a new report id', async () => {
   const reportIds: string[] = []
   const cli = r2ReportCli(async (input) => {
     let payload: { kind?: string } = {}
@@ -1161,80 +1171,139 @@ test('v0.16 R2 P1-3/P1-5: new dispatch generation changes the report fingerprint
     reportIds.push(String(input.requestId ?? ''))
     return { ok: false, message: 'command timed out after 30000ms' }
   })
-  const mounted = await r2MountRuntime({ storage: r2SeedStorage(), cli })
+  const first = await r2MountRuntime({ storage: r2SeedStorage(), cli })
+  let persisted: Record<string, unknown> = {}
+  let firstReportId = ''
   try {
-    await r2Settle(mounted.worker)
-    const url = await r2McpUrl(mounted.runtime)
+    await r2Settle(first.worker)
+    const url = await r2McpUrl(first.runtime)
+    const dispatch = await r2McpCall(url, 'taskflow_dispatch', {
+      sessionId: 'chat-root',
+      targetBot: 'PM',
+      roleTopic: '第一轮',
+      body: '派单内容 A',
+      chatId: 'chat-pm',
+    })
+    assert.equal(dispatch.result.ok, true)
+    const failed = await r2McpCall(url, 'taskflow_report', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      body: '同一回传正文',
+    })
+    assert.equal(failed.result.ok, false)
+    assert.equal(reportIds.length, 1)
+    firstReportId = reportIds[0]!
+    assert.match(firstReportId, UUID_RE)
+    persisted = r2Persisted(first.host)
+    assert.deepEqual(
+      Object.keys(persisted).sort(),
+      Object.values(STORAGE_SHARD_KEYS).sort(),
+      'restart storage keeps exactly the six legacy keys',
+    )
+  } finally {
+    await first.worker.deactivate()
+  }
+
+  const second = await r2MountRuntime({ storage: persisted, cli })
+  try {
+    await r2Settle(second.worker)
+    const url = await r2McpUrl(second.runtime)
     const report = () =>
       r2McpCall(url, 'taskflow_report', {
         sessionId: 'chat-root',
         chatId: 'chat-pm',
-        body: 'R2 generation body',
+        body: '同一回传正文',
       })
     assert.equal((await report()).result.ok, false)
-    assert.equal(reportIds.length, 1)
-    const firstId = reportIds[0]!
+    assert.equal(reportIds.length, 2)
+    assert.equal(reportIds[1], firstReportId, 'same dispatch after restart reuses the exact same UUID')
     const dispatch = await r2McpCall(url, 'taskflow_dispatch', {
       sessionId: 'chat-root',
       targetBot: 'PM',
       roleTopic: '第二轮',
-      body: '新派单',
+      body: '派单内容 B',
       chatId: 'chat-pm',
     })
     assert.equal(dispatch.result.ok, true)
     assert.equal((await report()).result.ok, false)
-    assert.equal(reportIds.length, 2)
-    assert.notEqual(reportIds[1], firstId, 'a new dispatch generation must not reuse the old report id')
+    assert.equal(reportIds.length, 3)
+    assert.notEqual(reportIds[2], firstReportId, 'a new dispatch round mints a different UUID for the same report text')
   } finally {
-    await mounted.worker.deactivate()
+    await second.worker.deactivate()
   }
 })
 
-test('v0.16 R2 P1-3/P1-5: decision notification timeout reuses decisionId and payload across retries', async () => {
-  const handoffs: Array<{ requestId?: string; subject?: string; body?: string; payload?: string }> = []
+test('v0.16 R3 P1-2/P2-3: decision retry after restart and sourceBot change reuses exact UUID and send params', async () => {
+  const handoffs: Array<{ requestId?: string; subject?: string; body?: string; payload?: string; bot?: string; chat?: string }> = []
   let fail = true
   const cli = r2ReportCli(async (input) => {
     handoffs.push(input)
     if (fail) return { ok: false, message: 'command timed out after 30000ms' }
     return { ok: true, message: 'chat-root', messageId: 'msg-decision', requestId: 'host-decision' }
   })
-  const mounted = await r2MountRuntime({ storage: r2SeedStorage(), cli })
+  const first = await r2MountRuntime({ storage: r2SeedStorage(), cli })
+  let persisted: Record<string, unknown> = {}
+  let firstDecisionId = ''
   try {
-    await r2Settle(mounted.worker)
-    const url = await r2McpUrl(mounted.runtime)
-    const request = () =>
-      r2McpCall(url, 'taskflow_request_decision', {
-        sessionId: 'chat-root',
-        chatId: 'chat-pm',
-        ask: 'R2 重试决策',
-        options: [{ label: '好' }],
-        sourceBot: 'PM',
-      })
-    assert.equal((await request()).result.ok, false)
-    assert.equal((await request()).result.ok, false)
+    await r2Settle(first.worker)
+    const url = await r2McpUrl(first.runtime)
+    const requested = await r2McpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: 'R3 重试决策',
+      options: [{ label: '好' }],
+      sourceBot: 'PM',
+    })
+    assert.equal(requested.result.ok, false)
+    assert.equal(handoffs.length, 1)
+    firstDecisionId = (JSON.parse(String(handoffs[0]!.payload)) as { decisionId: string }).decisionId
+    assert.match(firstDecisionId, /^dec-/)
+    persisted = r2Persisted(first.host)
+    const cards = persisted[STORAGE_SHARD_KEYS.cards] as {
+      pendingRequests?: Array<{ requestId: string; decisionId?: string; notification?: { subject?: string } }>
+    }
+    assert.equal(cards.pendingRequests?.length, 1)
+    assert.equal(cards.pendingRequests?.[0]?.decisionId, firstDecisionId)
+    assert.equal(typeof cards.pendingRequests?.[0]?.notification?.subject, 'string')
+  } finally {
+    await first.worker.deactivate()
+  }
+
+  fail = false
+  const second = await r2MountRuntime({ storage: persisted, cli })
+  try {
+    await r2Settle(second.worker)
+    const url = await r2McpUrl(second.runtime)
+    const ok = await r2McpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: 'R3 重试决策',
+      options: [{ label: '好' }],
+      sourceBot: 'PM-变更后的展示名',
+    })
+    assert.equal(ok.result.ok, true)
+    assert.equal(ok.result.decisionId, firstDecisionId)
     assert.equal(handoffs.length, 2)
-    assert.equal(handoffs[0]!.requestId, handoffs[1]!.requestId)
-    const firstPayload = JSON.parse(String(handoffs[0]!.payload)) as { decisionId: string }
-    const secondPayload = JSON.parse(String(handoffs[1]!.payload)) as { decisionId: string }
-    assert.equal(secondPayload.decisionId, firstPayload.decisionId)
+    assert.equal(handoffs[1]!.requestId, handoffs[0]!.requestId)
     assert.equal(handoffs[1]!.subject, handoffs[0]!.subject)
     assert.equal(handoffs[1]!.body, handoffs[0]!.body)
-
-    fail = false
-    const ok = await request()
-    assert.equal(ok.result.ok, true)
-    assert.equal(ok.result.decisionId, firstPayload.decisionId)
-    assert.equal(handoffs[2]!.requestId, handoffs[0]!.requestId)
-    const thirdPayload = JSON.parse(String(handoffs[2]!.payload)) as { decisionId: string }
-    assert.equal(thirdPayload.decisionId, firstPayload.decisionId)
+    assert.equal(handoffs[1]!.payload, handoffs[0]!.payload)
+    assert.equal(handoffs[1]!.bot, handoffs[0]!.bot)
+    assert.equal(handoffs[1]!.chat, handoffs[0]!.chat)
+    const persistedDecisions = r2Persisted(second.host)[STORAGE_SHARD_KEYS.decisions] as StoredDecision[]
+    assert.equal(persistedDecisions.find((row) => row.decisionId === firstDecisionId)?.status, 'open')
   } finally {
-    await mounted.worker.deactivate()
+    await second.worker.deactivate()
   }
+
 })
 
 test('v0.16 R2 P1-2/P2-4: execFile timeout (killed true, empty stderr) stays unknown, keeps id, success returns real id', async () => {
+  const killedTimeout = (): never => {
+    throw Object.assign(new Error(''), { killed: true, code: null, stderr: '' })
+  }
   const timeoutCli = createOrcaCli({
-    execFile: async () => ({ stdout: '', stderr: '', code: 1, timedOut: true }),
+    execFile: async () => killedTimeout(),
     orcaCli: '/fake/orca',
     exists: () => true,
     isExecutable: () => true,
@@ -1254,10 +1323,8 @@ test('v0.16 R2 P1-2/P2-4: execFile timeout (killed true, empty stderr) stays unk
   await assert.rejects(() => timeoutCli.agentList({ state: 'working' }), /agent list 失败/)
   const wpTimeoutCli = createOrcaCli({
     execFile: async (_file, args) => {
-      if (args[0] === 'worktree' && args[1] === 'ps') return { stdout: '', stderr: '', code: 1, timedOut: true }
-      if (args[0] === 'orchestration' && args[1] === 'worker-list') {
-        return { stdout: '', stderr: '', code: 1, timedOut: true }
-      }
+      if (args[0] === 'worktree' && args[1] === 'ps') return killedTimeout()
+      if (args[0] === 'orchestration' && args[1] === 'worker-list') return killedTimeout()
       return { stdout: JSON.stringify({ ok: true }), stderr: '', code: 0 }
     },
     orcaCli: '/fake/orca',
@@ -1303,7 +1370,7 @@ test('v0.16 R2 P1-2/P2-4: execFile timeout (killed true, empty stderr) stays unk
       if (args[0] === 'orchestration' && args[1] === 'send') {
         sendCount += 1
         seenArgs.push(args)
-        if (sendCount === 1) return { stdout: '', stderr: '', code: 1, timedOut: true }
+        if (sendCount === 1) return killedTimeout()
         return {
           stdout: JSON.stringify({
             ok: true,
@@ -1399,8 +1466,23 @@ test('v0.16 R2 P1-7/P2-1: agent wait ignores late out-of-order results, clears o
       decisions: [{ question: '继续？', replies: [{ label: '是' }, { label: '否' }] }],
     },
   }
+  let chatLastTurn: RawChat['lastTurn'] | undefined
   const cli = {
     ...r2ReportCli(async () => ({ ok: true, message: 'chat-root' })),
+    async botChats(botId: string) {
+      if (botId === 'bot-orch') {
+        return [{ id: 'chat-root', title: '根任务', closed: false, home: false }]
+      }
+      return [
+        {
+          id: 'chat-pm',
+          title: 'PM 会话',
+          closed: false,
+          home: false,
+          ...(chatLastTurn ? { lastTurn: chatLastTurn } : {}),
+        },
+      ]
+    },
     async botItems(botId: string) {
       return botId === 'bot-pm' ? [item] : []
     },
@@ -1444,14 +1526,17 @@ test('v0.16 R2 P1-7/P2-1: agent wait ignores late out-of-order results, clears o
     waitResolvers.get('req-r2-2')!({ ok: false, status: 'timed_out', stage: 'working' })
     await r2WaitUntil(async () => (await warningsOf()).some((line) => line.includes('timed_out')), 'timed_out warning')
 
-    assert.equal(((await answer()) as { ok: boolean }).ok, true)
-    await r2WaitUntil(() => waitResolvers.has('req-r2-3'), 'agent wait for third send')
-    waitResolvers.get('req-r2-3')!({ ok: true, status: 'done' })
-    await r2WaitUntil(async () => (await warningsOf()).every((line) => !line.includes('timed_out')), 'warning cleared')
+    // Natural settled/success refresh for the same chat retires the stale timed_out alert without a third send.
+    chatLastTurn = { state: 'settled', outcome: 'success', at: Date.now() + 1 }
+    await r2WaitUntil(
+      async () => (await warningsOf()).every((line) => !line.includes('timed_out')),
+      'timed_out warning cleared by natural settled refresh',
+    )
+    assert.equal(sendSeq, 2, 'natural settlement does not need another answer send')
 
     assert.equal(((await answer()) as { ok: boolean }).ok, true)
-    await r2WaitUntil(() => waitResolvers.has('req-r2-4'), 'agent wait for fourth send')
-    waitResolvers.get('req-r2-4')!({ ok: false, status: 'unproven', reason: 'receipt_unavailable' })
+    await r2WaitUntil(() => waitResolvers.has('req-r2-3'), 'agent wait for third send')
+    waitResolvers.get('req-r2-3')!({ ok: false, status: 'unproven', reason: 'receipt_unavailable' })
     await R2_DELAY(30)
     const finalWarnings = await warningsOf()
     assert.equal(
@@ -1464,79 +1549,115 @@ test('v0.16 R2 P1-7/P2-1: agent wait ignores late out-of-order results, clears o
   }
 })
 
-test('v0.16 R2 P1-3: relay_needs_you timeout reuses decisionId and payload, then persists that decision', async () => {
+test('v0.16 R3 P1-2/P2-3: relay_needs_you retry after restart with changed sourceBot reuses exact UUID and params', async () => {
   const handoffs: Array<{ bot?: string; chat?: string; subject?: string; body?: string; payload?: string; requestId?: string }> = []
   let orchFail = true
+  let permanentError = false
+  let pmName = 'PM'
   const now = Date.now()
-  const cli = {
-    ...r2ReportCli(async (input) => {
-      handoffs.push(input)
-      if (input.bot === 'Orch' && orchFail) {
-        return { ok: false, message: 'command timed out after 30000ms' }
-      }
-      return { ok: true, message: input.chat ?? 'chat-root', messageId: `msg-${handoffs.length}`, requestId: 'host-relay' }
-    }),
-    async botItems(botId: string) {
-      if (botId === 'bot-pm') {
+  const makeCli = () =>
+    ({
+      ...r2ReportCli(async (input) => {
+        handoffs.push(input)
+        if (input.bot === 'Orch' && permanentError) {
+          return { ok: false, message: 'bot chat missing', errorCode: 'bot_chat_not_found' }
+        }
+        if (input.bot === 'Orch' && orchFail) {
+          return { ok: false, message: 'command timed out after 30000ms' }
+        }
+        return {
+          ok: true,
+          message: input.chat ?? 'chat-root',
+          messageId: `msg-${handoffs.length}`,
+          requestId: 'host-relay',
+        }
+      }),
+      async botList() {
+        return R2_BOTS.map((bot) => (bot.id === 'bot-pm' ? { ...bot, name: pmName } : bot))
+      },
+      async botItems(botId: string) {
+        if (botId === 'bot-pm') {
+          return [
+            {
+              uid: 'item-pm',
+              number: 7,
+              title: '下游误设待你确认',
+              status: 'needs_you',
+              chat: { id: 'chat-pm' },
+              question: {
+                eventId: 'evt-1',
+                text: '要不要合并',
+                decisions: [{ question: '要不要合并', replies: [{ label: '合并', recommended: true }, { label: '先观察' }] }],
+              },
+            },
+          ]
+        }
+        return [{ uid: 'item-root', title: '根 Item', status: 'in_progress', chat: { id: 'chat-root' } }]
+      },
+      async worktreePs() {
         return [
           {
-            uid: 'item-pm',
-            number: 7,
-            title: '下游误设待你确认',
-            status: 'needs_you',
-            chat: { id: 'chat-pm' },
-            question: {
-              eventId: 'evt-1',
-              text: '要不要合并',
-              decisions: [{ question: '要不要合并', replies: [{ label: '合并', recommended: true }, { label: '先观察' }] }],
-            },
+            worktreeId: 'wt-pm',
+            path: '/repo/wt-pm',
+            repo: 'repo',
+            branch: 'feat/pm',
+            agents: [{ orcaSessionId: 'chat-pm' }],
+          },
+          { worktreeId: 'bot-home', path: '/repo/bots/orch', repo: 'Bots', branch: '', bot: 'Orch', botHome: true },
+        ]
+      },
+      async orchestrationWorkerList() {
+        return [
+          {
+            dispatchId: 'ctx_pm',
+            state: 'working',
+            liveness: 'live',
+            agent: 'pi',
+            workspace: 'wt-pm::/repo/wt-pm',
+            startedAt: now - 5000,
+            terminal: 'term-pm',
           },
         ]
-      }
-      return [{ uid: 'item-root', title: '根 Item', status: 'in_progress', chat: { id: 'chat-root' } }]
-    },
-    async worktreePs() {
-      return [
-        {
-          worktreeId: 'wt-pm',
-          path: '/repo/wt-pm',
-          repo: 'repo',
-          branch: 'feat/pm',
-          agents: [{ orcaSessionId: 'chat-pm' }],
-        },
-        { worktreeId: 'bot-home', path: '/repo/bots/orch', repo: 'Bots', branch: '', bot: 'Orch', botHome: true },
-      ]
-    },
-    async orchestrationWorkerList() {
-      return [
-        {
-          dispatchId: 'ctx_pm',
-          state: 'working',
-          liveness: 'live',
-          agent: 'pi',
-          workspace: 'wt-pm::/repo/wt-pm',
-          startedAt: now - 5000,
-          terminal: 'term-pm',
-        },
-      ]
-    },
-    async orchestrationWorkerShow() {
-      return { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } }
-    },
-  } as unknown as OrcaCli
-  const mounted = await r2MountRuntime({ storage: r2SeedStorage(), cli })
-  try {
-    await r2Settle(mounted.worker)
-    await mounted.worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
-    const firstCycle = (await mounted.worker.request('taskflow.runWatchdogNow', {})) as { ok: boolean }
-    assert.equal(firstCycle.ok, true)
-    const firstOrch = handoffs.find((row) => row.bot === 'Orch')
-    assert.ok(firstOrch, 'first relay attempt reached the orchestrator and timed out')
-    const firstPayload = JSON.parse(String(firstOrch.payload)) as { decisionId: string }
-    assert.match(firstPayload.decisionId, /^dec-/)
+      },
+      async orchestrationWorkerShow() {
+        return { worker: { effects: [{ kind: 'terminal', sessionId: 'chat-pm' }] } }
+      },
+    }) as unknown as OrcaCli
 
-    orchFail = false
-    const secondCycle = (await mounted.worker.request('taskflow.runWatchdogNow', {})) as { ok: boolean }
+  const first = await r2MountRuntime({ storage: r2SeedStorage(), cli: makeCli() })
+  let persisted: Record<string, unknown> = {}
+  let firstOrch: (typeof handoffs)[number] | undefined
+  let firstDecisionId = ''
+  try {
+    await r2Settle(first.worker)
+    await first.worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const firstCycle = (await first.worker.request('taskflow.runWatchdogNow', {})) as { ok: boolean }
+    assert.equal(firstCycle.ok, true)
+    firstOrch = handoffs.find((row) => row.bot === 'Orch')
+    assert.ok(firstOrch, 'first relay attempt reached the orchestrator and timed out')
+    firstDecisionId = (JSON.parse(String(firstOrch.payload)) as { decisionId: string }).decisionId
+    assert.match(firstDecisionId, /^dec-/)
+    persisted = r2Persisted(first.host)
+    const firstWatchdog = persisted[STORAGE_SHARD_KEYS.watchdog] as Record<
+      string,
+      { realFailures?: number; unreachableFailures?: number }
+    >
+    assert.equal(
+      Object.values(firstWatchdog).some((row) => row.realFailures === 1 && (row.unreachableFailures ?? 0) === 0),
+      true,
+      'a transient timeout counts as realFailures, not unreachableFailures',
+    )
+  } finally {
+    await first.worker.deactivate()
+  }
+
+  orchFail = false
+  pmName = 'PM-变更后的展示名'
+  const second = await r2MountRuntime({ storage: persisted, cli: makeCli() })
+  try {
+    await r2Settle(second.worker)
+    await second.worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const secondCycle = (await second.worker.request('taskflow.runWatchdogNow', {})) as { ok: boolean }
     assert.equal(secondCycle.ok, true)
     const orchRows = handoffs.filter((row) => row.bot === 'Orch')
     assert.ok(orchRows.length >= 2)
@@ -1544,50 +1665,81 @@ test('v0.16 R2 P1-3: relay_needs_you timeout reuses decisionId and payload, then
     assert.equal(secondOrch.requestId, firstOrch.requestId)
     assert.equal(secondOrch.subject, firstOrch.subject)
     assert.equal(secondOrch.body, firstOrch.body)
-    const secondPayload = JSON.parse(String(secondOrch.payload)) as { decisionId: string }
-    assert.equal(secondPayload.decisionId, firstPayload.decisionId)
-    const persisted = r2Persisted(mounted.host)[STORAGE_SHARD_KEYS.decisions] as StoredDecision[]
-    assert.equal(persisted.find((row) => row.decisionId === firstPayload.decisionId)?.status, 'open')
+    assert.equal(secondOrch.payload, firstOrch.payload)
+    const secondPayload = JSON.parse(String(secondOrch.payload)) as { decisionId: string; sourceBot?: string }
+    assert.equal(secondPayload.decisionId, firstDecisionId)
+    assert.equal(secondPayload.sourceBot, 'PM', 'retry keeps the original redacted sourceBot instead of the mutable display name')
+    const persistedDecisions = r2Persisted(second.host)[STORAGE_SHARD_KEYS.decisions] as StoredDecision[]
+    assert.equal(persistedDecisions.find((row) => row.decisionId === firstDecisionId)?.status, 'open')
   } finally {
-    await mounted.worker.deactivate()
+    await second.worker.deactivate()
+  }
+
+  // Structured permanent target-unreachable failure increments its own counter and keeps realFailures at 0.
+  permanentError = true
+  const third = await r2MountRuntime({ storage: r2SeedStorage(), cli: makeCli() })
+  try {
+    await r2Settle(third.worker)
+    await third.worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await third.worker.request('taskflow.runWatchdogNow', {})
+    const thirdWatchdog = r2Persisted(third.host)[STORAGE_SHARD_KEYS.watchdog] as Record<
+      string,
+      { realFailures?: number; unreachableFailures?: number; retainedReason?: string }
+    >
+    const rows = Object.values(thirdWatchdog)
+    assert.equal(
+      rows.some(
+        (row) =>
+          row.unreachableFailures === 1 &&
+          (row.realFailures ?? 0) === 0 &&
+          row.retainedReason === 'target_unreachable',
+      ),
+      true,
+      'structured permanent failure counts in unreachableFailures without touching realFailures',
+    )
+  } finally {
+    await third.worker.deactivate()
   }
 })
 
-test('v0.16 R2 P1-1/P2-3: runtime action dispatch and scan fail-safe on incomplete probes and separate unreachable failures', async () => {
+test('v0.16 R3 P2-3: runtime guards on real adapter supplement failure and renders unreachable copy separately', async () => {
   const now = Date.now()
   let closeCalls = 0
   let probes = { workerList: false, inbox: false, worktreePs: false }
-  const cli = {
-    ...r2ReportCli(async () => ({ ok: true, message: 'chat-root' })),
-    async botChats(botId: string) {
-      if (botId === 'bot-orch') {
-        return [{ id: 'chat-root', title: '根任务', closed: true, home: false, lastActivityAt: now - 6 * 3600_000 }]
-      }
-      return [{ id: 'chat-pm', title: '执行任务', closed: false, home: false, lastActivityAt: now - 5 * 3600_000 }]
-    },
-    async botItems() {
-      return []
-    },
-    async botWork() {
-      return []
-    },
-    async worktreePs() {
-      return []
-    },
-    async orchestrationWorkerList() {
-      return []
-    },
-    async closeChats() {
-      closeCalls += 1
-      return { ok: true, supported: true, chats: [] }
-    },
-    probeFailures() {
-      return { ...probes }
-    },
-  } as unknown as OrcaCli
+  const makeOrphanCli = (extra: Record<string, unknown> = {}) =>
+    ({
+      ...r2ReportCli(async () => ({ ok: true, message: 'chat-root' })),
+      async botChats(botId: string) {
+        if (botId === 'bot-orch') {
+          return [{ id: 'chat-root', title: '根任务', closed: true, home: false, lastActivityAt: now - 6 * 3600_000 }]
+        }
+        return [{ id: 'chat-pm', title: '执行任务', closed: false, home: false, lastActivityAt: now - 5 * 3600_000 }]
+      },
+      async botItems() {
+        return []
+      },
+      async botWork() {
+        return []
+      },
+      async worktreePs() {
+        return []
+      },
+      async orchestrationWorkerList() {
+        return []
+      },
+      async closeChats() {
+        closeCalls += 1
+        return { ok: true, supported: true, chats: [] }
+      },
+      probeFailures() {
+        return { ...probes }
+      },
+      ...extra,
+    }) as unknown as OrcaCli
+
   const mounted = await r2MountRuntime({
     storage: r2SeedStorage([]),
-    cli,
+    cli: makeOrphanCli(),
     settings: { orchestratorBot: 'Orch', watchdogStaleHours: 4 },
   })
   try {
@@ -1609,18 +1761,60 @@ test('v0.16 R2 P1-1/P2-3: runtime action dispatch and scan fail-safe on incomple
     await mounted.worker.deactivate()
   }
 
-  // P2-3: target_unreachable keeps its own counter and accurate copy in the watchdog state renderer.
-  const alert = {
-    id: 'alert-1',
-    kind: 'stale_session' as const,
-    severity: 'warning' as const,
-    title: 't',
-    message: 'm',
-    chatId: 'chat-pm',
-    botId: 'bot-pm',
-    botName: 'PM',
-    remediationMode: 'auto_close_chat' as const,
+  // Real adapter supplement failure: worktree ps is truncated (real non-enumerable flag) and the
+  // adapter's agent list throws on killed:true; no probe flag is hand-set.
+  let adapterFail = false
+  const adapter = createOrcaCli({
+    execFile: async (_file, args) => {
+      if (args[0] === 'worktree' && args[1] === 'ps') {
+        return {
+          stdout: JSON.stringify({ ok: true, worktrees: [], truncated: adapterFail }),
+          stderr: '',
+          code: 0,
+        }
+      }
+      if (args[0] === 'agent' && args[1] === 'list') {
+        if (adapterFail) throw Object.assign(new Error(''), { killed: true, code: null, stderr: '' })
+        return { stdout: JSON.stringify({ ok: true, agents: [] }), stderr: '', code: 0 }
+      }
+      return { stdout: JSON.stringify({ ok: true }), stderr: '', code: 0 }
+    },
+    orcaCli: '/fake/orca',
+    exists: () => true,
+    isExecutable: () => true,
+    onWarning: () => {},
+    onLog: () => {},
+  })
+  let adapterCloseCalls = 0
+  const adapterCli = makeOrphanCli({
+    worktreePs: (...args: Parameters<OrcaCli['worktreePs']>) => adapter.worktreePs(...args),
+    agentList: (...args: Parameters<OrcaCli['agentList']>) => adapter.agentList(...args),
+    probeFailures: () => adapter.probeFailures(),
+    async closeChats() {
+      adapterCloseCalls += 1
+      return { ok: true, supported: true, chats: [] }
+    },
+  })
+  const adapterMounted = await r2MountRuntime({
+    storage: r2SeedStorage([]),
+    cli: adapterCli,
+    settings: { orchestratorBot: 'Orch', watchdogStaleHours: 4 },
+  })
+  try {
+    await r2Settle(adapterMounted.worker)
+    await adapterMounted.worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch', watchdogStaleHours: 4 })
+    adapterFail = false
+    await adapterMounted.worker.request('taskflow.runWatchdogNow', {})
+    assert.ok(adapterCloseCalls > 0, 'complete real adapter probes still reach closeChats')
+    const baselineAdapterCalls = adapterCloseCalls
+    adapterFail = true
+    await adapterMounted.worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(adapterCloseCalls, baselineAdapterCalls, 'real adapter supplement failure yields zero closeChats')
+  } finally {
+    await adapterMounted.worker.deactivate()
   }
+
+  // P2-3: target_unreachable renders its own copy, never the terminal-protection wording.
   const scan = scanWatchdog(
     {
       ...watchdogInput({
@@ -1648,8 +1842,23 @@ test('v0.16 R2 P1-1/P2-3: runtime action dispatch and scan fail-safe on incomple
     },
     { now: NOW, staleHours: 4 },
   )
-  assert.ok(scan.some((row) => row.remediationMode === 'auto_close_chat'))
-  void alert
+  const alert = scan.find((row) => row.remediationMode === 'auto_close_chat')
+  assert.ok(alert)
+  const state = {
+    [alert.id]: {
+      signature: watchdogSignature(alert),
+      retainedReason: 'target_unreachable',
+      retainedSignature: watchdogStateSignature(alert),
+      realFailures: 0,
+      unreachableFailures: 3,
+    },
+  }
+  const rendered = applyWatchdogState([alert], state, NOW)[0]!
+  assert.equal(rendered.lastActionMessage, '自动处置目标不可达，已停止自动重试')
+  assert.match(String(rendered.humanHint), /目标会话已关闭或不存在/)
+  assert.doesNotMatch(String(rendered.humanHint), /终端受平台保护/)
+  assert.equal(state[alert.id].realFailures, 0)
+  assert.equal(state[alert.id].unreachableFailures, 3)
 })
 
 test('v0.16 R2 P2-5: pending queue cap never silently evicts and refuses new entries until terminal pruning', async () => {

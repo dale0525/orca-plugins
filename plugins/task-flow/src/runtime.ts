@@ -380,16 +380,104 @@ export const DEFAULT_SETTINGS: SettingsView = {
   mobileWebPort: DEFAULT_MOBILE_WEB_PORT,
 }
 
+type PendingNotification = {
+  bot: string
+  chat: string
+  subject: string
+  body: string
+  type: string
+  payload: string
+}
+
 type PendingMutationRequest = {
   operation: string
   fingerprint: string
   requestId: string
   /** Decision row id bound to this pending notification, so a retry reuses the same payload. */
   decisionId?: string
+  /** Exact redacted handoff params persisted with the pending id, reused verbatim after restart. */
+  notification?: PendingNotification
   updatedAt: number
 }
 
 const MAX_PENDING_MUTATION_REQUESTS = 64
+const MAX_PENDING_NOTIFICATION_BYTES = 20 * 1024
+const PENDING_NOTIFICATION_LIMITS = {
+  bot: 256,
+  chat: 256,
+  subject: 512,
+  body: 16_384,
+  type: 32,
+  payload: 4096,
+} as const
+
+function sanitizePendingNotification(raw: unknown): PendingNotification | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const record = raw as Record<string, unknown>
+  const read = (key: keyof typeof PENDING_NOTIFICATION_LIMITS, allowNewlines = false): string | undefined => {
+    const value = record[key]
+    if (typeof value !== 'string' || value.length > PENDING_NOTIFICATION_LIMITS[key]) return undefined
+    const control = allowNewlines
+      ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/
+      : /[\u0000-\u001f\u007f]/
+    if (control.test(value)) return undefined
+    return value
+  }
+  const bot = read('bot')
+  const chat = read('chat')
+  const subject = read('subject')
+  const body = read('body', true)
+  const type = read('type')
+  const payload = read('payload', true)
+  if (
+    bot === undefined ||
+    chat === undefined ||
+    subject === undefined ||
+    body === undefined ||
+    type === undefined ||
+    payload === undefined ||
+    bot.trim().length === 0 ||
+    chat.trim().length === 0
+  ) {
+    return undefined
+  }
+  const notification: PendingNotification = {
+    bot: bot.trim(),
+    chat: chat.trim(),
+    subject,
+    body,
+    type: type.trim() || 'handoff',
+    payload,
+  }
+  if (Buffer.byteLength(JSON.stringify(notification), 'utf8') > MAX_PENDING_NOTIFICATION_BYTES) return undefined
+  return notification
+}
+
+/** Redacts sensitive text inside a pending notification payload (JSON-aware when possible). */
+function redactPendingNotification(notification: PendingNotification): PendingNotification {
+  const redactValue = (value: unknown): unknown => {
+    if (typeof value === 'string') return redactSensitiveText(value)
+    if (Array.isArray(value)) return value.map(redactValue)
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(
+        Object.entries(value as Record<string, unknown>).map(([key, entry]) => [key, redactValue(entry)]),
+      )
+    }
+    return value
+  }
+  let payload = notification.payload
+  try {
+    payload = JSON.stringify(redactValue(JSON.parse(notification.payload)))
+  } catch {
+    payload = redactSensitiveText(notification.payload)
+  }
+  return {
+    ...notification,
+    subject: redactSensitiveText(notification.subject),
+    body: redactSensitiveText(notification.body),
+    payload,
+  }
+}
 
 class PendingMutationCapacityError extends Error {
   constructor() {
@@ -416,6 +504,7 @@ function sanitizePendingMutationRequests(raw: unknown): PendingMutationRequest[]
       decisionIdRaw.length > 0 && decisionIdRaw.length <= 128 && !/[\u0000-\u001f\u007f]/.test(decisionIdRaw)
         ? decisionIdRaw
         : undefined
+    const notification = sanitizePendingNotification(record.notification)
     const key = `${operation}\u0000${fingerprint}`
     if (seen.has(key)) continue
     seen.add(key)
@@ -424,6 +513,7 @@ function sanitizePendingMutationRequests(raw: unknown): PendingMutationRequest[]
       fingerprint,
       requestId,
       ...(decisionId ? { decisionId } : {}),
+      ...(notification ? { notification } : {}),
       updatedAt:
         typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt) ? record.updatedAt : 0,
     })
@@ -715,6 +805,14 @@ export function sanitizeTodoProject(raw: unknown): TodoProjectBinding | undefine
 }
 
 /** Keeps only well-shaped structured bindings from persisted storage. */
+type StoredBindingWithDispatchGeneration = StoredBinding & { dispatchGeneration?: number }
+
+/** Reads the persisted per-binding dispatch generation (runtime-only optional field, legacy rows have none). */
+function bindingDispatchGeneration(binding: StoredBinding | undefined): number | undefined {
+  const raw = (binding as StoredBindingWithDispatchGeneration | undefined)?.dispatchGeneration
+  return typeof raw === 'number' && Number.isFinite(raw) && raw >= 1 ? Math.trunc(raw) : undefined
+}
+
 export function sanitizeBindings(raw: unknown): StoredBinding[] {
   if (!Array.isArray(raw)) return []
   const out: StoredBinding[] = []
@@ -747,7 +845,12 @@ export function sanitizeBindings(raw: unknown): StoredBinding[] {
       !/[\u0000-\u001f\u007f]/.test(rawLastRequestId)
         ? rawLastRequestId
         : ''
-    out.push({
+    const rawGeneration = record.dispatchGeneration
+    const dispatchGeneration =
+      typeof rawGeneration === 'number' && Number.isFinite(rawGeneration) && rawGeneration >= 1
+        ? Math.trunc(rawGeneration)
+        : undefined
+    const row: StoredBindingWithDispatchGeneration = {
       sessionId,
       targetChatId,
       targetBot,
@@ -759,8 +862,10 @@ export function sanitizeBindings(raw: unknown): StoredBinding[] {
       ...(deliveredAt !== undefined ? { deliveredAt } : {}),
       ...(deliveredMessageId ? { deliveredMessageId } : {}),
       ...(deliveredKind ? { deliveredKind } : {}),
+      ...(dispatchGeneration !== undefined ? { dispatchGeneration } : {}),
       updatedAt: typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt) ? record.updatedAt : 0,
-    })
+    }
+    out.push(row)
   }
   return enforceBindingsByteBudget(out)
 }
@@ -5162,12 +5267,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
    */
   const reportGeneration = new Map<string, number>()
   const reportGenerationKey = (sessionKey: string, chatKey: string): string => `${sessionKey}\u0000${chatKey}`
-  const bumpReportGeneration = (sessionId: string, chatId: string): void => {
+  /** Mirrors the persisted per-binding generation for the current process; binding value is authoritative. */
+  const rememberReportGeneration = (sessionId: string, chatId: string, generation: number): void => {
     const key = reportGenerationKey(
       normalizeSessionId(sessionId) ?? sessionId.toLowerCase(),
       normalizeSessionId(chatId) ?? chatId.toLowerCase(),
     )
-    reportGeneration.set(key, (reportGeneration.get(key) ?? 0) + 1)
+    reportGeneration.set(key, generation)
   }
   /** Redacts the same leak class as `leaksInternalPathOrCommand`, falling back to a safe default. */
   const redactLeakOrFallback = (text: string, fallback: string): string =>
@@ -5414,6 +5520,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     fingerprint: string,
     requestId: string,
     decisionId?: string,
+    notification?: PendingNotification,
   ): Promise<boolean> => {
     const key = pendingMutationKey(operation, fingerprint)
     const previous = pendingMutationRequests.get(key)
@@ -5424,21 +5531,42 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       }
     }
     const normalizedDecision = decisionId?.trim() || previous?.decisionId
+    // The first persisted notification is authoritative: a retry after a restart must keep sending
+    // the original redacted params even if display fields (e.g. sourceBot) changed meanwhile.
+    const normalizedNotification = previous?.notification ?? sanitizePendingNotification(notification)
     const unchanged =
       previous !== undefined &&
       previous.operation === operation &&
       previous.fingerprint === fingerprint &&
       previous.requestId === requestId &&
-      previous.decisionId === normalizedDecision
+      previous.decisionId === normalizedDecision &&
+      JSON.stringify(previous.notification ?? null) === JSON.stringify(normalizedNotification ?? null)
     pendingMutationRequests.delete(key)
     pendingMutationRequests.set(key, {
       operation,
       fingerprint,
       requestId,
       ...(normalizedDecision ? { decisionId: normalizedDecision } : {}),
+      ...(normalizedNotification ? { notification: normalizedNotification } : {}),
       updatedAt: unchanged ? previous.updatedAt : now(),
     })
-    return await persistPendingMutationRequests()
+    const rollback = (): void => {
+      if (previous) pendingMutationRequests.set(key, previous)
+      else pendingMutationRequests.delete(key)
+      restorePendingMutationRows()
+    }
+    let persisted = false
+    try {
+      persisted = await persistPendingMutationRequests()
+    } catch (error) {
+      rollback()
+      throw error
+    }
+    if (!persisted) {
+      rollback()
+      return false
+    }
+    return true
   }
   const clearPendingMutationRequestByKey = async (key: string): Promise<boolean> => {
     const previous = pendingMutationRequests.get(key)
@@ -5471,6 +5599,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       operation?: string
       fingerprint?: string
       decisionId?: string
+      /** Persist the exact redacted handoff params and reuse them verbatim on retries/restarts. */
+      persistNotification?: boolean
       deferClear?: boolean
     },
   ): Promise<HandoffResult & { requestId?: string; hostRequestId?: string; pendingKey?: string }> => {
@@ -5483,9 +5613,38 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     let requestId =
       pending?.requestId ??
       (supplied.length > 0 && supplied.length <= 128 ? supplied : randomUUID())
-    const decisionId = options?.decisionId ?? pending?.decisionId
+    const decisionId = pending?.decisionId ?? options?.decisionId
+    let notification = pending?.notification
+    if (!notification && options?.persistNotification) {
+      const candidate = sanitizePendingNotification({
+        bot: input.bot,
+        chat: input.chat ?? '',
+        subject: input.subject,
+        body: input.body,
+        type: input.type ?? 'handoff',
+        payload: input.payload ?? '',
+      })
+      notification = candidate ? sanitizePendingNotification(redactPendingNotification(candidate)) : undefined
+    }
+    const effectiveInput: HandoffInput = notification
+      ? {
+          ...input,
+          bot: notification.bot,
+          chat: notification.chat,
+          subject: notification.subject,
+          body: notification.body,
+          type: notification.type as HandoffInput['type'],
+          payload: notification.payload,
+        }
+      : input
     try {
-      const persisted = await rememberPendingMutationRequest(operation, fingerprint, requestId, decisionId)
+      const persisted = await rememberPendingMutationRequest(
+        operation,
+        fingerprint,
+        requestId,
+        decisionId,
+        notification,
+      )
       if (!persisted) {
         return {
           ok: false,
@@ -5501,7 +5660,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       }
       throw error
     }
-    const attempt = (id: string) => client.sendHandoff({ ...input, requestId: id })
+    const attempt = (id: string) => client.sendHandoff({ ...effectiveInput, requestId: id })
     const extractHostRequestId = (value: HandoffResult): string => {
       const record = value as HandoffResult & { requestId?: unknown; hostRequestId?: unknown }
       const raw = typeof record.hostRequestId === 'string' ? record.hostRequestId : record.requestId
@@ -5527,10 +5686,16 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       await clearPendingMutationRequestByKey(key)
       return result
     }
+    if (mutationFailureCode(result) === 'request_mismatch') {
+      // A payload mismatch is not proof the original request never landed: never delete the pending
+      // row (that would mint a fresh UUID and double-send); keep the original params for a safe retry.
+      await rememberPendingMutationRequest(operation, fingerprint, requestId, decisionId, notification)
+      return { ...result, requestId, pendingKey: key }
+    }
     const reported = mutationRequestIdFromError(result.errorObject)
     if (reported && reported !== requestId) {
       requestId = reported
-      await rememberPendingMutationRequest(operation, fingerprint, requestId, decisionId)
+      await rememberPendingMutationRequest(operation, fingerprint, requestId, decisionId, notification)
     }
     const state = await requestShowStateOf(requestId)
     if (state === 'completed' || state === 'pending') {
@@ -5543,7 +5708,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const replayReported = mutationRequestIdFromError(replay.errorObject)
       if (replayReported && replayReported !== requestId) {
         requestId = replayReported
-        await rememberPendingMutationRequest(operation, fingerprint, requestId, decisionId)
+        await rememberPendingMutationRequest(operation, fingerprint, requestId, decisionId, notification)
       }
       return { ...replay, requestId, pendingKey: key }
     }
@@ -5640,6 +5805,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const queueAgentWaitFollowUp = (task: AgentWaitFollowUpTask): void => {
     if (agentWaitFollowUpQueue.length >= MAX_AGENT_WAIT_FOLLOWUPS) {
       orca.log(`task-flow: agent wait ${task.id} 跳过（等待队列已满）`)
+      if (agentWaitCurrentRequestByChat.get(task.chatKey) === task.id) {
+        agentWaitCurrentRequestByChat.delete(task.chatKey)
+      }
       return
     }
     agentWaitFollowUpQueue.push(task)
@@ -5707,6 +5875,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         )
       } catch {
         // Background follow-up is strictly best-effort and must never surface as a poll failure.
+        // A thrown wait left no state row: drop its current-request pointer so it cannot pin the chat.
+        const currentState = agentWaitStatesByChat.get(chatKey)
+        if (agentWaitCurrentRequestByChat.get(chatKey) === id && currentState?.requestId !== id) {
+          agentWaitCurrentRequestByChat.delete(chatKey)
+        }
       } finally {
         agentWaitFollowUpInFlight.delete(id)
         while (agentWaitFollowUpInFlight.size < MAX_AGENT_WAIT_IN_FLIGHT && agentWaitFollowUpQueue.length > 0) {
@@ -5735,6 +5908,34 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       return
     }
     startAgentWaitFollowUp(task)
+  }
+
+  /**
+   * A later natural settled/success turn for the same chat retires a stale timed_out warning without
+   * needing another send. The settled stamp must be at or after the timed_out observation.
+   */
+  const reconcileAgentWaitSettlements = (chatsByBot: Record<string, RawChat[]>): void => {
+    if (agentWaitStatesByChat.size === 0 && agentWaitWarningByChat.size === 0) return
+    const chatById = new Map<string, RawChat>()
+    for (const chats of Object.values(chatsByBot)) {
+      for (const chat of chats) {
+        const id = normalizeSessionId(chat.id) ?? chat.id.toLowerCase()
+        if (id) chatById.set(id, chat)
+      }
+    }
+    for (const [chatKey, entry] of [...agentWaitStatesByChat.entries()]) {
+      if (entry.status !== 'timed_out') continue
+      const chatId = entry.chatId ?? chatKey.replace(/^chat:/, '')
+      const lastTurn = chatById.get(chatId)?.lastTurn
+      if (!lastTurn || lastTurn.state !== 'settled') continue
+      if (lastTurn.outcome === 'failure' || lastTurn.outcome === 'cancellation') continue
+      if (typeof lastTurn.at !== 'number' || !Number.isFinite(lastTurn.at) || lastTurn.at < entry.updatedAt) continue
+      agentWaitStatesByChat.delete(chatKey)
+      if (agentWaitCurrentRequestByChat.get(chatKey) === entry.requestId) {
+        agentWaitCurrentRequestByChat.delete(chatKey)
+      }
+      clearAgentWaitWarning(chatKey)
+    }
   }
 
   const noteWarning = (message: string): void => {
@@ -7133,6 +7334,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     guard()
     scanForWatchdog(graph, input, probes, itemsUnknownBots)
     guard()
+    reconcileAgentWaitSettlements(chatsByBot)
     let snapshot = snapshotOf(graph, input)
     lastChatsByBot = chatsByBot
     lastItemsByBot = input.itemsByBot
@@ -9562,7 +9764,22 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         // A fresh dispatch row deliberately omits `deliveredAt`/`deliveredMessageId`/`deliveredKind`:
         // it replaces any previous row for the same (sessionId, targetChatId) below, and `updatedAt: now()`
         // makes an old delivery stale, so a re-dispatched downstream chat immediately reads `in_progress`.
-        const binding: StoredBinding = {
+        const key = (value: StoredBinding): string =>
+          `${(normalizeSessionId(value.sessionId) ?? value.sessionId.toLowerCase())}\u0000${(normalizeSessionId(value.targetChatId) ?? value.targetChatId.toLowerCase())}`
+        const nextBindingKey = key({
+          sessionId: input.sessionId,
+          targetChatId: normalizedChatId,
+          targetBot,
+          status: 'active',
+          updatedAt: 0,
+        })
+        const previousForPair = stored.bindings.find((candidate) => key(candidate) === nextBindingKey)
+        const generationBase =
+          bindingDispatchGeneration(previousForPair) ??
+          reportGeneration.get(reportGenerationKey(input.sessionId, normalizedChatId)) ??
+          0
+        const dispatchGeneration = generationBase + 1
+        const binding: StoredBindingWithDispatchGeneration = {
           sessionId: input.sessionId,
           targetChatId: normalizedChatId,
           targetBot,
@@ -9573,10 +9790,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           ...((sent.hostRequestId ?? sent.requestId)
             ? { lastRequestId: sent.hostRequestId ?? sent.requestId }
             : {}),
+          dispatchGeneration,
           updatedAt: now(),
         }
-        const key = (value: StoredBinding): string =>
-          `${(normalizeSessionId(value.sessionId) ?? value.sessionId.toLowerCase())}\u0000${(normalizeSessionId(value.targetChatId) ?? value.targetChatId.toLowerCase())}`
         const nextBindings = trimBindings([
           ...stored.bindings.filter((candidate) => key(candidate) !== key(binding)),
           binding,
@@ -9589,9 +9805,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           return { ok: false, error: '派单已送达但保存绑定失败，已保留原请求以便重试' }
         }
         if (sent.pendingKey) await clearPendingMutationRequestByKey(sent.pendingKey)
-        // A new dispatch round: bump the report generation so an identical later report is not deduped
-        // against a report from a previous round for this same (session, chat).
-        bumpReportGeneration(input.sessionId, normalizedChatId)
+        // A new dispatch round: persist its generation on the binding so a post-restart report for
+        // this round keeps the same fingerprint/id while a later round mints a fresh one.
+        rememberReportGeneration(input.sessionId, normalizedChatId, dispatchGeneration)
         return { ok: true, chatId: normalizedChatId, messageId, binding }
       })
     },
@@ -9615,9 +9831,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           return { ok: false, error: 'chatId 未命中该编排会话的活跃绑定，已拒绝回传' }
         }
         const kind: ReportKind = input.kind
-        // Round-isolated dedup: a re-dispatch bumps the (session, chat) generation, so an identical
-        // body in a NEW round is a fresh report and is never swallowed by the previous round's ledger.
-        const generation = reportGeneration.get(reportGenerationKey(sessionKey, chatKey)) ?? 0
+        // Round-isolated dedup: the generation is persisted with the binding, so an identical body
+        // after a restart stays in the same round while a re-dispatch in a new round mints a fresh id.
+        const generation =
+          bindingDispatchGeneration(binding) ??
+          reportGeneration.get(reportGenerationKey(sessionKey, chatKey)) ??
+          0
         const reportFingerprint = shortFingerprint([
           'report',
           sessionKey,
@@ -9828,6 +10047,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             operation: decisionOperation,
             fingerprint: decisionPendingFingerprint,
             decisionId: decision.decisionId,
+            persistNotification: true,
             deferClear: true,
           },
         )
@@ -10522,6 +10742,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               operation: relayOperation,
               fingerprint: relayPendingFingerprint,
               decisionId: decision.decisionId,
+              persistNotification: true,
               deferClear: true,
             },
           )
