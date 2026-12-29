@@ -843,7 +843,84 @@ function needsYouContextPath(chatId, opts) {
   if (options.itemNumber !== undefined && options.itemNumber !== null && options.itemNumber !== '') {
     params.set('itemNumber', String(options.itemNumber))
   }
+  if (options.includeOrchestratorBrief === true) params.set('includeOrchestratorBrief', 'true')
+  if (options.includeEarlier === true) params.set('includeEarlier', 'true')
+  if (options.earlierBeforeIndex !== undefined && options.earlierBeforeIndex !== null) {
+    const beforeIndex = Number(options.earlierBeforeIndex)
+    if (Number.isFinite(beforeIndex) && beforeIndex >= 0) {
+      params.set('earlierBeforeIndex', String(Math.trunc(beforeIndex)))
+    }
+  }
+  if (options.earlierLimit !== undefined && options.earlierLimit !== null) {
+    const earlierLimit = Number(options.earlierLimit)
+    if (Number.isFinite(earlierLimit)) {
+      params.set('earlierLimit', String(Math.min(50, Math.max(1, Math.trunc(earlierLimit)))))
+    }
+  }
   return `/api/chat/${encodeURIComponent(String(chatId || ''))}/needs-you-context?${params.toString()}`
+}
+
+function orchestratorBriefBotName(brief) {
+  const raw = brief && typeof brief.botName === 'string' ? brief.botName.trim() : ''
+  return raw || '编排助手'
+}
+
+function orchestratorBriefLatestEntries(brief) {
+  const burst = brief && Array.isArray(brief.latestBurst) ? brief.latestBurst : []
+  return burst.filter(
+    (entry) =>
+      entry &&
+      typeof entry === 'object' &&
+      typeof entry.markdown === 'string' &&
+      entry.markdown.trim().length > 0,
+  )
+}
+
+function orchestratorBriefEntryKey(entry) {
+  if (entry && entry.index !== undefined && entry.index !== null) {
+    const index = Number(entry.index)
+    if (Number.isFinite(index)) return `i:${index}`
+  }
+  const markdown = entry && typeof entry.markdown === 'string' ? entry.markdown : ''
+  const timestamp = entry && typeof entry.timestamp === 'string' ? entry.timestamp : ''
+  const role = entry && typeof entry.role === 'string' ? entry.role : ''
+  return `m:${role}:${timestamp}:${markdown}`
+}
+
+function mergeOrchestratorEarlierEntries(existing, incoming) {
+  const older = Array.isArray(incoming) ? incoming : []
+  const current = Array.isArray(existing) ? existing : []
+  const seen = new Set()
+  const merged = []
+  const push = (entry) => {
+    if (!entry || typeof entry !== 'object') return
+    const key = orchestratorBriefEntryKey(entry)
+    if (seen.has(key)) return
+    seen.add(key)
+    merged.push(entry)
+  }
+  for (const entry of older) push(entry)
+  for (const entry of current) push(entry)
+  return merged
+}
+
+function orchestratorEarlierCursor(entries) {
+  const list = Array.isArray(entries) ? entries : []
+  let cursor = null
+  for (const entry of list) {
+    if (!entry || entry.index === undefined || entry.index === null) continue
+    const index = Number(entry.index)
+    if (!Number.isFinite(index)) continue
+    if (cursor === null || index < cursor) cursor = index
+  }
+  return cursor
+}
+
+function orchestratorBriefOverflows(body) {
+  if (!body) return false
+  const scrollHeight = Number(body.scrollHeight) || 0
+  const clientHeight = Number(body.clientHeight) || 0
+  return scrollHeight > clientHeight + 8
 }
 
 function decisionNormalizeOptions(rawOptions) {
@@ -2499,6 +2576,21 @@ function createDecisionSession(chatId) {
       sourceSeqByKey: {},
       sourceBindings: {},
     },
+    orchestratorBrief: {
+      loading: false,
+      loaded: false,
+      error: null,
+      data: null,
+      expanded: false,
+      earlierOpen: false,
+      earlierLoading: false,
+      earlierError: null,
+      earlierEntries: [],
+      hasMoreEarlier: false,
+      windowLimited: false,
+      seq: 0,
+      earlierSeq: 0,
+    },
   }
 }
 
@@ -2549,6 +2641,13 @@ function clearDecisionTransientLoading(detail) {
       dec.refreshingRequestSeq = 0
     }
   }
+  const brief = detail.orchestratorBrief
+  if (brief) {
+    brief.seq = (Number(brief.seq) || 0) + 1
+    brief.earlierSeq = (Number(brief.earlierSeq) || 0) + 1
+    brief.loading = false
+    brief.earlierLoading = false
+  }
 }
 
 function createDetailState(card) {
@@ -2565,6 +2664,7 @@ function createDetailState(card) {
     expandedTools: new Set(),
     decision: session.decision,
     needsContext: session.needsContext,
+    orchestratorBrief: session.orchestratorBrief,
     needsReviewRendered: card.lane === 'needs_confirm',
     autoScrollPending: card.lane !== 'needs_confirm',
   }
@@ -2858,6 +2958,158 @@ function renderNeedsContext() {
   zone.innerHTML = needsSourcePanelHtml()
 }
 
+function orchestratorBriefHtml() {
+  const detail = state.detail
+  const brief = detail && detail.orchestratorBrief
+  if (!brief) return ''
+  const card = state.openCardId ? findCard(state.openCardId) : null
+  const data = brief.data
+  const botName = orchestratorBriefBotName(data)
+  const chatId = (detail && detail.chatId) || (card && card.orchestratorChatId) || ''
+  const originAttrs = `data-action="open-origin-chat" data-chat-id="${esc(chatId)}"`
+  const refreshLabel = brief.loading ? '刷新中…' : '刷新'
+  const refreshDisabled = brief.loading ? ' disabled' : ''
+  const entries = data ? orchestratorBriefLatestEntries(data) : []
+  const countHtml =
+    data && entries.length > 0
+      ? `<span class="orchestrator-brief__count">${entries.length} 条消息</span>`
+      : ''
+  const showEarlierToggle = Boolean(
+    data &&
+      (data.hasMoreEarlier === true || brief.earlierOpen || brief.earlierEntries.length > 0),
+  )
+  const earlierButton = showEarlierToggle
+    ? `<button class="orchestrator-brief__action" type="button" data-action="toggle-orchestrator-earlier" aria-expanded="${brief.earlierOpen ? 'true' : 'false'}">${brief.earlierOpen ? '收起更早对话' : '查看更早对话'}</button>`
+    : ''
+  const head = `<div class="orchestrator-brief__head">
+      <div class="orchestrator-brief__identity">
+        <span class="orchestrator-brief__avatar" aria-hidden="true">${esc(botName.slice(0, 1) || '编')}</span>
+        <h2 class="orchestrator-brief__title">${esc(botName)}最新说明</h2>
+        ${countHtml}
+      </div>
+      <div class="orchestrator-brief__actions">${earlierButton}</div>
+    </div>`
+
+  if (!data) {
+    const stateHtml = brief.error
+      ? `<div class="orchestrator-brief__error" role="alert" data-role="orchestrator-brief-error">${icon('warning', 14)}<span>读取最新说明失败：${esc(brief.error)}</span></div>
+        <div class="orchestrator-brief__state-actions">
+          <button class="orchestrator-brief__action" type="button" data-action="retry-orchestrator-brief">重试</button>
+          <button class="orchestrator-brief__action" type="button" ${originAttrs}>去原对话 ↗</button>
+        </div>`
+      : `<div class="orchestrator-brief__state" aria-busy="true">${icon('refresh', 16, 'tf-spin')}<span>正在读取最新说明…</span></div>`
+    return `<section class="panel orchestrator-brief" data-role="orchestrator-brief" aria-label="${esc(botName)}最新说明">
+      ${head}
+      ${stateHtml}
+    </section>`
+  }
+
+  const waiting = data.waitingForReply === true
+  const waitingHtml = waiting
+    ? `<div class="orchestrator-brief__waiting" role="status" data-role="orchestrator-brief-waiting">
+        ${icon('refresh', 14, 'tf-spin')}
+        <span>已发送最新消息，等待 ${esc(botName)} 回复…</span>
+        <button class="orchestrator-brief__action" type="button" data-action="refresh-orchestrator-brief"${refreshDisabled}>${esc(refreshLabel)}</button>
+      </div>`
+    : ''
+  const errorHtml = brief.error
+    ? `<div class="orchestrator-brief__error" role="alert" data-role="orchestrator-brief-error">${icon('warning', 14)}<span>读取最新说明失败：${esc(brief.error)}</span><button class="orchestrator-brief__action" type="button" data-action="retry-orchestrator-brief">重试</button></div>`
+    : ''
+
+  let contentHtml = ''
+  if (entries.length === 0) {
+    contentHtml = `<div class="orchestrator-brief__empty" data-role="orchestrator-brief-empty">
+        <p class="orchestrator-brief__empty-text">暂无可读的回复记录，可刷新重试或去原对话查看。</p>
+        <div class="orchestrator-brief__state-actions">
+          <button class="orchestrator-brief__action" type="button" data-action="refresh-orchestrator-brief"${refreshDisabled}>${esc(refreshLabel)}</button>
+          <button class="orchestrator-brief__action" type="button" ${originAttrs}>去原对话 ↗</button>
+        </div>
+      </div>`
+  } else {
+    const collapsed = !brief.expanded
+    const entryHtml = entries
+      .map(
+        (entry) =>
+          `<div class="orchestrator-brief__entry md-body needs-source-entry__md">${renderMarkdown(entry.markdown)}</div>`,
+      )
+      .join('')
+    const fadeHtml =
+      collapsed && brief.overflowing
+        ? `<div class="orchestrator-brief__fade" data-role="orchestrator-brief-fade" aria-hidden="true"></div>`
+        : ''
+    const toggleHtml = brief.overflowing
+      ? `<button class="orchestrator-brief__toggle" type="button" data-action="toggle-orchestrator-brief" aria-expanded="${brief.expanded ? 'true' : 'false'}">${brief.expanded ? '收起 ▴' : '展开全文 ▾'}</button>`
+      : ''
+    contentHtml = `<div class="orchestrator-brief__body-wrap">
+        <div class="orchestrator-brief__body${collapsed ? ' is-collapsed' : ''}" id="orchestrator-brief-body">${entryHtml}</div>
+        ${fadeHtml}
+      </div>${toggleHtml}`
+  }
+
+  let earlierHtml = ''
+  if (brief.earlierOpen) {
+    const earlierEntries = Array.isArray(brief.earlierEntries) ? brief.earlierEntries : []
+    const earlierItems = earlierEntries
+      .map(
+        (entry) =>
+          `<div class="orchestrator-brief__earlier-entry md-body needs-source-entry__md">${renderMarkdown(entry.markdown)}</div>`,
+      )
+      .join('')
+    const earlierLoadingHtml = brief.earlierLoading
+      ? `<div class="orchestrator-brief__state" role="status">${icon('refresh', 14, 'tf-spin')}<span>正在加载更早对话…</span></div>`
+      : ''
+    const earlierErrorHtml = brief.earlierError
+      ? `<div class="orchestrator-brief__error" role="alert" data-role="orchestrator-brief-earlier-error">${icon('warning', 14)}<span>读取更早对话失败：${esc(brief.earlierError)}</span><button class="orchestrator-brief__action" type="button" data-action="retry-orchestrator-earlier">重试</button></div>`
+      : ''
+    const moreHtml =
+      brief.hasMoreEarlier && earlierEntries.length > 0
+        ? `<button class="orchestrator-brief__more" type="button" data-action="load-earlier-orchestrator-brief"${brief.earlierLoading ? ' disabled' : ''}>${brief.earlierLoading ? '加载中…' : '加载更早'}</button>`
+        : ''
+    const limitedHtml =
+      !brief.hasMoreEarlier && brief.windowLimited
+        ? `<button class="orchestrator-brief__origin-link" type="button" ${originAttrs}>更早记录请去原对话查看 ↗</button>`
+        : ''
+    const earlierEmptyHtml =
+      earlierEntries.length === 0 && !brief.earlierLoading && !brief.earlierError && !limitedHtml
+        ? `<div class="empty-inline">暂无可展示的更早对话</div>`
+        : ''
+    earlierHtml = `<div class="orchestrator-brief__earlier" data-role="orchestrator-brief-earlier">
+        ${earlierItems}${earlierLoadingHtml}${earlierErrorHtml}${earlierEmptyHtml}${moreHtml}${limitedHtml}
+      </div>`
+  }
+
+  return `<section class="panel orchestrator-brief" data-role="orchestrator-brief" aria-label="${esc(botName)}最新说明">
+    ${head}
+    ${waitingHtml}${errorHtml}${contentHtml}${earlierHtml}
+  </section>`
+}
+
+function renderOrchestratorBrief() {
+  const zone = document.getElementById('orchestrator-brief-zone')
+  if (!zone) return
+  const brief = state.detail && state.detail.orchestratorBrief
+  if (!brief) {
+    zone.innerHTML = ''
+    return
+  }
+  zone.innerHTML = orchestratorBriefHtml()
+  syncOrchestratorBriefOverflow()
+}
+
+function syncOrchestratorBriefOverflow() {
+  const detail = state.detail
+  const brief = detail && detail.orchestratorBrief
+  if (!brief || !brief.data || brief.expanded) return
+  const body = document.getElementById('orchestrator-brief-body')
+  if (!body) return
+  const overflowing = orchestratorBriefOverflows(body)
+  if (brief.overflowing === overflowing) return
+  brief.overflowing = overflowing
+  const zone = document.getElementById('orchestrator-brief-zone')
+  if (!zone) return
+  zone.innerHTML = orchestratorBriefHtml()
+}
+
 function decisionZoneHtml(card) {
   const dec = state.detail && state.detail.decision
   if (!dec) return ''
@@ -3072,6 +3324,7 @@ function renderDetailMain({ preserveScroll = true } = {}) {
       <div class="downstream-list" id="downstream-list"${detail.downstreamOpen ? '' : ' hidden'}>${downstreamRows}</div>
     </section>
     <div id="needs-context-zone">${needsSourcePanelHtml()}</div>
+    ${needsReview ? `<div id="orchestrator-brief-zone">${orchestratorBriefHtml()}</div>` : ''}
     <div id="decision-zone">${decisionZoneHtml(card)}</div>
     ${chatSectionHtml}
     ${
@@ -3090,6 +3343,7 @@ function renderDetailMain({ preserveScroll = true } = {}) {
     else next.scrollTop = previousScroll
   }
   detail.autoScrollPending = false
+  syncOrchestratorBriefOverflow()
 }
 
 function renderFooter() {
@@ -3850,7 +4104,9 @@ async function loadDetailData() {
   renderHeader()
   const needsNow = isNeedsReviewState(findCard(detail.cardId), state.detail && state.detail.decision)
   detail.needsReviewRendered = needsNow
-  if (!needsNow) {
+  if (needsNow) {
+    void loadOrchestratorBrief()
+  } else {
     await loadMessages({ autoScroll: card.lane !== 'needs_confirm' })
   }
 }
@@ -4252,6 +4508,109 @@ async function loadDecision({ silent = false } = {}) {
       }
       if (Object.keys(dec.waitingByKey || {}).length > 0) resumeDecisionWaitIfNeeded(detail)
     }
+  }
+}
+
+async function loadOrchestratorBrief() {
+  if (state.view !== 'detail' || !state.detail) return
+  const detail = state.detail
+  const card = findCard(detail.cardId)
+  if (!card || !detail.orchestratorBrief) return
+  if (!isNeedsReviewState(card, detail.decision)) return
+  const brief = detail.orchestratorBrief
+  const seq = ++brief.seq
+  brief.loading = true
+  brief.error = null
+  if (!detail.chatId) {
+    brief.loaded = true
+    brief.loading = false
+    brief.error = '暂无可读取的编排会话'
+    renderOrchestratorBrief()
+    return
+  }
+  renderOrchestratorBrief()
+  try {
+    const data = await api(
+      needsYouContextPath(detail.chatId, {
+        source: 'orchestrator',
+        limit: 6,
+        includeOrchestratorBrief: true,
+      }),
+      { timeout: 10000 },
+    )
+    if (state.view !== 'detail' || state.detail !== detail || seq !== brief.seq) return
+    const payload =
+      data && data.orchestratorBrief && typeof data.orchestratorBrief === 'object'
+        ? data.orchestratorBrief
+        : null
+    if (!payload) {
+      brief.loaded = true
+      brief.loading = false
+      brief.error = '响应缺少编排助手说明'
+      renderOrchestratorBrief()
+      return
+    }
+    brief.data = payload
+    brief.loaded = true
+    brief.loading = false
+    brief.error = null
+    brief.hasMoreEarlier = payload.hasMoreEarlier === true
+    brief.windowLimited = payload.windowLimited === true
+    renderOrchestratorBrief()
+  } catch (error) {
+    if (state.view !== 'detail' || state.detail !== detail || seq !== brief.seq) return
+    brief.loaded = true
+    brief.loading = false
+    brief.error = (error && error.message) || '请稍后重试'
+    renderOrchestratorBrief()
+    if (error && error.status === 0) noteFailure()
+  }
+}
+
+async function loadOrchestratorEarlier({ beforeIndex = null } = {}) {
+  if (state.view !== 'detail' || !state.detail) return
+  const detail = state.detail
+  const brief = detail.orchestratorBrief
+  if (!brief || !detail.chatId) return
+  const seq = ++brief.earlierSeq
+  brief.earlierLoading = true
+  brief.earlierError = null
+  renderOrchestratorBrief()
+  const options = {
+    source: 'orchestrator',
+    includeOrchestratorBrief: true,
+    includeEarlier: true,
+    earlierLimit: 10,
+  }
+  if (beforeIndex !== null && beforeIndex !== undefined && Number.isFinite(Number(beforeIndex))) {
+    options.earlierBeforeIndex = Math.max(0, Math.trunc(Number(beforeIndex)))
+  }
+  try {
+    const data = await api(needsYouContextPath(detail.chatId, options), { timeout: 10000 })
+    if (state.view !== 'detail' || state.detail !== detail || seq !== brief.earlierSeq) return
+    const payload =
+      data && data.orchestratorBrief && typeof data.orchestratorBrief === 'object'
+        ? data.orchestratorBrief
+        : null
+    if (!payload) {
+      brief.earlierLoading = false
+      brief.earlierError = '响应缺少更早对话'
+      renderOrchestratorBrief()
+      return
+    }
+    const incoming = Array.isArray(payload.earlierEntries) ? payload.earlierEntries : []
+    brief.earlierEntries = mergeOrchestratorEarlierEntries(brief.earlierEntries, incoming)
+    brief.hasMoreEarlier = payload.hasMoreEarlier === true
+    brief.windowLimited = payload.windowLimited === true
+    brief.earlierLoading = false
+    brief.earlierError = null
+    renderOrchestratorBrief()
+  } catch (error) {
+    if (state.view !== 'detail' || state.detail !== detail || seq !== brief.earlierSeq) return
+    brief.earlierLoading = false
+    brief.earlierError = (error && error.message) || '请稍后重试'
+    renderOrchestratorBrief()
+    if (error && error.status === 0) noteFailure()
   }
 }
 
@@ -5474,6 +5833,47 @@ function handleClick(event) {
         from: 'detail',
         closed: decisionDetailClosed(state.detail),
       })
+      return
+    }
+    case 'toggle-orchestrator-brief': {
+      if (!state.detail || !state.detail.orchestratorBrief) return
+      const brief = state.detail.orchestratorBrief
+      brief.expanded = !brief.expanded
+      renderOrchestratorBrief()
+      return
+    }
+    case 'refresh-orchestrator-brief':
+    case 'retry-orchestrator-brief':
+      void loadOrchestratorBrief()
+      return
+    case 'toggle-orchestrator-earlier': {
+      if (!state.detail || !state.detail.orchestratorBrief) return
+      const brief = state.detail.orchestratorBrief
+      if (brief.earlierOpen) {
+        brief.earlierOpen = false
+        renderOrchestratorBrief()
+        return
+      }
+      brief.earlierOpen = true
+      brief.earlierError = null
+      if (brief.earlierEntries.length === 0) void loadOrchestratorEarlier()
+      else renderOrchestratorBrief()
+      return
+    }
+    case 'load-earlier-orchestrator-brief': {
+      if (!state.detail || !state.detail.orchestratorBrief) return
+      const brief = state.detail.orchestratorBrief
+      if (brief.earlierLoading) return
+      const cursor = orchestratorEarlierCursor(brief.earlierEntries)
+      if (cursor === null) return
+      void loadOrchestratorEarlier({ beforeIndex: cursor })
+      return
+    }
+    case 'retry-orchestrator-earlier': {
+      if (!state.detail || !state.detail.orchestratorBrief) return
+      const brief = state.detail.orchestratorBrief
+      if (brief.earlierLoading) return
+      void loadOrchestratorEarlier({ beforeIndex: orchestratorEarlierCursor(brief.earlierEntries) })
       return
     }
     case 'view-source-quote':

@@ -21,6 +21,7 @@
   let approvalDenied = false
   let lastSendPost = null
   let disconnected = scenario === 'disconnected'
+  let orchestratorBriefFailedOnce = false
   // `disconnected-recover` starts connected so the board (and its write controls) renders, drops
   // offline after 1.2s long enough for two heartbeat failures, then comes back online. That lets a
   // replay prove both the disabled write controls and the automatic reconnect refresh.
@@ -166,9 +167,199 @@
     ]
     return { ...base, entries: entries.slice(0, limit), truncated: entries.length > limit }
   }
+  function queryBoolFlag(url, name) {
+    const raw = url.searchParams.get(name)
+    return raw === '1' || raw === 'true'
+  }
+
+  function buildOrchestratorBriefSample(chatId, url, source) {
+    if (source === 'downstream') return null
+    if (!queryBoolFlag(url, 'includeOrchestratorBrief')) return null
+    const earlierRequested =
+      queryBoolFlag(url, 'includeEarlier') || url.searchParams.has('earlierBeforeIndex')
+    const beforeRaw = url.searchParams.get('earlierBeforeIndex')
+    let earlierBeforeIndex
+    if (beforeRaw !== null && beforeRaw !== '') {
+      const parsed = Number(beforeRaw)
+      if (Number.isInteger(parsed) && parsed >= 0) earlierBeforeIndex = parsed
+    }
+    const limitRaw = Number(url.searchParams.get('earlierLimit'))
+    const earlierLimit = Number.isFinite(limitRaw)
+      ? Math.min(50, Math.max(1, Math.trunc(limitRaw)))
+      : 10
+    const closed = chatClosed.has(chatId)
+
+    let botName = '编排助手'
+    let latestBurst = [
+      {
+        role: 'assistant',
+        markdown: '最新结论已整理完成，请确认下方待拍板项后继续推进。',
+        index: 1,
+        speakerKind: 'bot',
+        speakerName: '编排助手',
+        isLatest: true,
+      },
+    ]
+    let waitingForReply = false
+    let latestUserMarkdown
+    let windowLimited = false
+    let earlierPool = []
+
+    if (scenario === 'orchestrator-brief-short') {
+      latestBurst = [
+        {
+          role: 'assistant',
+          markdown: '已整理本轮结论：**无需额外改动**，下方拍板项确认后即可继续推进。',
+          index: 1,
+          speakerKind: 'bot',
+          speakerName: '编排助手',
+          isLatest: true,
+        },
+      ]
+    } else if (scenario === 'orchestrator-brief-long') {
+      latestBurst = [
+        {
+          role: 'assistant',
+          markdown: [
+            '## 发布前检查摘要',
+            '',
+            '已完成灰度环境回归验证，以下配置变更需要在合并主干前确认：',
+            '',
+            '- 默认排序变更仅影响新创建的任务视图，已保存的个人视图保持原有排序。',
+            '- 缓存键 `workspace_cache_v2` 已在预发环境生效，旧键清理窗口为 15 分钟。',
+            '- 回滚脚本与回滚演练记录已归档，回滚命令保持幂等。',
+            '',
+            '| 配置项 | 当前值 | 影响范围 | 备注 |',
+            '| :--- | :--- | :--- | :--- |',
+            '| default_sort | updated_at_desc | 所有新创建的任务视图与筛选结果 | 用户手动切换后保留本地偏好，不会回写服务端 |',
+            '| cache_namespace | workspace_cache_v2 | 预发与生产环境的缓存读写 | 旧键双写窗口为 15 分钟，确认后分批清理 |',
+            '| rollback_ttl | 3600s | 发布回滚与重试任务 | 超时后需要人工重新触发回滚检查 |',
+            '',
+            '```ts',
+            'const summary = await evaluateRelease({ defaultSort: "updated_at_desc", cacheNamespace: "workspace_cache_v2", rollbackTtlSeconds: 3600, verifyChecksum: true, dryRun: false, maxRetries: 5 })',
+            'console.log(summary)',
+            '```',
+            '',
+            '如需调整发布窗口，请在下方对应待拍板卡片中补充说明并提交；如需完整历史，可展开更早对话或前往原对话。',
+          ].join('\n'),
+          index: 3,
+          speakerKind: 'bot',
+          speakerName: '编排助手',
+          isLatest: true,
+        },
+      ]
+    } else if (scenario === 'orchestrator-brief-burst') {
+      latestBurst = [
+        {
+          role: 'assistant',
+          markdown: [
+            '## 回归验证报告',
+            '',
+            '- 已完成接口契约、头像加载与断点续传三条主路径回归。',
+            '- 390px 窄屏下表格与代码块均可横向滚动，无整页横向溢出。',
+            '- 待确认项的选项、草稿与提交冲突提示均保持正常。',
+          ].join('\n'),
+          index: 3,
+          speakerKind: 'bot',
+          speakerName: '编排助手',
+          isLatest: false,
+        },
+        {
+          role: 'assistant',
+          markdown: '补充：以上为结论摘要，请确认下方待拍板项后继续推进。',
+          index: 4,
+          speakerKind: 'bot',
+          speakerName: '编排助手',
+          isLatest: true,
+        },
+      ]
+    } else if (scenario === 'orchestrator-brief-earlier') {
+      windowLimited = true
+      latestBurst = [
+        {
+          role: 'assistant',
+          markdown: '最新结论：发布窗口与回滚策略已核对，请确认下方待拍板项。',
+          index: 30,
+          speakerKind: 'bot',
+          speakerName: '编排助手',
+          isLatest: true,
+        },
+      ]
+      earlierPool = []
+      for (let i = 0; i < 25; i += 1) {
+        earlierPool.push({
+          role: i % 3 === 2 ? 'assistant' : 'user',
+          markdown: `第 ${i + 1} 条历史对话：讨论了发布窗口与回滚演练安排，记录编号 #${i + 1}。`,
+          timestamp: `10:${String(i).padStart(2, '0')}`,
+          index: i,
+          speakerKind: i % 3 === 2 ? 'bot' : 'owner',
+          speakerName: i % 3 === 2 ? '编排助手' : '你',
+        })
+      }
+    } else if (scenario === 'orchestrator-brief-waiting') {
+      waitingForReply = true
+      latestUserMarkdown = '请先确认回滚窗口，再继续下一阶段。'
+      latestBurst = [
+        {
+          role: 'assistant',
+          markdown: '上一轮结论：已整理完接口契约与回归结果，等待你的回复后继续。',
+          index: 3,
+          speakerKind: 'bot',
+          speakerName: '编排助手',
+          isLatest: true,
+        },
+      ]
+    } else if (scenario === 'orchestrator-brief-error') {
+      latestBurst = [
+        {
+          role: 'assistant',
+          markdown: '重试成功：已恢复读取最新说明，请确认下方待拍板项。',
+          index: 1,
+          speakerKind: 'bot',
+          speakerName: '编排助手',
+          isLatest: true,
+        },
+      ]
+    }
+
+    const brief = {
+      botName,
+      latestBurst,
+      waitingForReply,
+      ...(latestUserMarkdown !== undefined ? { latestUserMarkdown } : {}),
+      hasMoreEarlier: earlierPool.length > 0,
+      windowLimited,
+      closed,
+    }
+    if (earlierRequested) {
+      const pool =
+        earlierBeforeIndex !== undefined
+          ? earlierPool.filter((entry) => entry.index < earlierBeforeIndex)
+          : earlierPool
+      const page = pool.slice(-earlierLimit)
+      brief.earlierEntries = page
+      brief.hasMoreEarlier = pool.length > page.length
+    }
+    return brief
+  }
+
   function needsYouContextSample(chatId, url) {
     const source = url.searchParams.get('source') === 'downstream' ? 'downstream' : 'orchestrator'
     const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit')) || 10))
+    if (
+      scenario === 'orchestrator-brief-error' &&
+      source !== 'downstream' &&
+      queryBoolFlag(url, 'includeOrchestratorBrief') &&
+      !orchestratorBriefFailedOnce
+    ) {
+      orchestratorBriefFailedOnce = true
+      return {
+        __error: true,
+        status: 500,
+        body: { error: 'orchestrator_brief_unavailable', message: '读取编排助手说明失败（预览模拟错误）' },
+      }
+    }
+    const orchestratorBrief = buildOrchestratorBriefSample(chatId, url, source)
     const richScenarios = [
       'v090-needs-you',
       'v090-needs-you-closed',
@@ -360,6 +551,7 @@
       },
       downstreamChatId: rich ? 'chat-pm' : undefined,
       downstreamBotName: rich ? 'Coordinator Bot' : undefined,
+      ...(orchestratorBrief ? { orchestratorBrief } : {}),
     }
   }
   function todo(id, title, description, minutesAgo, targetBot, project) {

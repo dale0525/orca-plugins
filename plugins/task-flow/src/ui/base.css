@@ -50,6 +50,21 @@
   /* The blocked duration keeps a high-contrast red in light mode; dark uses #fca5a5 at 100%. */
   --tf-danger-strong: #b91c1c;
 
+  /* #85 orchestrator brief card: assistant surface reads as a quiet inset on the white card. */
+  --tf-assistant-card-bg: #f8fafc;
+  --tf-assistant-card-border: #cbd5e1;
+  --tf-assistant-avatar-bg: #eff6ff;
+  --tf-assistant-avatar-text: #1d4ed8;
+  --tf-assistant-fade-from: rgba(248, 250, 252, 0);
+  --tf-assistant-fade-to: #f8fafc;
+
+  /* Markdown surfaces (light) — same values as mobile/app.css, every pair ≥ 4.5:1. */
+  --tf-md-code-bg: #eef2f7;
+  --tf-md-code-border: #d8dee4;
+  --tf-md-table-head-bg: #eef2f7;
+  --tf-md-quote-border: #c7d0da;
+  --tf-md-quote-text: #4b5563;
+
   --tf-working-soft: color-mix(in srgb, var(--tf-working) 12%, transparent);
   --tf-working-line: color-mix(in srgb, var(--tf-working) 32%, transparent);
   --tf-blocked-soft: color-mix(in srgb, var(--tf-blocked) 12%, transparent);
@@ -101,6 +116,20 @@ html.dark {
   --tf-delivered-status: #94a3b8;
   --tf-delivered-meta: #8c909f;
   --tf-danger-strong: #fca5a5;
+
+  --tf-assistant-card-bg: #141b26;
+  --tf-assistant-card-border: #2b384d;
+  --tf-assistant-avatar-bg: #1e2f4d;
+  --tf-assistant-avatar-text: #93c5fd;
+  --tf-assistant-fade-from: rgba(20, 27, 38, 0);
+  --tf-assistant-fade-to: #141b26;
+
+  /* Markdown surfaces (dark) — same values as mobile/app.css, every pair ≥ 4.5:1. */
+  --tf-md-code-bg: #232b39;
+  --tf-md-code-border: #2d3542;
+  --tf-md-table-head-bg: #1f2733;
+  --tf-md-quote-border: #333c4d;
+  --tf-md-quote-text: #a8b3c2;
 }
 
 *,

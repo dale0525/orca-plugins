@@ -881,6 +881,51 @@
     )
   }
 
+  /* ---- #85 desktop drawer scenarios (orchestrator brief + delivery closeout) --------------- */
+  const tf85Scenarios = [
+    'tf85-a-short',
+    'tf85-a-long',
+    'tf85-a-burst',
+    'tf85-a-earlier',
+    'tf85-a-waiting',
+    'tf85-a-error',
+    'tf85-b-delivered',
+    'tf85-b-send-ok',
+    'tf85-b-send-fail',
+    'tf85-b-closed',
+    'tf85-b-finish-ok',
+    'tf85-b-finish-blocked',
+  ]
+  if (tf85Scenarios.indexOf(scenario) >= 0) {
+    const isDeliveryScenario = scenario.indexOf('tf85-b-') === 0
+    sessionCards.unshift(
+      card({
+        cardId: 'chat-tf85',
+        orchestratorChatId: 'chat-tf85',
+        orchestratorBotId: 'bot-orchestrator',
+        avatar: A.initials('OR', 'tone-1'),
+        title: '报表导出默认排序与缓存策略升级',
+        lane: 'needs_confirm',
+        subStatus: isDeliveryScenario ? '已交付·待收尾' : '等待你确认',
+        targetBots: [],
+        projects: ['示例项目'],
+        branches: ['feat/export-sort'],
+        activityText: isDeliveryScenario
+          ? '本轮任务已交付，等待你确认收尾'
+          : '已经梳理好发布背景，等你确认落地口径',
+        participants: [],
+        activeWorkerCount: 0,
+        workers: [],
+        waitingSince: NOW - 40 * MINUTE,
+        confirmSummary: isDeliveryScenario
+          ? '交付总结已回传，可直接查看并决定是否收尾'
+          : '待拍板事项与背景说明已汇总',
+        embeddedNodes: [],
+        updatedAt: NOW - 2 * MINUTE,
+      }),
+    )
+  }
+
   const inspection = {
     cardId: 'chat-root',
     isClean: false,
@@ -2413,9 +2458,244 @@
     }
   }
 
+  /* #85 desktop preview fixtures: neutral generic copy, dynamic bot names, no private data. */
+  let tf85SendAttempts = 0
+  let tf85Waiting = false
+  let tf85ContextAttempts = 0
+
+  function tf85EarlierPool() {
+    const entries = []
+    for (let index = 0; index < 28; index += 1) {
+      const isOwner = index % 5 === 2
+      entries.push({
+        role: isOwner ? 'user' : 'assistant',
+        markdown: isOwner
+          ? `第 ${index + 1} 轮：先确认导出排序口径与缓存灰度节奏，再继续推进。`
+          : `第 ${index + 1} 轮回复：已记录当前选择，并同步更新发布核对清单。`,
+        index,
+        timestamp: `14:${String(index).padStart(2, '0')}`,
+        speakerKind: isOwner ? 'owner' : 'bot',
+        speakerName: isOwner ? '你' : '编排助手',
+      })
+    }
+    return entries
+  }
+
+  function tf85LongMarkdown() {
+    return [
+      '## 本轮变更摘要',
+      '',
+      '已完成导出报表模块的默认排序规则与缓存键结构升级，导出查询默认注入 `export_sort_order` 参数以统一时间倒序输出，并将缓存命名空间切换至 `cache_key_v2`，隔离旧版分页缓存污染。',
+      '',
+      '### 验收清单',
+      '',
+      '- 单元测试全部通过（含默认排序边界与缓存失效用例，共 28 项）',
+      '- 构建产物无警告，类型检查与静态扫描均零报错',
+      '- 明暗双主题对比度达标，导出状态提示与表格排版显示正常',
+      '- 灰度开关保留旧键兼容过渡，可随时热回滚到旧口径',
+      '',
+      '| 模块 | 变更内容 | 验证结果 |',
+      '| --- | --- | --- |',
+      '| 导出查询器 | 接入 `export_sort_order` 默认倒序 | 12/12 用例通过 |',
+      '| 缓存适配层 | 启用 `cache_key_v2` 键前缀 | 命中率 99.2% |',
+      '| 任务调度器 | 同步旧版导出参数透传兼容 | 回归测试通过 |',
+      '',
+      '```ts',
+      'const sort = exportSortOrder ?? "updated_at_desc"',
+      'const cacheKey = buildCacheKey({ tenant, filterDigest })',
+      '```',
+      '',
+      '> 发布前已保留旧键兼容过渡开关，灰度期间若检测到未升级客户端请求，将自动回退读取旧缓存键并记录审计标记，确认全量稳定后再统一下线。',
+      '',
+      '### 回滚预案',
+      '',
+      '1. 配置中心关闭 `export_sort_order` 灰度开关，恢复旧排序规则。',
+      '2. 缓存层继续双写一个版本，确认旧键零命中后再统一清理。',
+      '3. 观察监控指标 30 分钟，确认导出耗时与错误率无异常后完成收尾。',
+      '',
+      '补充说明：以上为中等长度的完整交付报告，用于验证 250px 渐隐折叠、展开全文与 Markdown 表格/代码块在 600px 抽屉内的横向滚动表现。',
+    ].join('\n')
+  }
+
+  function tf85BriefFixture(input) {
+    const botName = '编排助手'
+    const includeEarlier = Boolean(input && input.includeEarlier)
+    const beforeIndex =
+      input && typeof input.earlierBeforeIndex === 'number' && Number.isFinite(input.earlierBeforeIndex)
+        ? Math.trunc(input.earlierBeforeIndex)
+        : undefined
+    const pool = tf85EarlierPool()
+    const filtered = beforeIndex !== undefined ? pool.filter((entry) => entry.index < beforeIndex) : pool
+    const page = includeEarlier ? filtered.slice(-10) : undefined
+    const hasMoreEarlier = includeEarlier
+      ? filtered.length > (page ? page.length : 0)
+      : pool.length > 0
+    const windowLimited = scenario === 'tf85-a-earlier' || scenario === 'tf85-b-delivered'
+    const base = {
+      botName,
+      latestBurst: [{ role: 'assistant', markdown: '已完成发布前核对，当前没有额外的风险项需要补充。' }],
+      waitingForReply: false,
+      hasMoreEarlier,
+      windowLimited,
+      closed: scenario === 'tf85-b-closed',
+      ...(page ? { earlierEntries: page } : {}),
+    }
+    if (scenario === 'tf85-a-short') {
+      return base
+    }
+    if (scenario === 'tf85-a-long') {
+      return { ...base, latestBurst: [{ role: 'assistant', markdown: tf85LongMarkdown() }] }
+    }
+    if (scenario === 'tf85-a-burst') {
+      return {
+        ...base,
+        latestBurst: [
+          { role: 'assistant', markdown: tf85LongMarkdown() },
+          { role: 'assistant', markdown: '已创建 2 张待确认卡片，请你按发布口径逐项拍板。' },
+        ],
+      }
+    }
+    if (scenario === 'tf85-a-earlier' || scenario === 'tf85-b-delivered') {
+      return {
+        ...base,
+        latestBurst: [
+          {
+            role: 'assistant',
+            markdown:
+              scenario === 'tf85-b-delivered' ? tf85LongMarkdown() : base.latestBurst[0].markdown,
+          },
+        ],
+      }
+    }
+    if (scenario === 'tf85-a-waiting') {
+      return {
+        ...base,
+        waitingForReply: true,
+        latestUserMarkdown: '请补充发布窗口的验收清单与回滚步骤。',
+        latestBurst: [{ role: 'assistant', markdown: '上一轮回复：发布清单与回滚开关已整理完毕，供你随时查看。' }],
+      }
+    }
+    if (scenario === 'tf85-a-error') {
+      return base
+    }
+    if (scenario === 'tf85-b-delivered') {
+      return base
+    }
+    if (scenario === 'tf85-b-closed') {
+      return {
+        ...base,
+        closed: true,
+        latestBurst: [{ role: 'assistant', markdown: tf85LongMarkdown() }],
+      }
+    }
+    if (scenario === 'tf85-b-send-ok' || scenario === 'tf85-b-send-fail') {
+      if (tf85Waiting) {
+        return {
+          ...base,
+          waitingForReply: true,
+          latestUserMarkdown: '请补充发布窗口的验收清单。',
+          latestBurst: [{ role: 'assistant', markdown: '上一轮回复：默认排序与缓存策略已升级完成，请确认是否收尾。' }],
+        }
+      }
+      return {
+        ...base,
+        latestBurst: [{ role: 'assistant', markdown: '默认排序与缓存策略已升级完成，请确认是否收尾。' }],
+      }
+    }
+    if (scenario === 'tf85-b-finish-ok' || scenario === 'tf85-b-finish-blocked') {
+      return {
+        ...base,
+        latestBurst: [{ role: 'assistant', markdown: '本轮任务已完成并通过验收，请查看总结后完成收尾。' }],
+      }
+    }
+    return base
+  }
+
+  function tf85Context(input) {
+    const chatId = (input && input.chatId) || 'chat-tf85'
+    const isReview = scenario.indexOf('tf85-a-') === 0
+    const items = isReview
+      ? [
+          {
+            itemNumber: 501,
+            itemVersion: 2,
+            decisionId: 'dec-tf85-501',
+            title: '导出报表默认排序',
+            ask: '是否将按更新时间倒序设为所有视图的默认排序？',
+            status: 'needs_you',
+            question: {
+              text: '是否将按更新时间倒序设为所有视图的默认排序？',
+              decisions: [
+                {
+                  question: '是否将按更新时间倒序设为所有视图的默认排序？',
+                  options: [
+                    { label: '是，统一改为按更新时间倒序', recommended: true },
+                    { label: '仅对新建视图生效，保留旧视图排序' },
+                  ],
+                  multi: false,
+                },
+              ],
+              imageCount: 0,
+            },
+            coreSummary: '新版导出列顺序调整，需要确认默认排序是否对所有既有视图生效。',
+          },
+          ...(scenario === 'tf85-a-long'
+            ? [
+                {
+                  itemNumber: 502,
+                  itemVersion: 1,
+                  decisionId: 'dec-tf85-502',
+                  title: '旧版缓存键清理',
+                  ask: '本次发布前是否需要同步清理旧版缓存键？',
+                  status: 'needs_you',
+                  question: {
+                    text: '本次发布前是否需要同步清理旧版缓存键？',
+                    decisions: [
+                      {
+                        question: '本次发布前是否需要同步清理旧版缓存键？',
+                        options: [
+                          { label: '发布脚本自动清理旧键', recommended: true },
+                          { label: '保留双写过渡一个版本' },
+                        ],
+                        multi: false,
+                      },
+                    ],
+                    imageCount: 0,
+                  },
+                  coreSummary: '巡检发现测试环境仍有旧版缓存键读命中，需要确认清理策略。',
+                },
+              ]
+            : []),
+        ]
+      : []
+    const brief = tf85BriefFixture(input)
+    return {
+      chatId,
+      closed: scenario === 'tf85-b-closed',
+      ...(items.length > 0
+        ? { itemNumber: items[0].itemNumber, itemVersion: items[0].itemVersion, decisionId: items[0].decisionId }
+        : {}),
+      items,
+      storedDecisions: [],
+      question:
+        items.length > 0
+          ? items[0].question
+          : { text: '', gist: '交付总结', decisions: [], imageCount: 0 },
+      explanation: {
+        source: 'orchestrator',
+        sourceChatId: chatId,
+        sourceBotName: brief.botName,
+        entries: brief.latestBurst,
+        hasMore: brief.hasMoreEarlier,
+      },
+      orchestratorBrief: brief,
+    }
+  }
+
   // v0.9.0 T0: minimal, contract-valid needs-you context sample for the on-demand RPC probe. The
   // v0.14.0 desktop scenarios above use the richer flattened data; other scenarios keep this stub.
   function needsYouContextSample(input) {
+    if (scenario.indexOf('tf85-') === 0) return tf85Context(input)
     if (
       scenario === 'needs-you-review' ||
       scenario === 'needs-you-conflict' ||
@@ -2574,7 +2854,45 @@
       case 'taskflow.getNeedsYouContext':
         // On-demand only; never part of the 15s snapshot.
         if (scenario === 'needs-you-error') throw new Error('预览模拟的 agentRead 拉取失败')
+        if (scenario === 'tf85-a-error') {
+          tf85ContextAttempts += 1
+          if (tf85ContextAttempts === 1) {
+            throw new Error('读取会话记录失败，请稍后重试（预览模拟）')
+          }
+        }
         return needsYouContextSample(input)
+      case 'taskflow.sendChatMessage': {
+        const text = typeof input?.text === 'string' ? input.text : ''
+        const clientRequestId = typeof input?.clientRequestId === 'string' ? input.clientRequestId : ''
+        const now = input?.now === true
+        window.__TF_LAST_SEND__ = {
+          chatId: input?.chatId ?? '',
+          text,
+          clientRequestId,
+          now,
+          at: Date.now(),
+        }
+        if (scenario === 'tf85-b-closed') {
+          const error = new Error('该会话已关闭，仅支持查看历史')
+          error.status = 409
+          error.code = 'chat_closed'
+          throw error
+        }
+        if (scenario === 'tf85-b-send-fail' && tf85SendAttempts === 0) {
+          tf85SendAttempts += 1
+          const error = new Error('发送失败，请稍后重试（预览模拟）')
+          error.status = 502
+          error.code = 'send_failed'
+          throw error
+        }
+        if (scenario === 'tf85-b-send-fail') tf85SendAttempts += 1
+        if (scenario === 'tf85-b-send-ok' || scenario === 'tf85-b-send-fail') tf85Waiting = true
+        return {
+          ok: true,
+          requestId: clientRequestId || `mock-req-${Date.now()}`,
+          delivery: now ? 'interrupted' : 'sent',
+        }
+      }
       case 'taskflow.getWorkerApproval': {
         const dispatchId = String((input && input.dispatchId) || '')
         if (scenario === 'approval-yes' && !approvalDenied && dispatchId === 'ctx-approval-1') {
@@ -2866,7 +3184,8 @@
           return { ok: true, lane: input?.toLane ?? 'unassigned', requiresInspection: false }
         }
         const target = sessionCards.find((entry) => entry.cardId === input.cardId)
-        const cleanScenario = scenario === 'cleanup-clean' || scenario === 'archived-clean'
+        const cleanScenario =
+          scenario === 'cleanup-clean' || scenario === 'archived-clean' || scenario === 'tf85-b-finish-ok'
         if (cleanScenario) {
           if (target) {
             target.lane = 'done'
@@ -2898,7 +3217,10 @@
           return { ok: true, lane: 'done', requiresInspection: false }
         }
         // Safety redline: plain Chinese reasons only, no modal / multi-tier choice.
-        const reasons = ['仍有 2 项待你拍板的事项', '仍有 1 个活跃 Worker']
+        const reasons =
+          scenario === 'tf85-b-finish-blocked'
+            ? ['仍有 1 个活跃 Worker：codex(ctx-demo)', '仍有 1 个下游会话尚未回传交付结论']
+            : ['仍有 2 项待你拍板的事项', '仍有 1 个活跃 Worker']
         return {
           ok: true,
           lane: target?.lane ?? 'in_progress',
@@ -3454,15 +3776,29 @@
   /* v0.9.0 Wave 2 deep links: `?open=needs-you` clicks the first「待你确认」card so the wide review
      drawer is screenshot-stable; `?open=workers` expands the first in-progress bot's worker list. */
   const openParam = params.get('open')
-  if (openParam === 'needs-you' || openParam === 'workers') {
+  if (openParam === 'needs-you' || openParam === 'needs-you-finish' || openParam === 'workers') {
     window.addEventListener('load', function () {
       const startedAt = Date.now()
+      let needsYouCardClicked = false
       const tick = function () {
         if (openParam === 'needs-you') {
           const card = document.querySelector('.tf-card[data-lane="needs_confirm"]')
           if (card) {
             card.click()
             return
+          }
+        } else if (openParam === 'needs-you-finish') {
+          const finishButton = document.querySelector('#needs-you-drawer-root [data-ny="finish"]')
+          if (finishButton) {
+            finishButton.click()
+            return
+          }
+          if (!needsYouCardClicked) {
+            const card = document.querySelector('.tf-card[data-lane="needs_confirm"]')
+            if (card) {
+              needsYouCardClicked = true
+              card.click()
+            }
           }
         } else {
           const toggle = document.querySelector('.tf-column[data-lane="in_progress"] [data-action="toggle-branch"]')

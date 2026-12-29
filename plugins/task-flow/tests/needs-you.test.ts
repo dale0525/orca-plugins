@@ -873,7 +873,7 @@ test('mounted drawer renders all cards at once, supports cancel/free-text/source
     assert.doesNotMatch(html, /tf-ny-option is-selected/, 'no recommended option is preselected')
     let contextCalls = calls.filter((call) => call.name === 'taskflow.getNeedsYouContext')
     assert.equal(contextCalls.length, 1)
-    assert.deepEqual(contextCalls[0]?.input, { chatId: 'chat-ny-review', limit: 8 })
+    assert.deepEqual(contextCalls[0]?.input, { chatId: 'chat-ny-review', limit: 8, includeOrchestratorBrief: true })
 
     // Card 1 · select recommended option -> green recommended pill + cancel hint.
     harness.handlers.click!({ target: actionTarget({ cardKey: 'item:405', nyOption: 'item:405|0:0' }) })

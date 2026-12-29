@@ -1,0 +1,802 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { mountNeedsYouDrawer, needsYouTextLength } from '../src/ui/drawer.ts'
+import type { NeedsYouContextResponse, NeedsYouExplanationEntry, OrchestratorBrief } from '../src/protocol.ts'
+
+type FakeHandler = (event: unknown) => void
+
+function makeFakeRoot(options: { scrollHeight?: number; clientHeight?: number } = {}) {
+  let html = ''
+  const classes = new Set<string>()
+  const handlers: Record<string, FakeHandler> = {}
+  const bodyMeasure = {
+    scrollHeight: options.scrollHeight ?? 0,
+    clientHeight: options.clientHeight ?? 0,
+  }
+  let activeElement: any = {
+    dataset: {},
+    focus() {
+      activeElement = innerFocus
+    },
+  }
+  const innerFocus = {
+    dataset: {} as Record<string, string>,
+    scrollTop: 0,
+    focus() {
+      activeElement = innerFocus
+    },
+  }
+  const root: any = {
+    get innerHTML() {
+      return html
+    },
+    set innerHTML(value: string) {
+      html = value
+      if (activeElement === innerFocus) activeElement = { dataset: {}, focus() {} }
+    },
+    classList: {
+      add(name: string) {
+        classes.add(name)
+      },
+      remove(name: string) {
+        classes.delete(name)
+      },
+      contains(name: string) {
+        return classes.has(name)
+      },
+    },
+    addEventListener(type: string, handler: FakeHandler) {
+      handlers[type] = handler
+    },
+    querySelector(selector: string) {
+      if (selector === '[data-ny-brief-body]') return bodyMeasure
+      return innerFocus
+    },
+    contains(node: unknown) {
+      return node === innerFocus
+    },
+  }
+  ;(globalThis as { document?: unknown }).document = {
+    get activeElement() {
+      return activeElement
+    },
+    set activeElement(value: unknown) {
+      activeElement = value
+    },
+  }
+  return {
+    root,
+    handlers,
+    classes,
+    bodyMeasure,
+    getHtml: () => html,
+    isFocusedInside: () => activeElement === innerFocus,
+  }
+}
+
+function actionTarget(options: { ny?: string; disabled?: boolean }): unknown {
+  const target: any = {
+    dataset: { ...(options.ny != null ? { ny: options.ny } : {}) },
+    disabled: Boolean(options.disabled),
+    closest(selector: string) {
+      if (selector === '[data-ny-deny]') return null
+      if (selector === '[data-ny-option]') return null
+      if (selector === '[data-ny-source]') return null
+      if (selector === '[data-ny-summary]') return null
+      if (selector === '[data-ny-refresh-card]') return null
+      if (selector === '[data-ny]') return options.ny != null ? target : null
+      if (selector === '[data-ny="backdrop"]') return options.ny === 'backdrop' ? target : null
+      return null
+    },
+  }
+  return target
+}
+
+function replyInputTarget(value: string): unknown {
+  return {
+    dataset: { nyReply: '1' },
+    value,
+    closest() {
+      return null
+    },
+  }
+}
+
+function replyNowTarget(checked: boolean): unknown {
+  return {
+    dataset: { nyReplyNow: '1' },
+    checked,
+    closest() {
+      return null
+    },
+  }
+}
+
+async function tick(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  await new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+function brief(overrides: Partial<OrchestratorBrief> = {}): OrchestratorBrief {
+  return {
+    botName: '编排助手',
+    latestBurst: [{ role: 'assistant', markdown: '## 最新说明\n\n已核对当前发布计划。' }],
+    waitingForReply: false,
+    hasMoreEarlier: false,
+    windowLimited: false,
+    closed: false,
+    ...overrides,
+  }
+}
+
+function entry(index: number, markdown: string): NeedsYouExplanationEntry {
+  return {
+    role: index % 2 === 0 ? 'assistant' : 'user',
+    markdown,
+    index,
+    timestamp: `14:${String(index).padStart(2, '0')}`,
+    speakerName: index % 2 === 0 ? '编排助手' : '你',
+  }
+}
+
+function context(
+  overrides: Partial<NeedsYouContextResponse> = {},
+): NeedsYouContextResponse {
+  const item = {
+    itemNumber: 501,
+    itemVersion: 1,
+    decisionId: 'dec-501',
+    title: '导出默认排序',
+    ask: '是否启用按更新时间倒序？',
+    status: 'needs_you',
+    question: {
+      text: '是否启用按更新时间倒序？',
+      decisions: [
+        {
+          question: '是否启用按更新时间倒序？',
+          options: [
+            { label: '统一倒序', recommended: true },
+            { label: '仅新视图倒序' },
+          ],
+          multi: false,
+        },
+      ],
+      imageCount: 0,
+    },
+    coreSummary: '导出排序口径需要拍板。',
+  }
+  return {
+    chatId: 'chat-tf85',
+    closed: false,
+    itemNumber: 501,
+    itemVersion: 1,
+    decisionId: 'dec-501',
+    items: [item],
+    storedDecisions: [],
+    question: item.question,
+    explanation: {
+      source: 'orchestrator',
+      sourceChatId: 'chat-tf85',
+      sourceBotName: '编排助手',
+      entries: [],
+      hasMore: false,
+    },
+    orchestratorBrief: brief(),
+    ...overrides,
+  }
+}
+
+function installOrca(options: {
+  onContext: (input: Record<string, unknown>) => unknown | Promise<unknown>
+  onSend?: (input: Record<string, unknown>) => unknown | Promise<unknown>
+}) {
+  const calls: { name: string; input: Record<string, unknown> }[] = []
+  ;(globalThis as { orca?: unknown }).orca = {
+    plugin: {
+      request: async (name: string, input: Record<string, unknown>) => {
+        calls.push({ name, input })
+        if (name === 'taskflow.getNeedsYouContext') return options.onContext(input)
+        if (name === 'taskflow.sendChatMessage') {
+          return options.onSend ? options.onSend(input) : { ok: true, requestId: 'req-1' }
+        }
+        if (name === 'taskflow.answerNeedsYouBatch') return { ok: true, sent: 1 }
+        if (name === 'taskflow.getWorkerApproval') return { ok: true }
+        return { ok: true }
+      },
+    },
+  }
+  return calls
+}
+
+function withRuntime(): {
+  restore: () => void
+} {
+  const prevDocument = (globalThis as { document?: unknown }).document
+  const prevOrca = (globalThis as { orca?: unknown }).orca
+  return {
+    restore() {
+      ;(globalThis as { document?: unknown }).document = prevDocument
+      ;(globalThis as { orca?: unknown }).orca = prevOrca
+    },
+  }
+}
+
+test('needsYouTextLength counts code points so one emoji is one character', () => {
+  assert.equal(needsYouTextLength('😀'), 1)
+  assert.equal(needsYouTextLength('👨‍👩‍👧‍👦'), 7)
+  assert.equal(needsYouTextLength('😀'.repeat(2000)), 2000)
+  assert.equal(needsYouTextLength('😀'.repeat(2001)), 2001)
+  assert.equal(needsYouTextLength(''), 0)
+})
+
+test('scene A renders a short orchestrator brief above approved cards without fold or follow-up box', async () => {
+  const runtime = withRuntime()
+  const harness = makeFakeRoot()
+  const calls = installOrca({
+    onContext: () =>
+      context({
+        orchestratorBrief: brief({
+          botName: '编排员甲',
+          latestBurst: [{ role: 'assistant', markdown: '## 说明\n\n这是简短背景。' }],
+        }),
+      }),
+  })
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {})
+    drawer.open({ chatId: 'chat-tf85', title: '卡片标题', summary: '卡片摘要' })
+    await tick()
+    const html = harness.getHtml()
+    assert.equal(harness.isFocusedInside(), true)
+    assert.match(html, /编排员甲最新说明/)
+    assert.match(html, /这是简短背景/)
+    assert.match(html, /data-card-key="item:501"/)
+    assert.ok(html.indexOf('data-ny-brief-card') < html.indexOf('data-card-key="item:501"'))
+    assert.doesNotMatch(html, /data-ny="brief-expand"/)
+    assert.doesNotMatch(html, /tf-ny-brief__fade/)
+    assert.doesNotMatch(html, /data-ny-reply/)
+    assert.doesNotMatch(html, /没有待确认项/)
+    const firstContext = calls.find((call) => call.name === 'taskflow.getNeedsYouContext')
+    assert.equal(firstContext?.input.includeOrchestratorBrief, true)
+    assert.equal(firstContext?.input.chatId, 'chat-tf85')
+  } finally {
+    runtime.restore()
+  }
+})
+
+test('scene A falls back to a dynamic default bot name and shows no_readable_messages empty copy while cards stay usable', async () => {
+  const runtime = withRuntime()
+  const harness = makeFakeRoot()
+  installOrca({
+    onContext: () =>
+      context({
+        orchestratorBrief: brief({
+          botName: undefined,
+          latestBurst: [],
+          emptyReason: 'no_readable_messages',
+        }),
+      }),
+  })
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {})
+    drawer.open({ chatId: 'chat-tf85' })
+    await tick()
+    const html = harness.getHtml()
+    assert.match(html, /编排助手最新说明/)
+    assert.match(html, /tf-ny-brief__avatar[^>]*>编</)
+    assert.match(html, /暂未读取到 编排助手 的可展示发言/)
+    assert.match(html, /data-ny="brief-refresh"/)
+    assert.match(html, /data-ny="jump"/)
+    assert.match(html, /data-card-key="item:501"/)
+    assert.doesNotMatch(html, /没有待确认项/)
+  } finally {
+    runtime.restore()
+  }
+})
+
+test('scene A measures real overflow (>8px) to show the 56px fade and expand toggle, keeping card drafts intact', async () => {
+  const runtime = withRuntime()
+  const harness = makeFakeRoot({ scrollHeight: 400, clientHeight: 250 })
+  const calls = installOrca({
+    onContext: () =>
+      context({
+        orchestratorBrief: brief({
+          latestBurst: [{ role: 'assistant', markdown: '长说明正文。'.repeat(80) }],
+        }),
+      }),
+  })
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {})
+    drawer.open({ chatId: 'chat-tf85' })
+    await tick()
+    let html = harness.getHtml()
+    assert.match(html, /tf-ny-brief__fade"/)
+    assert.match(html, /data-ny="brief-expand"[^>]*aria-expanded="false"/)
+    assert.match(html, /展开全文 ▾/)
+    assert.doesNotMatch(html, /data-ny-brief-body is-expanded/)
+    const contextCountBefore = calls.filter((call) => call.name === 'taskflow.getNeedsYouContext').length
+    harness.handlers.input!({ target: {
+      dataset: { nyAnswer: '0' },
+      value: '保留原排序口径',
+      closest: (selector: string) => (selector === '[data-card-key]' ? { dataset: { cardKey: 'item:501' } } : null),
+    } })
+    assert.match(harness.getHtml(), /自定义回复已就绪/)
+    harness.handlers.click!({ target: actionTarget({ ny: 'brief-expand' }) })
+    html = harness.getHtml()
+    assert.match(html, /class="tf-ny-brief__body is-expanded"/)
+    assert.match(html, /data-ny="brief-expand"[^>]*aria-expanded="true"/)
+    assert.match(html, /收起 ▴/)
+    assert.doesNotMatch(html, /tf-ny-brief__fade/)
+    assert.match(html, /自定义回复已就绪/, 'expand/collapse never reconciles or clears the decision draft')
+    assert.equal(
+      calls.filter((call) => call.name === 'taskflow.getNeedsYouContext').length,
+      contextCountBefore,
+      'expand/collapse is local and does not refetch',
+    )
+  } finally {
+    runtime.restore()
+  }
+
+  // An overflow within the 8px tolerance must not show the fade mask.
+  const runtime2 = withRuntime()
+  const harness2 = makeFakeRoot({ scrollHeight: 258, clientHeight: 250 })
+  installOrca({
+    onContext: () =>
+      context({
+        orchestratorBrief: brief({
+          latestBurst: [{ role: 'assistant', markdown: '短说明正文。'.repeat(20) }],
+        }),
+      }),
+  })
+  try {
+    const drawer = mountNeedsYouDrawer(harness2.root as HTMLElement, {})
+    drawer.open({ chatId: 'chat-tf85' })
+    await tick()
+    assert.doesNotMatch(harness2.getHtml(), /tf-ny-brief__fade/)
+    assert.doesNotMatch(harness2.getHtml(), /data-ny="brief-expand"/)
+  } finally {
+    runtime2.restore()
+  }
+})
+
+test('scene A waiting state shows owner message plus previous burst, refresh failure retry keeps cards and drafts', async () => {
+  const runtime = withRuntime()
+  const harness = makeFakeRoot()
+  let refreshMode: 'fail' | 'success' = 'fail'
+  installOrca({
+    onContext: (input) => {
+      if (input.source === 'orchestrator' && input.includeOrchestratorBrief === true) {
+        if (refreshMode === 'fail') throw new Error('暂时读取失败')
+        return context({
+          orchestratorBrief: brief({
+            latestBurst: [{ role: 'assistant', markdown: '刷新后的最新回复。' }],
+          }),
+        })
+      }
+      return context({
+        orchestratorBrief: brief({
+          waitingForReply: true,
+          latestUserMarkdown: '请补充发布窗口的验收清单。',
+          latestBurst: [{ role: 'assistant', markdown: '上一轮回复：发布清单已整理。' }],
+        }),
+      })
+    },
+  })
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {})
+    drawer.open({ chatId: 'chat-tf85' })
+    await tick()
+    let html = harness.getHtml()
+    assert.match(html, /已发送最新消息，等待 编排助手 回复…/)
+    assert.match(html, /请补充发布窗口的验收清单。/)
+    assert.match(html, /上一轮回复：发布清单已整理。/)
+    assert.match(html, /data-ny="brief-refresh"/)
+    harness.handlers.input!({ target: {
+      dataset: { nyAnswer: '0' },
+      value: '草稿不应被刷新清掉',
+      closest: (selector: string) => (selector === '[data-card-key]' ? { dataset: { cardKey: 'item:501' } } : null),
+    } })
+    harness.handlers.click!({ target: actionTarget({ ny: 'brief-refresh' }) })
+    await tick()
+    html = harness.getHtml()
+    assert.match(html, /刷新说明失败：暂时读取失败/)
+    assert.match(html, /data-ny="brief-retry"/)
+    assert.match(html, /data-card-key="item:501"/)
+    assert.match(html, /草稿不应被刷新清掉/)
+    refreshMode = 'success'
+    harness.handlers.click!({ target: actionTarget({ ny: 'brief-retry' }) })
+    await tick()
+    html = harness.getHtml()
+    assert.doesNotMatch(html, /刷新说明失败/)
+    assert.doesNotMatch(html, /已发送最新消息，等待/)
+    assert.match(html, /刷新后的最新回复。/)
+    assert.match(html, /草稿不应被刷新清掉/)
+  } finally {
+    runtime.restore()
+  }
+})
+
+test('scene A earlier dialogue paginates with includeEarlier and windowLimited hint without dropping drafts', async () => {
+  const runtime = withRuntime()
+  const harness = makeFakeRoot()
+  const calls = installOrca({
+    onContext: (input) => {
+      if (input.includeEarlier === true) {
+        if (input.earlierBeforeIndex === 18) {
+          return context({
+            orchestratorBrief: brief({
+              latestBurst: [{ role: 'assistant', markdown: '当前说明。' }],
+              earlierEntries: Array.from({ length: 10 }, (_, offset) => entry(8 + offset, `更早记录-${8 + offset}`)),
+              hasMoreEarlier: false,
+              windowLimited: true,
+            }),
+          })
+        }
+        return context({
+          orchestratorBrief: brief({
+            latestBurst: [{ role: 'assistant', markdown: '当前说明。' }],
+            earlierEntries: Array.from({ length: 10 }, (_, offset) => entry(18 + offset, `更早记录-${18 + offset}`)),
+            hasMoreEarlier: true,
+            windowLimited: true,
+          }),
+        })
+      }
+      return context({
+        orchestratorBrief: brief({
+          latestBurst: [{ role: 'assistant', markdown: '当前说明。' }],
+          hasMoreEarlier: true,
+          windowLimited: true,
+        }),
+      })
+    },
+  })
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {})
+    drawer.open({ chatId: 'chat-tf85' })
+    await tick()
+    let html = harness.getHtml()
+    assert.match(html, /data-ny="brief-earlier"[^>]*aria-expanded="false"/)
+    assert.match(html, /查看更早对话/)
+    harness.handlers.input!({ target: {
+      dataset: { nyAnswer: '0' },
+      value: '早先对话也不丢草稿',
+      closest: (selector: string) => (selector === '[data-card-key]' ? { dataset: { cardKey: 'item:501' } } : null),
+    } })
+    harness.handlers.click!({ target: actionTarget({ ny: 'brief-earlier' }) })
+    await tick()
+    html = harness.getHtml()
+    const firstEarlier = calls.filter((call) => call.name === 'taskflow.getNeedsYouContext').slice(-1)[0]
+    assert.deepEqual(firstEarlier?.input, {
+      chatId: 'chat-tf85',
+      source: 'orchestrator',
+      includeOrchestratorBrief: true,
+      includeEarlier: true,
+      earlierLimit: 10,
+    })
+    assert.match(html, /更早记录-18/)
+    assert.match(html, /更早记录-27/)
+    assert.match(html, /data-ny="brief-earlier-more"/)
+    assert.match(html, /加载更早/)
+    assert.match(html, /早先对话也不丢草稿/)
+    harness.handlers.click!({ target: actionTarget({ ny: 'brief-earlier-more' }) })
+    await tick()
+    html = harness.getHtml()
+    const secondEarlier = calls.filter((call) => call.name === 'taskflow.getNeedsYouContext').slice(-1)[0]
+    assert.deepEqual(secondEarlier?.input, {
+      chatId: 'chat-tf85',
+      source: 'orchestrator',
+      includeOrchestratorBrief: true,
+      includeEarlier: true,
+      earlierBeforeIndex: 18,
+      earlierLimit: 10,
+    })
+    assert.match(html, /更早记录-8/)
+    assert.match(html, /更早记录-17/)
+    assert.match(html, /更早记录-27/)
+    assert.equal((html.match(/更早记录-18/g) ?? []).length, 1, 'merged earlier pages never duplicate entries')
+    assert.doesNotMatch(html, /data-ny="brief-earlier-more"/)
+    assert.match(html, /更早记录请去原对话查看 ↗/)
+    assert.match(html, /早先对话也不丢草稿/)
+  } finally {
+    runtime.restore()
+  }
+})
+
+test('A to B mode switch: when pending items drain to empty the drawer renders delivery closeout, never an empty list message', async () => {
+  const runtime = withRuntime()
+  const harness = makeFakeRoot()
+  let drained = false
+  installOrca({
+    onContext: () =>
+      drained
+        ? context({
+            items: [],
+            storedDecisions: [],
+            question: { text: '', gist: '交付总结', decisions: [], imageCount: 0 },
+            orchestratorBrief: brief({
+              latestBurst: [{ role: 'assistant', markdown: '拍板项已全部处理，交付总结如下。' }],
+            }),
+          })
+        : context({
+            orchestratorBrief: brief({
+              waitingForReply: true,
+              latestUserMarkdown: '请汇总本轮交付。',
+              latestBurst: [{ role: 'assistant', markdown: '正在等待你确认拍板项。' }],
+            }),
+          }),
+  })
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {})
+    drawer.open({ chatId: 'chat-tf85', cardId: 'card-85', title: '交付卡片' })
+    await tick()
+    assert.match(harness.getHtml(), /data-card-key="item:501"/)
+    drained = true
+    harness.handlers.click!({ target: actionTarget({ ny: 'brief-refresh' }) })
+    await tick()
+    const html = harness.getHtml()
+    assert.doesNotMatch(html, /data-card-key="item:501"/)
+    assert.doesNotMatch(html, /data-ny="submit"/)
+    assert.match(html, /拍板项已全部处理，交付总结如下。/)
+    assert.match(html, /data-ny-reply="1"/)
+    assert.match(html, /data-ny="finish"/)
+    assert.match(html, /data-ny-brief-card/)
+    assert.doesNotMatch(html, /没有待确认项/)
+  } finally {
+    runtime.restore()
+  }
+})
+
+test('scene B delivery summary renders full markdown, reply idempotency, 2000 code-point counter and waiting transition', async () => {
+  const runtime = withRuntime()
+  const harness = makeFakeRoot()
+  let waiting = false
+  let sendAttempts = 0
+  let sentFollowUps = 0
+  const sendInputs: Record<string, unknown>[] = []
+  const calls = installOrca({
+    onContext: () => {
+      if (waiting) {
+        return context({
+          items: [],
+          storedDecisions: [],
+          question: { text: '', gist: '交付总结', decisions: [], imageCount: 0 },
+          orchestratorBrief: brief({
+            waitingForReply: true,
+            latestUserMarkdown: '请补充验收清单',
+            latestBurst: [{ role: 'assistant', markdown: '默认排序与缓存策略已升级完成。' }],
+          }),
+        })
+      }
+      return context({
+        items: [],
+        storedDecisions: [],
+        question: { text: '', gist: '交付总结', decisions: [], imageCount: 0 },
+        orchestratorBrief: brief({
+          botName: '编排助手',
+          latestBurst: [{ role: 'assistant', markdown: '## 交付总结\n\n默认排序与缓存策略已升级完成。\n\n- 验收通过' }],
+        }),
+      })
+    },
+    onSend: (input) => {
+      sendAttempts += 1
+      sendInputs.push(input)
+      if (sendAttempts === 1) {
+        throw Object.assign(new Error('服务暂时不可用'), { code: 'send_failed', status: 502 })
+      }
+      waiting = true
+      return { ok: true, requestId: 'req-ok', delivery: input.now === true ? 'interrupted' : 'sent' }
+    },
+  })
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {
+      onSentFollowUp() {
+        sentFollowUps += 1
+      },
+    })
+    drawer.open({
+      chatId: 'chat-tf85',
+      cardId: 'card-85',
+      title: '交付总结卡片',
+      subStatus: '已交付·待收尾',
+      isDeliveredPendingClose: true,
+    })
+    await tick()
+    let html = harness.getHtml()
+    assert.match(html, /交付总结卡片/)
+    assert.match(html, /已交付·待收尾/)
+    assert.match(html, /编排助手交付总结/)
+    assert.match(html, /默认排序与缓存策略已升级完成/)
+    assert.doesNotMatch(html, /没有待确认项/)
+    assert.doesNotMatch(html, /tf-ny-brief__fade/)
+    assert.doesNotMatch(html, /data-ny="brief-expand"/)
+    assert.match(html, /data-ny-reply="1"/)
+    assert.match(html, /0 \/ 2000/)
+    assert.match(html, /data-ny-reply-now="1"/)
+    assert.match(html, /data-ny="reply-send"[^>]*disabled/)
+    assert.match(html, /data-ny="finish"/)
+    assert.match(html, /✓ 完成收尾/)
+    assert.match(html, /data-ny="jump"/)
+    assert.doesNotMatch(html, /data-ny="submit"/)
+    const firstContext = calls.find((call) => call.name === 'taskflow.getNeedsYouContext')
+    assert.equal(firstContext?.input.includeOrchestratorBrief, true)
+
+    // 2000 code points allowed; 2001 emoji blocked with red over-limit and disabled send.
+    harness.handlers.input!({ target: replyInputTarget('😀'.repeat(2001)) })
+    html = harness.getHtml()
+    assert.match(html, /2001 \/ 2000/)
+    assert.match(html, /tf-ny-reply-count is-over/)
+    assert.match(html, /data-ny="reply-send"[^>]*disabled/)
+    harness.handlers.input!({ target: replyInputTarget('😀'.repeat(2000)) })
+    html = harness.getHtml()
+    assert.match(html, /2000 \/ 2000/)
+    assert.doesNotMatch(html, /tf-ny-reply-count is-over/)
+    assert.doesNotMatch(html, /data-ny="reply-send"[^>]*disabled/)
+
+    harness.handlers.input!({ target: replyInputTarget('请补充验收清单') })
+    harness.handlers.change!({ target: replyNowTarget(true) })
+    html = harness.getHtml()
+    assert.match(html, /7 \/ 2000/)
+    assert.match(html, /data-ny-reply-now="1" checked/)
+
+    // First send fails: draft and requestId survive.
+    harness.handlers.click!({ target: actionTarget({ ny: 'reply-send' }) })
+    await tick()
+    html = harness.getHtml()
+    assert.match(html, /发送失败：服务暂时不可用/)
+    assert.match(html, /data-ny="reply-retry"/)
+    assert.match(html, /data-ny-reply="1"[^>]*>请补充验收清单<\/textarea>/)
+    assert.equal(sendInputs.length, 1)
+    const firstRequestId = sendInputs[0]?.clientRequestId
+    assert.equal(typeof firstRequestId, 'string')
+    assert.equal(sendInputs[0]?.now, true)
+
+    // Retry reuses the exact clientRequestId and immediately refreshes into waiting state.
+    harness.handlers.click!({ target: actionTarget({ ny: 'reply-retry' }) })
+    await tick()
+    html = harness.getHtml()
+    assert.equal(sendInputs.length, 2)
+    assert.equal(sendInputs[1]?.clientRequestId, firstRequestId)
+    assert.equal(sendInputs[1]?.now, true)
+    assert.match(html, /已发送给 编排助手/)
+    assert.match(html, /data-ny-reply="1"[^>]*><\/textarea>/)
+    assert.match(html, /已发送最新消息，等待 编排助手 回复…/)
+    assert.match(html, /请补充验收清单/)
+    assert.equal(sentFollowUps, 1)
+
+    // Editing the draft after success creates a fresh requestId.
+    harness.handlers.input!({ target: replyInputTarget('新的追问') })
+    harness.handlers.click!({ target: actionTarget({ ny: 'reply-send' }) })
+    await tick()
+    assert.equal(sentFollowUps, 2)
+    assert.notEqual(sendInputs[2]?.clientRequestId, firstRequestId)
+  } finally {
+    runtime.restore()
+  }
+})
+
+test('scene B closed shows read-only notice and disables input, checkbox and send while finish stays available', async () => {
+  const runtime = withRuntime()
+  const harness = makeFakeRoot()
+  let finishCalls = 0
+  installOrca({
+    onContext: () =>
+      context({
+        closed: true,
+        items: [],
+        storedDecisions: [],
+        question: { text: '', gist: '交付总结', decisions: [], imageCount: 0 },
+        orchestratorBrief: brief({
+          closed: true,
+          latestBurst: [{ role: 'assistant', markdown: '已交付并关闭的会话总结。' }],
+        }),
+      }),
+  })
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {
+      onFinishCard: () => {
+        finishCalls += 1
+        return { ok: true }
+      },
+    })
+    drawer.open({
+      chatId: 'chat-tf85',
+      cardId: 'card-85',
+      title: '已关闭交付卡片',
+      isDeliveredPendingClose: true,
+    })
+    await tick()
+    const html = harness.getHtml()
+    assert.match(html, /该会话已关闭，仅支持查看历史/)
+    assert.match(html, /data-ny-reply="1"[^>]*disabled/)
+    assert.match(html, /data-ny-reply-now="1"[^>]*disabled/)
+    assert.match(html, /data-ny="reply-send"[^>]*disabled/)
+    assert.match(html, /data-ny="finish"(?![^>]*disabled)/)
+    // Input/change while closed are ignored even if dispatched programmatically.
+    harness.handlers.input!({ target: replyInputTarget('不应写入') })
+    harness.handlers.change!({ target: replyNowTarget(true) })
+    assert.doesNotMatch(harness.getHtml(), /不应写入/)
+    harness.handlers.click!({ target: actionTarget({ ny: 'finish' }) })
+    await tick()
+    assert.equal(finishCalls, 1)
+    assert.equal(drawer.isOpen(), false)
+  } finally {
+    runtime.restore()
+  }
+})
+
+test('scene B finish refusal keeps the drawer open with inline reasons, and success locks then closes', async () => {
+  const runtime = withRuntime()
+  const harness = makeFakeRoot()
+  let mode: 'blocked' | 'pending' | 'ok' = 'blocked'
+  let finishCalls = 0
+  let resolveFinish: ((value: { ok: boolean }) => void) | null = null
+  let closedCalls = 0
+  installOrca({
+    onContext: () =>
+      context({
+        items: [],
+        storedDecisions: [],
+        question: { text: '', gist: '交付总结', decisions: [], imageCount: 0 },
+        orchestratorBrief: brief({
+          latestBurst: [{ role: 'assistant', markdown: '本轮任务已完成并通过验收。' }],
+        }),
+      }),
+  })
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {
+      onFinishCard: () => {
+        finishCalls += 1
+        if (mode === 'blocked') {
+          return {
+            ok: false,
+            requiresInspection: true,
+            reasons: ['仍有 1 个活跃 Worker：codex(ctx-demo)', '仍有 1 个下游会话尚未回传交付结论'],
+          }
+        }
+        if (mode === 'pending') {
+          return new Promise((resolve) => {
+            resolveFinish = resolve
+          })
+        }
+        return { ok: true }
+      },
+      onClosed: () => {
+        closedCalls += 1
+      },
+    })
+    drawer.open({
+      chatId: 'chat-tf85',
+      cardId: 'card-85',
+      title: '待收尾卡片',
+      subStatus: '已交付·待收尾',
+      isDeliveredPendingClose: true,
+    })
+    await tick()
+    harness.handlers.click!({ target: actionTarget({ ny: 'finish' }) })
+    await tick()
+    let html = harness.getHtml()
+    assert.equal(finishCalls, 1)
+    assert.equal(drawer.isOpen(), true)
+    assert.match(html, /tf-ny-finish-error/)
+    assert.match(html, /当前无法收尾：仍有 1 个活跃 Worker：codex\(ctx-demo\)；仍有 1 个下游会话尚未回传交付结论/)
+    assert.match(html, /data-ny-reply="1"/)
+
+    // While a finish request is in flight a second click cannot start another.
+    mode = 'pending'
+    harness.handlers.click!({ target: actionTarget({ ny: 'finish' }) })
+    await tick()
+    assert.equal(finishCalls, 2)
+    assert.match(harness.getHtml(), /收尾中…/)
+    assert.match(harness.getHtml(), /data-ny="finish"[^>]*disabled/)
+    harness.handlers.click!({ target: actionTarget({ ny: 'finish' }) })
+    await tick()
+    assert.equal(finishCalls, 2)
+
+    resolveFinish?.({ ok: true })
+    await tick()
+    assert.equal(drawer.isOpen(), false)
+    assert.equal(closedCalls, 1)
+    assert.equal(harness.getHtml(), '')
+  } finally {
+    runtime.restore()
+  }
+})

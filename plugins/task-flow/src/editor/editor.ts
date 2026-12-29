@@ -985,6 +985,10 @@ const needsYouDrawer = mountNeedsYouDrawer(needsYouRoot, {
   onLockChange: handleOverlayLockChange,
   onToast: (message) => showToast(message),
   onSubmitted: () => void load(true),
+  onFinishCard: (cardId) => moveToDone(cardId),
+  onSentFollowUp: () => {
+    void load(true)
+  },
   onClosed: (chatId) => {
     // Re-find the card after any deferred repaint: the node that opened the drawer may be replaced.
     const card = [...columns.querySelectorAll<HTMLElement>('.tf-card')].find(
@@ -2424,8 +2428,13 @@ function activateCard(card: BoardCard): void {
   if (card.lane === 'needs_confirm') {
     needsYouDrawer.open({
       chatId: card.orchestratorChatId,
+      cardId: card.cardId,
       title: card.title,
       summary: card.confirmSummary || card.activityText || card.subStatus,
+      subStatus: card.subStatus,
+      isDeliveredPendingClose:
+        card.subStatus === '已交付·待收尾' ||
+        (card as BoardCard & { allDownstreamDone?: boolean }).allDownstreamDone === true,
     })
     return
   }
@@ -2523,9 +2532,16 @@ function botIdForChat(chatId: string | null | undefined): string | undefined {
   return node?.focusTarget.botId
 }
 
-async function moveToDone(cardId: string): Promise<void> {
+type MoveToDoneResult = {
+  ok: boolean
+  requiresInspection?: boolean
+  reasons?: string[]
+  error?: string
+}
+
+async function moveToDone(cardId: string): Promise<MoveToDoneResult> {
   // Re-entrancy guard: a double click on「完成收尾」or a fast drag-drop must not fire two requests.
-  if (movingCardIds.has(cardId)) return
+  if (movingCardIds.has(cardId)) return { ok: false, error: '该卡片正在收尾中，请稍候' }
   movingCardIds.add(cardId)
   renderColumns()
   try {
@@ -2539,14 +2555,26 @@ async function moveToDone(cardId: string): Promise<void> {
         .map((reason) => sanitizeCleanupReasonText(String(reason ?? '')))
         .filter((reason) => reason.length > 0)
       showToast(reasons.length > 0 ? reasons.join('；') : '当前无法收尾，请稍后重试', 4000)
-      return
+      return {
+        ok: false,
+        requiresInspection: true,
+        ...(reasons.length > 0 ? { reasons } : {}),
+      }
+    }
+    if (answer && answer.ok === false) {
+      const message = typeof answer.message === 'string' && answer.message.trim() ? answer.message.trim() : '当前无法收尾，请稍后重试'
+      showToast(message, 4000)
+      return { ok: false, error: message }
     }
     showToast('已开始收尾')
     await load(true)
+    return { ok: true }
   } catch (failure) {
-    error = `移入「已完成」失败：${failure instanceof Error ? failure.message : String(failure)}`
+    const message = failure instanceof Error ? failure.message : String(failure)
+    error = `移入「已完成」失败：${message}`
     renderError()
     await load(true)
+    return { ok: false, error: message }
   } finally {
     movingCardIds.delete(cardId)
     renderColumns()
