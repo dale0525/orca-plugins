@@ -536,3 +536,58 @@ test('installed cache keeps a failure marker until a later success', async () =>
   assert.equal(recovered.probe.stale, false)
   assert.equal(recovered.defaultAgent, 'beta')
 })
+
+
+test('agentModels preserves structured capability_unsupported and agent_unconfigured errors', async () => {
+  const unsupported = createOrcaCli({
+    orcaCli: 'orca',
+    execFile: async () => ({
+      stdout: JSON.stringify({
+        ok: false,
+        error: { code: 'capability_unsupported', message: 'Agent does not accept model parameters.' },
+      }),
+      stderr: '',
+      code: 1,
+    }),
+  })
+  assert.deepEqual(await unsupported.agentModels!({ agent: 'zcode' }), {
+    ok: false,
+    agent: 'zcode',
+    error: 'agent_does_not_accept_model',
+  })
+
+  const unconfigured = createOrcaCli({
+    orcaCli: 'orca',
+    execFile: async () => ({
+      stdout: JSON.stringify({
+        ok: false,
+        error: { code: 'agent_unconfigured', message: 'Agent is not installed on this host.' },
+      }),
+      stderr: '',
+      code: 1,
+    }),
+  })
+  assert.deepEqual(await unconfigured.agentModels!({ agent: 'codex' }), {
+    ok: false,
+    agent: 'codex',
+    error: 'agent_unconfigured',
+  })
+})
+
+test('agentModels rejects empty, overlong and option-disguised worktree scopes before spawning', async () => {
+  let calls = 0
+  const cli = createOrcaCli({
+    orcaCli: 'orca',
+    execFile: async () => {
+      calls += 1
+      return { stdout: JSON.stringify({ ok: true, result: { agent: 'codex', models: [] } }), stderr: '', code: 0 }
+    },
+  })
+  for (const worktree of ['', '   ', '--flag', 'x'.repeat(513), ' current', 'current ', 'a\tb']) {
+    const result = await cli.agentModels!({ agent: 'codex', worktree })
+    assert.equal(result.ok, false, `worktree ${JSON.stringify(worktree)} must be refused`)
+  }
+  assert.equal(calls, 0)
+  assert.equal((await cli.agentModels!({ agent: 'codex', worktree: 'current' })).ok, true)
+  assert.equal(calls, 1)
+})

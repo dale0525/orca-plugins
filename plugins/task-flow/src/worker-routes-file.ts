@@ -52,12 +52,15 @@ import { hostname } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { PLUGIN_KEY } from './board-file.ts'
 import {
+  WORKER_ROUTE_MODEL_MAX_LENGTH,
+  WORKER_ROUTE_VARIANT_EFFORT_MESSAGE,
   WORKER_ROUTES_FILE_NAME,
   WORKER_ROUTE_PROFILE_NAME_MAX_LENGTH,
   WORKER_ROUTES_LOCK_RETRY_MS,
   WORKER_ROUTES_LOCK_WAIT_MS,
   WORKER_ROUTES_REVISION_ABSENT,
   WORKER_ROUTES_SCHEMA_VERSION,
+  isWorkerRouteVariantEffortConflict,
   canReclaimWorkerRoutesLock,
   isWorkerRoutesLockRecord,
   validateWorkerRouteProfileName,
@@ -126,6 +129,8 @@ export type SaveWorkerRoutesAtomicOptions = {
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/
 const WHITESPACE_RE = /\s/
+/** Shell-substitution / option-injection symbols that never belong in a model identifier. */
+const MODEL_FORBIDDEN_SYNTAX_RE = /[$`;|&<>(){}[\]\\*?!"'%^]/
 const TEXT_DECODER = new TextDecoder('utf-8', { fatal: true })
 
 const ABSENT_RESULT = (): ReadWorkerRoutesFileResult => ({
@@ -183,13 +188,42 @@ function checkToken(value: string, field: string, extra: (draft: IssueDraft) => 
   else if (looksCredential(value)) extra({ code: 'credential', message: `${field} 疑似凭据` })
 }
 
+/** Structural model syntax: non-empty path/selector/effort segments and at most one non-empty variant. */
+function modelSyntaxProblem(value: string): string | null {
+  if (value.split('/').some((segment) => segment.length === 0)) return 'model 不能包含空的路径段'
+  if (value.split(':').some((segment) => segment.length === 0)) {
+    return 'model 不能包含空的 provider、model 或 effort 段'
+  }
+  const hashCount = value.split('#').length - 1
+  if (hashCount > 1) return 'model 最多只能包含一个 #variant'
+  if (hashCount === 1) {
+    const [base, variant] = value.split('#')
+    if (!base || !variant) return 'model 的 #variant 前后不能为空'
+  }
+  for (let index = 0; index < value.length; index += 1) {
+    if (value[index] !== '@') continue
+    const next = value[index + 1]
+    if (next === undefined || next === '/' || next === ':' || next === '#' || next === '@') {
+      return 'model 的 @ selector 缺少名称'
+    }
+  }
+  return null
+}
+
 /** A model id: like a token but a `/` separator is allowed; still rejects C0/C1 control chars. */
 function checkModel(value: string, extra: (draft: IssueDraft) => void): void {
-  if (CONTROL_CHAR_RE.test(value)) extra({ code: 'control_char', message: 'model 含控制字符' })
+  if (value.length > WORKER_ROUTE_MODEL_MAX_LENGTH) {
+    extra({ code: 'wrong_type', message: `model 过长（最多 ${WORKER_ROUTE_MODEL_MAX_LENGTH} 字符）` })
+  } else if (CONTROL_CHAR_RE.test(value)) extra({ code: 'control_char', message: 'model 含控制字符' })
   else if (WHITESPACE_RE.test(value)) extra({ code: 'option_disguise', message: 'model 不能含空白字符' })
   else if (value.startsWith('-')) extra({ code: 'option_disguise', message: 'model 不能以 - 开头（选项伪装）' })
   else if (isPathLike(value)) extra({ code: 'path', message: 'model 不能是路径' })
+  else if (MODEL_FORBIDDEN_SYNTAX_RE.test(value)) extra({ code: 'wrong_type', message: 'model 含非法语法字符' })
   else if (looksCredential(value)) extra({ code: 'credential', message: 'model 疑似凭据' })
+  else {
+    const syntax = modelSyntaxProblem(value)
+    if (syntax) extra({ code: 'wrong_type', message: syntax })
+  }
 }
 
 /** Map the shared profile-name problem codes onto this module's issue codes (single source of truth). */
@@ -349,7 +383,10 @@ function validateProfileRule(
     const before = issues.length
     checkToken(rule.agent, 'agent', (draft) => issues.push({ path: `${path}.agent`, ...draft }))
     if (issues.length > before) bad = true
-    else agent = rule.agent
+    else if (rule.agent !== rule.agent.toLowerCase()) {
+      issues.push({ path: `${path}.agent`, code: 'wrong_type', message: 'agent 必须使用规范的小写 ID' })
+      bad = true
+    } else agent = rule.agent
   }
 
   // Empty optionals are omitted only when the string is exactly empty; whitespace/control-only values
@@ -384,6 +421,14 @@ function validateProfileRule(
 
   if (effort && !model) {
     issues.push({ path: `${path}.effort`, code: 'effort_without_model', message: 'effort 仅在 model 存在时合法' })
+    bad = true
+  }
+  if (agent !== undefined && isWorkerRouteVariantEffortConflict({ agent, model, effort })) {
+    issues.push({
+      path: `${path}.effort`,
+      code: 'variant_effort_conflict',
+      message: WORKER_ROUTE_VARIANT_EFFORT_MESSAGE,
+    })
     bad = true
   }
 

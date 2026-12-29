@@ -5,13 +5,16 @@ import {
   commandArgsFor,
   createAgentCliManager,
   createSpawnProcess,
+  detectPackageManagerFromPath,
   findAgentCliEntry,
+  manualCommandFor,
   managerFile,
   managerOrderFor,
   parseVersionText,
   probeAgentCli,
   probePackageManagers,
   resolveAgentCliCommand,
+  resolvePackageName,
   selectPackageManager,
   toolchainEnv,
   TOOLCHAIN_ENV_KEYS,
@@ -207,6 +210,12 @@ test('manager.list marks installed/missing, version, source and command plan', a
     if (args[0] === '--version' && file === 'npm') return { stdout: '11.0.0' }
     if (args[0] === '--version' && file === 'pi') return { stdout: '1.8.0' }
     if (args[0] === '--version' && file === 'claude') return { stdout: '1.2.0' }
+    if (file === 'which' && args[0] === 'pi') {
+      return { stdout: '/home/tester/.local/lib/node_modules/@earendil-works/pi-coding-agent/bin/pi' }
+    }
+    if (file === 'which' && args[0] === 'claude') {
+      return { stdout: '/opt/homebrew/Cellar/claude-code/1.2.0/bin/claude' }
+    }
     return { stderr: 'spawn ENOENT', code: 1 }
   })
   const manager = createAgentCliManager({
@@ -252,7 +261,7 @@ test('runAgentCliAction refuses unknown CLI ids and ignores caller-supplied extr
   assert.equal(spawns.length, 0)
 
   const running = manager.run({
-    cliId: 'opencode',
+    cliId: 'pi',
     action: 'install',
     // Extra fields a tampered client might send must never reach the spawn.
     ...({ args: ['; rm -rf /'], command: 'sh -c evil', manager: 'evil' } as object),
@@ -260,7 +269,7 @@ test('runAgentCliAction refuses unknown CLI ids and ignores caller-supplied extr
   await new Promise((resolve) => setTimeout(resolve, 0))
   assert.equal(spawns.length, 1)
   assert.equal(spawns[0]?.file, 'npm')
-  assert.deepEqual(spawns[0]?.args, ['install', '-g', 'opencode-ai@latest'])
+  assert.deepEqual(spawns[0]?.args, ['install', '-g', '@earendil-works/pi-coding-agent@latest'])
   spawns[0]!.exit(0)
   await running
 })
@@ -282,7 +291,7 @@ test('runAgentCliAction streams stdout/stderr tail and reports exit code + Chine
   })
   const progress: { phase: string; line?: string; tail: string[] }[] = []
   const running = manager.run({
-    cliId: 'codex',
+    cliId: 'pi',
     action: 'install',
     onProgress: (event) => progress.push({ phase: event.phase, line: event.line, tail: event.tail }),
   })
@@ -315,10 +324,10 @@ test('cancel kills the child, resolves cancelled and restores an actionable stat
     exists: () => false,
     listOrcaInstalled: async () => [],
   })
-  const running = manager.run({ cliId: 'opencode', action: 'install' })
+  const running = manager.run({ cliId: 'pi', action: 'install' })
   await new Promise((resolve) => setTimeout(resolve, 0))
   assert.equal(spawns.length, 1)
-  const cancelled = manager.cancel({ cliId: 'opencode' })
+  const cancelled = manager.cancel({ cliId: 'pi' })
   assert.equal(cancelled.ok, true)
   assert.equal(cancelled.message, '已取消执行')
   const result = await running
@@ -352,7 +361,7 @@ test('install success but Orca not recognising the CLI returns a reopen/PATH hin
   let installed = false
   const { execFile } = fakeExec((file, args) => {
     if (args[0] === '--version' && file === 'npm') return { stdout: '11.0.0' }
-    if (args[0] === '--version' && file === 'opencode' && installed) return { stdout: '2.0.0' }
+    if (args[0] === '--version' && file === 'pi' && installed) return { stdout: '1.8.0' }
     return { stderr: 'spawn ENOENT', code: 1 }
   })
   const { spawns, spawn } = fakeSpawnFactory()
@@ -365,7 +374,7 @@ test('install success but Orca not recognising the CLI returns a reopen/PATH hin
     exists: () => false,
     listOrcaInstalled: async () => [],
   })
-  const running = manager.run({ cliId: 'opencode', action: 'install' })
+  const running = manager.run({ cliId: 'pi', action: 'install' })
   await new Promise((resolve) => setTimeout(resolve, 0))
   installed = true
   spawns[0]!.exit(0)
@@ -555,13 +564,13 @@ test('the manager takes a single-active lock synchronously and can cancel during
     exists: () => false,
     listOrcaInstalled: async () => [],
   })
-  const first = manager.run({ cliId: 'opencode', action: 'install' })
-  const second = await manager.run({ cliId: 'codex', action: 'install' })
+  const first = manager.run({ cliId: 'pi', action: 'install' })
+  const second = await manager.run({ cliId: 'pi', action: 'install' })
   assert.equal(second.ok, false)
   assert.match(second.message, /已有 Agent CLI 安装任务正在执行/)
   assert.equal(spawns.length, 0)
   const listed = await manager.list()
-  assert.equal(listed.activeRun?.cliId, 'opencode')
+  assert.equal(listed.activeRun?.cliId, 'pi')
   assert.equal(listed.activeRun?.runId.startsWith('cli-'), true)
   const cancelled = manager.cancel({})
   assert.equal(cancelled.ok, true)
@@ -590,15 +599,15 @@ test('manager.list exposes the live activeRun tail and blocks a duplicate run', 
     exists: () => false,
     listOrcaInstalled: async () => [],
   })
-  const running = manager.run({ cliId: 'opencode', action: 'install' })
+  const running = manager.run({ cliId: 'pi', action: 'install' })
   await tick()
   const child = spawns[0]!
   child.emit('stdout', 'fetching package\n')
   const listed = await manager.list()
-  assert.equal(listed.activeRun?.cliId, 'opencode')
-  assert.equal(listed.activeRun?.commandDisplay, 'npm install -g opencode-ai@latest')
+  assert.equal(listed.activeRun?.cliId, 'pi')
+  assert.equal(listed.activeRun?.commandDisplay, 'npm install -g @earendil-works/pi-coding-agent@latest')
   assert.deepEqual(listed.activeRun?.tail, ['fetching package'])
-  const duplicate = await manager.run({ cliId: 'codex', action: 'install' })
+  const duplicate = await manager.run({ cliId: 'pi', action: 'install' })
   assert.equal(duplicate.ok, false)
   assert.match(duplicate.message, /已有 Agent CLI 安装任务正在执行/)
   child.exit(0)
@@ -625,7 +634,7 @@ test('timeout is distinct from cancel, escalates SIGTERM to SIGKILL and keeps th
   })
   const progress: { phase: string; timedOut?: boolean; message?: string }[] = []
   const running = manager.run({
-    cliId: 'opencode',
+    cliId: 'pi',
     action: 'install',
     onProgress: (event) => progress.push({ phase: event.phase, timedOut: event.timedOut, message: event.message }),
   })
@@ -664,7 +673,7 @@ test('a normal exit clears the timeout timer so no stray kill fires later', asyn
     runTimeoutMs: 30,
     killGraceMs: 10,
   })
-  const running = manager.run({ cliId: 'opencode', action: 'install' })
+  const running = manager.run({ cliId: 'pi', action: 'install' })
   await tick()
   const child = spawns[0]!
   child.exit(0)
@@ -690,7 +699,7 @@ test('CLI output splits on CR/LF progress lines and hard-caps buffer, lines and 
   })
   const outputLines: string[] = []
   const running = manager.run({
-    cliId: 'opencode',
+    cliId: 'pi',
     action: 'install',
     onProgress: (event) => {
       if (event.phase === 'output' && typeof event.line === 'string') outputLines.push(event.line)
@@ -715,4 +724,412 @@ test('CLI output splits on CR/LF progress lines and hard-caps buffer, lines and 
   assert.ok(result.tail.length <= 40)
   assert.ok(result.tail.every((line) => line.length <= 500))
   assert.equal(result.tail.at(-1), 'row-59')
+})
+
+
+/* ------------------------------------------------------------------ T3 #75 new tools & routing */
+
+test('catalog preserves all 16 baseline tools plus the five new native tools (21 entries)', () => {
+  const expectedIds = [
+    'claude',
+    'codex',
+    'grok',
+    'opencode',
+    'opencode2',
+    'omp',
+    'copilot',
+    'kimi',
+    'cursor',
+    'aug',
+    'kilo',
+    'mimo-code',
+    'qwen-code',
+    'codebuddy',
+    'antigravity',
+    'dsh',
+    'zcode',
+    'muse',
+    'minimax-code',
+    'hermes',
+    'pi',
+  ]
+  assert.equal(AGENT_CLI_CATALOG.length, 21)
+  assert.deepEqual(AGENT_CLI_CATALOG.map((entry) => entry.id), expectedIds)
+  for (const id of ['zcode', 'muse', 'minimax-code', 'opencode2', 'hermes', 'mimo-code']) {
+    assert.ok(findAgentCliEntry(id), `missing catalog entry ${id}`)
+  }
+  assert.equal(findAgentCliEntry('minimax-code')?.command, 'mcode')
+  assert.equal(findAgentCliEntry('opencode2')?.packageName, '@opencode/cli')
+  assert.equal(findAgentCliEntry('hermes')?.manualCommand, 'hermes update')
+  assert.equal(findAgentCliEntry('mimo-code')?.packageName, '@mimo-ai/cli')
+  assert.deepEqual(findAgentCliEntry('dsh')?.fallbackCommands, ['dsh-tui'])
+  assert.ok(findAgentCliEntry('grok')?.commonPaths?.includes('.grok/bin/grok'))
+  assert.ok(findAgentCliEntry('minimax-code')?.commonPaths?.includes('.minimax-code/bin/mcode'))
+})
+
+test('tools without an authoritative public package name never fabricate npm package commands', () => {
+  for (const id of ['zcode', 'muse', 'minimax-code']) {
+    const entry = findAgentCliEntry(id)!
+    assert.equal(entry.packageName, undefined, `${id} must not invent a packageName`)
+    assert.doesNotMatch(entry.manualCommand, /npm|pnpm|yarn|brew|mise|winget/i)
+    for (const manager of ['npm', 'pnpm', 'yarn', 'brew', 'mise', 'winget'] as const) {
+      assert.equal(commandArgsFor(entry, manager, 'install'), null, `${id} must not offer ${manager} install`)
+    }
+  }
+})
+
+test('opencode package name is version-aware: <2 uses opencode-ai and >=2 uses @opencode/cli', () => {
+  const opencode = findAgentCliEntry('opencode')!
+  assert.equal(resolvePackageName(opencode, '1.18.3'), 'opencode-ai')
+  assert.equal(resolvePackageName(opencode, '2.0.0'), '@opencode/cli')
+  assert.equal(resolvePackageName(opencode, null), 'opencode-ai')
+  assert.deepEqual(commandArgsFor(opencode, 'npm', 'install', { version: '2.1.0' }), [
+    'install',
+    '-g',
+    '@opencode/cli@latest',
+  ])
+  assert.equal(manualCommandFor(opencode, '2.1.0'), 'npm install -g @opencode/cli@latest')
+  assert.equal(manualCommandFor(opencode, '1.9.0'), 'npm install -g opencode-ai')
+  const plan = resolveAgentCliCommand(opencode, 'npm', 'update', 'darwin', { version: '2.0.0' })!
+  assert.equal(plan.display, 'npm install -g @opencode/cli@latest')
+})
+
+test('package manager selection follows the real binary install path so npm cannot shadow brew/native', () => {
+  const opencode = findAgentCliEntry('opencode')!
+  const managers = [
+    { id: 'npm' as const, available: true },
+    { id: 'pnpm' as const, available: true },
+    { id: 'yarn' as const, available: true },
+    { id: 'brew' as const, available: true },
+    { id: 'mise' as const, available: true },
+    { id: 'winget' as const, available: true },
+  ]
+  assert.equal(detectPackageManagerFromPath('/opt/homebrew/Cellar/opencode/2.0.0/bin/opencode', 'darwin'), 'brew')
+  assert.equal(detectPackageManagerFromPath('/home/tester/.local/share/pnpm/opencode', 'linux'), 'pnpm')
+  assert.equal(detectPackageManagerFromPath('/home/tester/.opencode/bin/opencode', 'linux'), 'native')
+  assert.equal(
+    selectPackageManager(opencode, managers, 'darwin', {
+      binaryPath: '/opt/homebrew/Cellar/opencode/2.0.0/bin/opencode',
+    }),
+    'brew',
+  )
+  assert.equal(
+    selectPackageManager(opencode, managers, 'darwin', { binaryPath: '/home/tester/.opencode/bin/opencode' }),
+    null,
+    'a native install must not be updated through npm',
+  )
+  assert.equal(
+    selectPackageManager(opencode, managers, 'linux', {
+      binaryPath: '/home/tester/.local/share/pnpm/global/opencode',
+    }),
+    'pnpm',
+  )
+})
+
+test('probeAgentCli falls back to dsh-tui and resolves the real binary path', async () => {
+  const { execFile } = fakeExec((file, args) => {
+    if (file === 'dsh-tui' && args[0] === '--version') return { stdout: '0.16.0\n' }
+    if (file === 'which' && args[0] === 'dsh-tui') return { stdout: '/opt/homebrew/bin/dsh-tui\n' }
+    return { stderr: 'spawn ENOENT', code: 1 }
+  })
+  const dsh = findAgentCliEntry('dsh')!
+  const result = await probeAgentCli(dsh, {
+    execFile,
+    platform: 'darwin',
+    env: { PATH: '/usr/bin', HOME: '/home/tester' },
+    home: '/home/tester',
+    exists: () => false,
+    realpath: (path) => path.replace('/bin/dsh-tui', '/Cellar/dsh/0.16.0/bin/dsh-tui'),
+  })
+  assert.equal(result.installed, true)
+  assert.equal(result.version, '0.16.0')
+  assert.equal(result.path, '/opt/homebrew/Cellar/dsh/0.16.0/bin/dsh-tui')
+})
+
+test('manager list renders fast from agent installed, then caches full probes for the TTL', async () => {
+  let clock = 1000
+  let versionProbes = 0
+  const { execFile } = fakeExec((file, args) => {
+    if (args[0] === '--version') {
+      versionProbes += 1
+      if (file === 'npm') return { stdout: '11.0.0' }
+      if (file === 'brew') return { stdout: 'Homebrew 4.6.0' }
+      if (file === 'opencode') return { stdout: '2.0.0' }
+      if (file === 'which' && args[0] === 'opencode') return { stdout: '/opt/homebrew/bin/opencode' }
+    }
+    if (file === 'which' && args[0] === 'opencode') return { stdout: '/opt/homebrew/bin/opencode' }
+    return { stderr: 'spawn ENOENT', code: 1 }
+  })
+  const manager = createAgentCliManager({
+    execFile,
+    platform: 'darwin',
+    env: { PATH: '/usr/bin', HOME: '/home/tester' },
+    home: '/home/tester',
+    exists: () => false,
+    now: () => clock,
+    probeTtlMs: 60_000,
+    listOrcaInstalled: async () => [{ id: 'claude', name: 'Claude Code' }],
+  })
+  const fast = await manager.list({ fast: true })
+  assert.equal(fast.partial, true)
+  assert.equal(fast.items.length, 21)
+  assert.equal(fast.items.find((item) => item.id === 'claude')?.installed, true)
+  assert.equal(fast.items.find((item) => item.id === 'claude')?.version, null)
+  assert.equal(versionProbes, 0, 'fast render never waits for version probes')
+
+  const full = await manager.list()
+  assert.equal(full.partial, undefined)
+  const probesAfterFull = versionProbes
+  assert.ok(probesAfterFull > 0)
+  const opencode = full.items.find((item) => item.id === 'opencode')!
+  assert.equal(opencode.version, '2.0.0')
+  assert.equal(opencode.commandPlan?.display, 'brew upgrade opencode')
+
+  const cached = await manager.list()
+  assert.equal(versionProbes, probesAfterFull, 'repeated tab switches within TTL hit cache')
+  assert.equal(cached.items.find((item) => item.id === 'opencode')?.version, '2.0.0')
+  const fastCached = await manager.list({ fast: true })
+  assert.equal(fastCached.partial, undefined, 'a warm cache answers even the fast request fully')
+  assert.equal(versionProbes, probesAfterFull)
+
+  clock += 60_001
+  await manager.list()
+  assert.ok(versionProbes > probesAfterFull, 'TTL expiry rescans')
+})
+
+test('backend refuses Orca-managed install and update before probing or spawning', async () => {
+  const spawns: string[] = []
+  let execCalls = 0
+  const manager = createAgentCliManager({
+    execFile: async () => {
+      execCalls += 1
+      return { stdout: '', stderr: 'unexpected probe', code: 1 }
+    },
+    spawn: (file, args) => {
+      spawns.push(`${file} ${args.join(' ')}`)
+      throw new Error('must not spawn')
+    },
+    platform: 'darwin',
+    env: { PATH: '/usr/bin', HOME: '/home/tester' },
+    home: '/home/tester',
+    exists: () => false,
+    listOrcaInstalled: async () => [{ id: 'opencode', name: 'OpenCode' }],
+  })
+  for (const action of ['update', 'install'] as const) {
+    const result = await manager.run({ cliId: 'opencode', action })
+    assert.equal(result.ok, false)
+    assert.equal(result.error, 'orca_managed')
+    assert.match(result.message, /Orca/)
+    assert.match(result.message, /托管|自动更新/)
+    assert.match(result.message, /禁止/)
+    assert.equal(result.command, null)
+    assert.deepEqual(result.tail, [])
+    assert.equal(result.exitCode, null)
+  }
+  assert.deepEqual(spawns, [], 'managed rows must never spawn package-manager processes')
+  assert.equal(execCalls, 0, 'managed refusal happens before any package-manager or version probe')
+})
+
+test('path ownership resolves package dirs before Homebrew and keeps native/manual guidance npm-free', async () => {
+  const opencode = findAgentCliEntry('opencode')!
+  const managers = [
+    { id: 'npm' as const, available: true },
+    { id: 'pnpm' as const, available: true },
+    { id: 'yarn' as const, available: true },
+    { id: 'brew' as const, available: true },
+    { id: 'mise' as const, available: true },
+    { id: 'winget' as const, available: true },
+  ]
+  assert.equal(
+    detectPackageManagerFromPath('/opt/homebrew/lib/node_modules/opencode-ai/bin/opencode', 'darwin'),
+    'npm',
+    'Homebrew-prefixed node_modules still belongs to npm',
+  )
+  assert.equal(
+    selectPackageManager(opencode, managers, 'darwin', {
+      binaryPath: '/opt/homebrew/lib/node_modules/opencode-ai/bin/opencode',
+    }),
+    'npm',
+  )
+  const { execFile } = fakeExec((file, args) => {
+    if (args[0] === '--version') {
+      if (file === 'npm') return { stdout: '11.0.0' }
+      if (file === 'brew') return { stdout: 'Homebrew 4.6.0' }
+      if (file === 'opencode') return { stdout: '2.0.0' }
+      if (file === 'pi') return { stdout: '1.8.0' }
+    }
+    if (file === 'which' && args[0] === 'opencode') return { stdout: '/opt/homebrew/Cellar/opencode/2.0.0/bin/opencode' }
+    if (file === 'which' && args[0] === 'pi') return { stdout: '/usr/local/bin/pi' }
+    return { stderr: 'spawn ENOENT', code: 1 }
+  })
+  const manager = createAgentCliManager({
+    execFile,
+    platform: 'darwin',
+    env: { PATH: '/usr/bin', HOME: '/home/tester' },
+    home: '/home/tester',
+    exists: () => false,
+    realpath: (path) => (path.includes('/pi') ? '/home/tester/.pi/agent/bin/pi' : path),
+  })
+  const listed = await manager.list()
+  const brewed = listed.items.find((item) => item.id === 'opencode')!
+  assert.equal(brewed.manager, 'brew')
+  assert.equal(brewed.commandPlan?.display, 'brew upgrade opencode')
+  assert.equal(brewed.manualCommand, 'brew upgrade opencode')
+  assert.doesNotMatch(brewed.manualCommand, /npm/)
+  const native = listed.items.find((item) => item.id === 'pi')!
+  assert.equal(native.manager, null)
+  assert.equal(native.commandPlan, null)
+  assert.match(native.manualCommand, /官方|原安装渠道/)
+  assert.doesNotMatch(native.manualCommand, /npm|pnpm|yarn|brew|mise|winget/i)
+})
+
+test('manager list dedupes concurrent full probes into one in-flight scan', async () => {
+  let opencodeVersionCalls = 0
+  let releaseGate!: () => void
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = resolve
+  })
+  const execFile: ExecFileFn = async (file, args) => {
+    if (args[0] === '--version') {
+      if (file === 'npm') return { stdout: '11.0.0', stderr: '', code: 0 }
+      if (file === 'brew') return { stdout: 'Homebrew 4.6.0', stderr: '', code: 0 }
+      if (file === 'opencode') {
+        opencodeVersionCalls += 1
+        await gate
+        return { stdout: '2.0.0', stderr: '', code: 0 }
+      }
+    }
+    if (file === 'which' && args[0] === 'opencode') {
+      return { stdout: '/opt/homebrew/bin/opencode', stderr: '', code: 0 }
+    }
+    return { stdout: '', stderr: 'spawn ENOENT', code: 1 }
+  }
+  const manager = createAgentCliManager({
+    execFile,
+    platform: 'darwin',
+    env: { PATH: '/usr/bin', HOME: '/home/tester' },
+    home: '/home/tester',
+    exists: () => false,
+  })
+  const first = manager.list()
+  const second = manager.list()
+  releaseGate()
+  const [a, b] = await Promise.all([first, second])
+  assert.equal(opencodeVersionCalls, 1, 'concurrent full list calls share one in-flight probe')
+  assert.equal(a.items.find((item) => item.id === 'opencode')?.version, '2.0.0')
+  assert.equal(b.items.find((item) => item.id === 'opencode')?.version, '2.0.0')
+})
+
+test('a slow older probe is discarded after refresh so it cannot overwrite fresh cache', async () => {
+  let opencodeVersionCalls = 0
+  let signalOldStarted!: () => void
+  const oldStarted = new Promise<void>((resolve) => {
+    signalOldStarted = resolve
+  })
+  let releaseOld!: () => void
+  const oldGate = new Promise<void>((resolve) => {
+    releaseOld = resolve
+  })
+  const execFile: ExecFileFn = async (file, args) => {
+    if (args[0] === '--version') {
+      if (file === 'npm') return { stdout: '11.0.0', stderr: '', code: 0 }
+      if (file === 'brew') return { stdout: 'Homebrew 4.6.0', stderr: '', code: 0 }
+      if (file === 'opencode') {
+        opencodeVersionCalls += 1
+        if (opencodeVersionCalls === 1) {
+          signalOldStarted()
+          await oldGate
+          return { stdout: '1.0.0', stderr: '', code: 0 }
+        }
+        return { stdout: '2.0.0', stderr: '', code: 0 }
+      }
+    }
+    if (file === 'which' && args[0] === 'opencode') {
+      return { stdout: '/opt/homebrew/bin/opencode', stderr: '', code: 0 }
+    }
+    return { stdout: '', stderr: 'spawn ENOENT', code: 1 }
+  }
+  const manager = createAgentCliManager({
+    execFile,
+    platform: 'darwin',
+    env: { PATH: '/usr/bin', HOME: '/home/tester' },
+    home: '/home/tester',
+    exists: () => false,
+  })
+  const older = manager.list()
+  await oldStarted
+  const fresh = await manager.list({ refresh: true })
+  assert.equal(fresh.items.find((item) => item.id === 'opencode')?.version, '2.0.0')
+  releaseOld()
+  const olderResult = await older
+  assert.equal(olderResult.items.find((item) => item.id === 'opencode')?.version, '2.0.0', 'stale probe resolves to newer data')
+  const probesAfterFresh = opencodeVersionCalls
+  const cached = await manager.list()
+  assert.equal(cached.items.find((item) => item.id === 'opencode')?.version, '2.0.0')
+  assert.equal(opencodeVersionCalls, probesAfterFresh, 'newer cache was not overwritten by the old probe')
+})
+
+test('run refuses installed tools with unknown ownership instead of falling back to npm', async () => {
+  const runRefusal = async (input: {
+    execFile: ExecFileFn
+    installed: { id: string; name: string }[]
+  }) => {
+    const { spawns, spawn } = fakeSpawnFactory()
+    const manager = createAgentCliManager({
+      execFile: input.execFile,
+      spawn,
+      platform: 'darwin',
+      env: { PATH: '/usr/bin', HOME: '/home/tester' },
+      home: '/home/tester',
+      exists: () => false,
+      listOrcaInstalled: async () => input.installed,
+    })
+    for (const action of ['update', 'install'] as const) {
+      const result = await manager.run({ cliId: 'pi', action })
+      assert.equal(result.ok, false)
+      assert.equal(result.command, null)
+      assert.equal(result.exitCode, null)
+      assert.match(result.message, /已安装/)
+      assert.match(result.message, /真实路径|安装归属|受信任/)
+      assert.match(result.message, /官方|原安装渠道/)
+      assert.equal(result.tail.length, 0)
+    }
+    assert.equal(spawns.length, 0, 'installed tools with unknown ownership must never spawn npm')
+  }
+
+  // 1. Orca recognizes pi but version/path probing fails (list has no plan; run must not bypass).
+  const orcaProbeFails = fakeExec((file, args) => {
+    if (args[0] === '--version' && file === 'npm') return { stdout: '11.0.0' }
+    return { stderr: 'spawn ENOENT', code: 1 }
+  }).execFile
+  const listedManager = createAgentCliManager({
+    execFile: orcaProbeFails,
+    platform: 'darwin',
+    env: { PATH: '/usr/bin', HOME: '/home/tester' },
+    home: '/home/tester',
+    exists: () => false,
+    listOrcaInstalled: async () => [{ id: 'pi', name: 'Pi' }],
+  })
+  const listed = await listedManager.list()
+  const pi = listed.items.find((item) => item.id === 'pi')!
+  assert.equal(pi.installed, true)
+  assert.equal(pi.commandPlan, null)
+  await runRefusal({ execFile: orcaProbeFails, installed: [{ id: 'pi', name: 'Pi' }] })
+
+  // 2. Version answers but the real binary path cannot be resolved.
+  const pathUnknown = fakeExec((file, args) => {
+    if (args[0] === '--version' && file === 'npm') return { stdout: '11.0.0' }
+    if (args[0] === '--version' && file === 'pi') return { stdout: '1.8.0' }
+    return { stderr: 'spawn ENOENT', code: 1 }
+  }).execFile
+  await runRefusal({ execFile: pathUnknown, installed: [] })
+
+  // 3. Real path exists but is native, so there is no trusted package-manager plan.
+  const nativePath = fakeExec((file, args) => {
+    if (args[0] === '--version' && file === 'npm') return { stdout: '11.0.0' }
+    if (args[0] === '--version' && file === 'pi') return { stdout: '1.8.0' }
+    if (file === 'which' && args[0] === 'pi') return { stdout: '/usr/local/bin/pi' }
+    return { stderr: 'spawn ENOENT', code: 1 }
+  }).execFile
+  await runRefusal({ execFile: nativePath, installed: [{ id: 'pi', name: 'Pi' }] })
 })

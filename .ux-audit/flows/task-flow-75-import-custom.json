@@ -1,0 +1,103 @@
+{
+  "name": "task-flow-75-import-custom",
+  "description": "#75 T3 自定义模型导入预检明暗双主题：model_unverified 使用中性温和提醒（非危险红框）且「确认替换并保存」保持可用，点击可成功保存回到主配置。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "url": "{{baseUrl}}/preview/desktop.html?scenario=import-custom&theme=light",
+  "steps": [
+    {
+      "name": "打开自定义模型预检明色场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/preview/desktop.html?scenario=import-custom&theme=light",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待预检结果渲染",
+      "action": "wait",
+      "ms": 1000
+    },
+    {
+      "name": "温和提醒区域出现",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"import-gentle-warning\"]"
+      }
+    },
+    {
+      "name": "温和提醒文案准确且确认按钮可用",
+      "action": "assert",
+      "expect": {
+        "text": "该模型不在当前探测列表中，已按自定义模型保留，尚未验证。"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "确认保存按钮未禁用",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"import-confirm\"]:not([disabled])"
+      }
+    },
+    {
+      "name": "明色自定义模型探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "点击确认替换并保存成功",
+      "action": "click",
+      "target": "[data-role=\"import-confirm\"]",
+      "expect": {
+        "visible": "已探测 6 个 Agent"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "打开自定义模型预检暗色场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/preview/desktop.html?scenario=import-custom&theme=dark",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待暗色预检结果渲染",
+      "action": "wait",
+      "ms": 1000
+    },
+    {
+      "name": "暗色温和提醒区域出现",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"import-gentle-warning\"]"
+      }
+    },
+    {
+      "name": "暗色温和提醒与可用按钮截图",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"import-confirm\"]:not([disabled])"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "暗色自定义模型探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

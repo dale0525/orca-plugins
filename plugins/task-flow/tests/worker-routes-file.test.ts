@@ -30,11 +30,13 @@ import {
 } from '../src/worker-routes-file.ts'
 import { PLUGIN_KEY } from '../src/board-file.ts'
 import {
+  WORKER_ROUTE_MODEL_MAX_LENGTH,
   WORKER_ROUTES_FILE_NAME,
   WORKER_ROUTES_REVISION_ABSENT,
   WORKER_ROUTES_V1_EXAMPLE,
   WORKER_ROUTES_V1_EXAMPLE_JSON,
   WORKER_ROUTES_V1_EXAMPLE_REVISION,
+  isWorkerRouteVariantEffortConflict,
 } from '../src/protocol.ts'
 
 const MODULE_SRC = fileURLToPath(new URL('../src/worker-routes-file.ts', import.meta.url))
@@ -1042,4 +1044,99 @@ test('a non-transient rename error (EIO) is not retried and preserves the origin
   assert.equal(result.ok, false)
   assert.equal(readFileSync(path, 'utf8'), before, 'only EPERM/EBUSY/EACCES are retried; EIO fails immediately')
   assert.deepEqual(lockFiles(dir), [])
+})
+
+
+test('validateWorkerRoutes rejects OpenCode #variant combined with effort', () => {
+  const invalid = {
+    schemaVersion: 1,
+    profiles: { default: { agent: 'opencode', model: 'provider/model#fast', effort: 'high' } },
+  }
+  const result = validateWorkerRoutes(invalid)
+  assert.equal(result.ok, false)
+  const issue = result.issues.find((entry) => entry.code === 'variant_effort_conflict')
+  assert.ok(issue)
+  assert.match(issue.message, /#variant/)
+  // Without the variant, or without effort, the same OpenCode model is valid.
+  assert.equal(
+    validateWorkerRoutes({
+      schemaVersion: 1,
+      profiles: { default: { agent: 'opencode', model: 'provider/model', effort: 'high' } },
+    }).ok,
+    true,
+  )
+  assert.equal(
+    validateWorkerRoutes({
+      schemaVersion: 1,
+      profiles: { default: { agent: 'opencode', model: 'provider/model#fast' } },
+    }).ok,
+    true,
+  )
+})
+
+test('custom model syntax allows legal selectors/variants but rejects overlong and shell-injection forms', () => {
+  const allowedModels = [
+    '@worker',
+    'provider/model:level',
+    'provider/id',
+    'custom-grok-model',
+    'provider/model#fast',
+  ]
+  for (const model of allowedModels) {
+    const result = validateWorkerRoutes({
+      schemaVersion: 1,
+      profiles: { default: { agent: 'opencode', model } },
+    })
+    assert.equal(result.ok, true, `legal model must stay valid: ${model}`)
+  }
+  const rejectedModels = [
+    'x'.repeat(WORKER_ROUTE_MODEL_MAX_LENGTH + 1),
+    '$(id)',
+    '`id`',
+    'provider/model;rm',
+    'provider/model|cat',
+    'provider/model&&id',
+    'provider/model>out',
+    'provider/model\nnext',
+    'provider/model id',
+    '-model',
+    'p//',
+    '/a',
+    'a/',
+    'a//b',
+    '@',
+    '@/',
+    '#',
+    'a#',
+    '#b',
+    'a##',
+    'a##b',
+    'a#b#c',
+    'a:',
+    ':b',
+    'a::b',
+  ]
+  for (const model of rejectedModels) {
+    const result = validateWorkerRoutes({
+      schemaVersion: 1,
+      profiles: { default: { agent: 'pi', model } },
+    })
+    assert.equal(result.ok, false, `illegal model must be rejected: ${JSON.stringify(model.slice(0, 40))}`)
+    assert.ok(result.issues.some((issue) => issue.path === 'profiles.default.model'))
+  }
+  assert.equal(WORKER_ROUTE_MODEL_MAX_LENGTH, 256)
+})
+
+test('mixed-case OpenCode agent IDs cannot bypass the #variant + effort conflict check', () => {
+  // Even if a caller reaches the shared helper directly, conflict detection is case-insensitive.
+  assert.equal(
+    isWorkerRouteVariantEffortConflict({ agent: 'OpenCode', model: 'provider/model#fast', effort: 'high' }),
+    true,
+  )
+  const result = validateWorkerRoutes({
+    schemaVersion: 1,
+    profiles: { default: { agent: 'OpenCode', model: 'provider/model#fast', effort: 'high' } },
+  })
+  assert.equal(result.ok, false)
+  assert.ok(result.issues.some((issue) => issue.path === 'profiles.default.agent' && issue.code === 'wrong_type'))
 })

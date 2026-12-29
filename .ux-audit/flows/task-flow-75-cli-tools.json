@@ -1,0 +1,127 @@
+{
+  "name": "task-flow-75-cli-tools",
+  "description": "#75 T3 Agent CLI 工具（21 项）明暗双主题：21 项清单含 ZCode / Muse / MiniMax Code / OpenCode 2 / Hermes，保留 MiMo Code 与 DeepSeek Harness（dsh-tui 回退）；托管条目显示「Orca 托管，自动更新」且无自动更新主按钮；折叠手动备用命令可展开且无权威包名工具给出官方手动指引；首屏渲染与探针。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "url": "{{baseUrl}}/preview/desktop.html?scenario=cli&theme=light",
+  "steps": [
+    {
+      "name": "打开 Agent CLI 明色场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/preview/desktop.html?scenario=cli&theme=light",
+      "expect": {
+        "visible": "Orca 托管，自动更新"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "等待首屏清单渲染",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "21 项清单关键工具齐全",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-cli-id=\"minimax-code\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "保留 MiMo Code 与 OpenCode 2",
+      "action": "assert",
+      "expect": {
+        "text": "MiMo Code"
+      }
+    },
+    {
+      "name": "保留 DeepSeek Harness 与 Hermes",
+      "action": "assert",
+      "expect": {
+        "text": "DeepSeek Harness"
+      }
+    },
+    {
+      "name": "ZCode / Muse / Hermes 可见",
+      "action": "assert",
+      "expect": {
+        "text": "Hermes"
+      }
+    },
+    {
+      "name": "展开托管工具手动备用命令",
+      "action": "click",
+      "target": ".tf-cli-row[data-cli-id=\"claude\"] summary",
+      "expect": {
+        "visible": "npm install -g @anthropic-ai/claude-code@latest"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "无权威包名工具给出官方手动指引",
+      "action": "click",
+      "target": ".tf-cli-row[data-cli-id=\"zcode\"] summary",
+      "expect": {
+        "text": "请通过 ZCode 官方安装指引安装 CLI（zcode）"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "折叠手动备用命令",
+      "action": "click",
+      "target": ".tf-cli-row[data-cli-id=\"claude\"] summary",
+      "expect": {
+        "visible": "Claude Code"
+      }
+    },
+    {
+      "name": "明色 Agent CLI 探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "切换暗色 Agent CLI 场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/preview/desktop.html?scenario=cli&theme=dark",
+      "expect": {
+        "visible": "Orca 托管，自动更新"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "等待暗色清单渲染",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "暗色托管徽标与手动命令展开",
+      "action": "click",
+      "target": ".tf-cli-row[data-cli-id=\"claude\"] summary",
+      "expect": {
+        "visible": "npm install -g @anthropic-ai/claude-code@latest"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "暗色 Agent CLI 探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

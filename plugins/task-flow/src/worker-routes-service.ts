@@ -9,10 +9,13 @@
 import { createHash } from 'node:crypto'
 import {
   WORKER_ROUTE_RESOLVED_FROM_LOCAL_AGENT,
+  WORKER_ROUTE_VARIANT_EFFORT_MESSAGE,
   WORKER_ROUTES_SCHEMA_VERSION,
   buildWorkerRouteCliArgs,
   buildWorkerRouteHealth,
+  isWorkerRouteVariantEffortConflict,
   validateWorkerRouteProfileName,
+  validateWorkerRouteWorktree,
   type GetWorkerRoutesResult,
   type PreviewWorkerRoutesInput,
   type PreviewWorkerRoutesResult,
@@ -84,12 +87,44 @@ const WARNING_MESSAGES: Record<WorkerRouteWarningCode, string> = {
   default_fallback_local_agent: '没有可用的 default 规则，已改用本机确认的默认 Agent。',
   agent_uninstalled: '规则指定的 Agent 在本机未安装，已回退到下一级规则。',
   model_unavailable: '规则指定的模型在本机不可用，已回退到下一级规则。',
+  model_unverified: '该模型不在当前探测列表中，已按自定义模型保留，尚未验证。',
   effort_omitted: '思考强度不在该模型的真实档位内，已省略思考强度。',
   probe_stale: '本机 Agent 探测暂时失败或数据可能过期，本次结果未验证。',
   no_trusted_agent: '没有可信可用的本机 Agent，未生成任何派发参数。',
   corrupt_fallback: '路由配置文件无法解析，已保留原件并沿用最近有效配置。',
   unsupported_version: '路由配置版本高于本插件支持的版本，已保留原件并禁止写入。',
   invalid_profile: 'profile 名不合法（首尾空白、超长、控制字符、选项伪装、路径或凭据特征），未做任何查询。',
+  agent_does_not_accept_model: '该工具不支持指定模型，请移除模型参数。',
+  agent_unconfigured: '该工具尚未完成配置，请先在 Orca 中完成配置。',
+  agent_chat_only: '该工具仅在 Chat 模式下接受模型参数。',
+  agent_requires_worktree: '该工具需要现有工作区才能应用模型参数。',
+  variant_effort_conflict: WORKER_ROUTE_VARIANT_EFFORT_MESSAGE,
+  invalid_worktree: '工作区作用域参数不合法，未做任何探测。',
+}
+
+/** 工具级模型约束：静态能力表（与 Orca v1.4.324+ 的实际行为对齐）。 */
+const NO_MODEL_AGENTS = new Set(['zcode', 'minimax-code'])
+const CHAT_ONLY_MODEL_AGENTS = new Set(['opencode2', 'dsh'])
+const WORKTREE_REQUIRED_MODEL_AGENTS = new Set(['opencode'])
+/** 允许随未验证规则一起保存的非阻断告警码（自定义模型 / 工具级提示）。 */
+const NON_BLOCKING_UNVERIFIED_CODES = new Set<WorkerRouteWarningCode>([
+  'model_unverified',
+  'agent_chat_only',
+  'agent_requires_worktree',
+])
+
+function isAllowedUnverifiedCheck(check: RuleEvaluation): boolean {
+  return (
+    check.valid &&
+    check.warnings.length > 0 &&
+    check.warnings.every((code) => NON_BLOCKING_UNVERIFIED_CODES.has(code))
+  )
+}
+
+function normalizedWorktree(value: unknown): { ok: true; worktree?: string } | { ok: false } {
+  if (value === undefined) return { ok: true }
+  if (validateWorkerRouteWorktree(value) !== null) return { ok: false }
+  return { ok: true, worktree: value as string }
 }
 
 function warn(target: WorkerRouteWarning[], code: WorkerRouteWarningCode): void {
@@ -220,6 +255,7 @@ function toListItem(check: RuleEvaluation): WorkerRouteListItem {
     ...(check.effort ? { effort: check.effort } : {}),
     valid: check.valid,
     verified: check.verified,
+    ...(check.warnings.length > 0 ? { warnings: [...check.warnings] } : {}),
   }
 }
 
@@ -450,7 +486,14 @@ export function createWorkerRoutesService(input: {
     const neededAgents = new Set<string>()
     for (const name of names) {
       const rule = document.profiles[name]
-      if (agentsTrusted && rule?.model && installedIds.has(rule.agent)) neededAgents.add(rule.agent)
+      if (
+        agentsTrusted &&
+        rule?.model &&
+        installedIds.has(rule.agent) &&
+        !NO_MODEL_AGENTS.has(rule.agent)
+      ) {
+        neededAgents.add(rule.agent)
+      }
     }
     const probed = await Promise.all(
       [...neededAgents].map(async (agent) => {
@@ -465,28 +508,62 @@ export function createWorkerRoutesService(input: {
     for (const name of names) {
       const rule = document.profiles[name]!
       const codes: WorkerRouteWarningCode[] = []
+      const addCode = (code: WorkerRouteWarningCode): void => {
+        if (!codes.includes(code)) codes.push(code)
+      }
       let valid = true
       let verified = fresh
       let effortUsable = true
+      // Agent 安装探测本身过期/不可信时，逐条规则也标 stale，确保没有任何单行可绕过保存阻断。
+      if (!fresh) {
+        verified = false
+        addCode('probe_stale')
+      }
+      // 工具级静态约束（不依赖模型探测结果）：即使探测失败也要保留清晰的中文原因。
+      if (rule.model) {
+        if (NO_MODEL_AGENTS.has(rule.agent)) {
+          addCode('agent_does_not_accept_model')
+          valid = false
+        }
+        if (CHAT_ONLY_MODEL_AGENTS.has(rule.agent)) addCode('agent_chat_only')
+        if (WORKTREE_REQUIRED_MODEL_AGENTS.has(rule.agent) && !ctx.worktree) {
+          addCode('agent_requires_worktree')
+        }
+        if (isWorkerRouteVariantEffortConflict(rule)) {
+          addCode('variant_effort_conflict')
+          valid = false
+        }
+      }
       if (!agentsTrusted) {
         // 完全没有探测数据：不凭空确认任何规则，一律未验证。
         verified = false
-        codes.push('probe_stale')
+        addCode('probe_stale')
       } else if (!installedIds.has(rule.agent)) {
         if (fresh) {
           valid = false
-          codes.push('agent_uninstalled')
+          addCode('agent_uninstalled')
         } else {
           // 过期缓存里看不到，不足以「确认」卸载：保留声明值并标未验证。
           verified = false
-          codes.push('probe_stale')
+          addCode('probe_stale')
         }
-      } else if (rule.model) {
+      } else if (rule.model && !NO_MODEL_AGENTS.has(rule.agent)) {
         const result = modelsByAgent.get(rule.agent)
-        if (!result || result.probe.source === 'none') {
+        const probeError = result?.probe.error
+        if (probeError === 'agent_does_not_accept_model') {
+          // 宿主已确认该工具不接受模型参数：硬拦截，不再折叠成「未验证」。
+          valid = false
+          verified = false
+          addCode('agent_does_not_accept_model')
+        } else if (probeError === 'agent_unconfigured') {
+          // 工具尚未完成配置：明确提示，不再折叠成「未验证」。
+          valid = false
+          verified = false
+          addCode('agent_unconfigured')
+        } else if (!result || result.probe.source === 'none') {
           // 模型探测失败 / 超时：未知，绝不当成确认失效。
           verified = false
-          codes.push('probe_stale')
+          addCode('probe_stale')
         } else {
           // 新鲜或「TTL 内未过期」的缓存（与 live 同等可信）都算有效证据；仅 stale 缓存不是新鲜证据
           // （此处 source 已确定为非 'none'）。缓存不算新鲜会让预检刚填充的有效缓存无法立即保存或
@@ -494,36 +571,39 @@ export function createWorkerRoutesService(input: {
           const modelsFresh = result.probe.stale !== true
           if (!modelsFresh) {
             verified = false
-            codes.push('probe_stale')
+            addCode('probe_stale')
           }
           const hit = result.models.find((entry) => entry.id === rule.model)
           if (!hit) {
             if (result.probe.modelsDifferByWorkspace === true && !ctx.worktree) {
               // 工作区敏感 Agent（如 Codex）在无作用域查询里看不到某模型，不足以全局判死。
               verified = false
-              codes.push('probe_stale')
-            } else if (modelsFresh) {
-              valid = false
-              codes.push('model_unavailable')
+              addCode('probe_stale')
+            } else if (modelsFresh && fresh) {
+              // 当前探测列表未覆盖 ≠ 宿主确认不支持：只有 Agent 安装与模型探测都新鲜时，
+              // 合法自定义模型才允许保存为未验证并温和提醒。
+              verified = false
+              addCode('model_unverified')
             } else {
-              // 过期缓存看不到也只标未验证。
-              codes.push('probe_stale')
+              // 陈旧安装或模型缓存看不到只标未验证，不误判为可保存的自定义模型。
+              verified = false
+              addCode('probe_stale')
             }
           } else if (rule.effort) {
             if (!hit.effortsKnown) {
               // 档位未知：保留声明值并标未验证，绝不臆造档位。
               verified = false
-              codes.push('probe_stale')
+              addCode('probe_stale')
             } else if (modelsFresh) {
               if (!hit.efforts.some((option) => option.value === rule.effort)) {
                 // 只有档位失效：省略档位，规则其余部分仍可用。
                 effortUsable = false
                 verified = false
-                codes.push('effort_omitted')
+                addCode('effort_omitted')
               }
             } else {
               verified = false
-              codes.push('probe_stale')
+              addCode('probe_stale')
             }
           }
         }
@@ -605,6 +685,13 @@ export function createWorkerRoutesService(input: {
       return { ok: false, profile: requested, resolvedFrom: '', cliArgs: [], warnings }
     }
     const profile = requested
+    const rawWorktree = routeInput?.worktree !== undefined ? routeInput.worktree : ctx.worktree
+    const worktreeCheck = normalizedWorktree(rawWorktree)
+    if (!worktreeCheck.ok) {
+      warn(warnings, 'invalid_worktree')
+      return { ok: false, profile, resolvedFrom: '', cliArgs: [], warnings }
+    }
+    const effectiveCtx: WorkerRoutesContext = worktreeCheck.worktree ? { worktree: worktreeCheck.worktree } : {}
     const effective = await readEffective()
     for (const entry of effective.warnings) warn(warnings, entry.code)
     const { document } = await effectiveDocument(effective)
@@ -621,7 +708,7 @@ export function createWorkerRoutesService(input: {
 
     // 只核对解析链上的规则，避免无关 Agent 的慢探测拖累简单命中；草稿不写摘要。
     const chainNames = profile === 'default' ? [profile] : [profile, 'default']
-    const outcome = await verifyDocument(document, ctx, effective.revision, {
+    const outcome = await verifyDocument(document, effectiveCtx, effective.revision, {
       profiles: chainNames,
       record: false,
     })
@@ -668,7 +755,7 @@ export function createWorkerRoutesService(input: {
 
     if (!picked) {
       // 只有「同一内容版本 + 同一作用域 + 未被后续证据否定」的已验证结果可以带未验证标记回放。
-      const cached = lastVerified.get(verifiedKey(profile, ctx.worktree ?? '', effective.revision))
+      const cached = lastVerified.get(verifiedKey(profile, effectiveCtx.worktree ?? '', effective.revision))
       if (cached && !outcome.agentsTrusted) {
         warn(warnings, 'probe_stale')
         return {
@@ -711,7 +798,7 @@ export function createWorkerRoutesService(input: {
     }
     const agent = picked.check.agent
     if (picked.check.verified) {
-      lastVerified.set(verifiedKey(profile, ctx.worktree ?? '', effective.revision), {
+      lastVerified.set(verifiedKey(profile, effectiveCtx.worktree ?? '', effective.revision), {
         resolvedFrom: picked.resolvedFrom,
         agent,
         ...(model ? { model } : {}),
@@ -737,12 +824,18 @@ export function createWorkerRoutesService(input: {
   async function listWorkerRoutes(ctx: WorkerRoutesContext = {}): Promise<WorkerRouteListResult> {
     const effective = await readEffective()
     const warnings = [...effective.warnings]
+    const worktreeCheck = normalizedWorktree(ctx?.worktree)
+    if (!worktreeCheck.ok) {
+      warn(warnings, 'invalid_worktree')
+      return { ok: false, routes: [], revision: effective.revision, warnings }
+    }
+    const effectiveCtx: WorkerRoutesContext = worktreeCheck.worktree ? { worktree: worktreeCheck.worktree } : {}
     const { document } = await effectiveDocument(effective)
     if (!document) {
       warn(warnings, 'no_trusted_agent')
       return { ok: false, routes: [], revision: effective.revision, warnings }
     }
-    const outcome = await verifyDocument(document, ctx, effective.revision, { record: true })
+    const outcome = await verifyDocument(document, effectiveCtx, effective.revision, { record: true })
     for (const entry of aggregate(outcome)) warn(warnings, entry.code)
     return {
       ok: true,
@@ -773,6 +866,25 @@ export function createWorkerRoutesService(input: {
     const revision = effective.revision
     const emptyDiff: WorkerRoutesDiff = { added: [], modified: [], removed: [] }
     const fileWarnings = [...effective.warnings]
+    const previewWorktree = normalizedWorktree(
+      isRecord(previewInput) ? (previewInput as PreviewWorkerRoutesInput).worktree : undefined,
+    )
+    if (!previewWorktree.ok) {
+      const warnings = [...fileWarnings]
+      warn(warnings, 'invalid_worktree')
+      return {
+        ok: false,
+        revision,
+        diff: emptyDiff,
+        checks: [],
+        issues: [],
+        warnings,
+        readOnly: false,
+      }
+    }
+    const previewCtx: WorkerRoutesContext = previewWorktree.worktree
+      ? { worktree: previewWorktree.worktree }
+      : {}
     const requested =
       isRecord(previewInput) && typeof previewInput.expectedRevision === 'string'
         ? previewInput.expectedRevision
@@ -824,7 +936,7 @@ export function createWorkerRoutesService(input: {
     // 摘要绑定「预检基准 revision + 完整规范内容」。
     const digest = bindingDigest(validation.document, revision)
     const diff = diffDocuments(effective.document, validation.document)
-    const outcome = await verifyDocument(validation.document, {}, revision, { record: false })
+    const outcome = await verifyDocument(validation.document, previewCtx, revision, { record: false })
     const warnings = [...fileWarnings]
     for (const entry of aggregate(outcome)) warn(warnings, entry.code)
     return {
@@ -894,18 +1006,26 @@ export function createWorkerRoutesService(input: {
         message: '提交内容或预检基准与预检时不符，草稿已保留，请重新预检后再保存。',
       }
     }
+    const saveWorktree = normalizedWorktree(request.worktree)
+    if (!saveWorktree.ok) {
+      const warnings: WorkerRouteWarning[] = []
+      warn(warnings, 'invalid_worktree')
+      return { ok: false, refusal: 'invalid_route', warnings, message: '工作区作用域参数不合法，未写入任何内容。' }
+    }
+    const saveCtx: WorkerRoutesContext = saveWorktree.worktree ? { worktree: saveWorktree.worktree } : {}
     // 锁外逐条核验本机可用性：任何无效或未验证项都保留草稿，绝不带病落盘；草稿结论不写健康摘要。
-    const outcome = await verifyDocument(validation.document, {}, effective.revision, { record: false })
+    // 例外：仅含非阻断码（自定义模型 model_unverified / 工具级提示）的未验证规则允许保存。
+    const outcome = await verifyDocument(validation.document, saveCtx, effective.revision, { record: false })
     const warnings = aggregate(outcome)
     if (outcome.checks.some((check) => !check.valid)) {
       return {
         ok: false,
         refusal: 'invalid_route',
         warnings,
-        message: '规则在本机确认无效（Agent 未安装或模型不可用），草稿已保留，未写入。',
+        message: '规则在本机确认无效（Agent 未安装、模型不受支持或参数冲突），草稿已保留，未写入。',
       }
     }
-    if (outcome.checks.some((check) => !check.verified)) {
+    if (outcome.checks.some((check) => !check.verified && !isAllowedUnverifiedCheck(check))) {
       return {
         ok: false,
         refusal: 'unverified_route',
@@ -942,7 +1062,7 @@ export function createWorkerRoutesService(input: {
     if (typeof saved.revision === 'string') {
       lastValid = { revision: saved.revision, document: validation.document }
       // 保存成功：按新 revision 发布真实正本的核对结论，下一次摘要即有依据。
-      recordSummary(saved.revision, '', outcome)
+      recordSummary(saved.revision, saveWorktree.worktree ?? '', outcome)
       pruneVerified(saved.revision)
     }
     return { ok: true, ...(typeof saved.revision === 'string' ? { revision: saved.revision } : {}) }

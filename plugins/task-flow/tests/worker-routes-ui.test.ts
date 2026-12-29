@@ -882,10 +882,18 @@ test('panel renders the structured two-row toolbar with add-rule on top and impo
   assert.match(css, /\.tf-wr__toolbar-row\s*\{[^}]*flex-wrap:\s*nowrap/)
   assert.match(css, /\.tf-wr__toolbar-row--top\s*\{[^}]*justify-content:\s*space-between/)
   const preview = readFileSync(new URL('../preview/desktop.html', import.meta.url), 'utf8')
-  assert.match(preview, /tf-wr__toolbar-row--top/)
-  assert.match(preview, /tf-wr__toolbar-row--bottom/)
-  assert.ok(preview.indexOf('+ 新增规则') < preview.indexOf('导入 JSON'))
-  assert.match(preview, /将移除/)
+  assert.match(preview, /mountWorkerRoutesPanel/)
+  assert.match(preview, /mountAgentCliPanel/)
+  assert.match(preview, /\.\.\/src\/ui\/worker-routes-panel\.ts/)
+  assert.equal(preview.includes('<div class="tf-wr__toolbar">'), false, 'preview must render the real panel, not handwritten fake DOM')
+  assert.equal(preview.includes('将移除'), false, 'preview must not fake panel warnings/concepts as static HTML')
+  const server = readFileSync(new URL('../preview/server.mjs', import.meta.url), 'utf8')
+  assert.match(server, /stripTypeScriptTypes/)
+  assert.match(server, /preview\/desktop\.html/)
+  assert.match(server, /realpath/)
+  assert.match(server, /ALLOWED_FILES/)
+  assert.match(server, /Internal Server Error/)
+  assert.doesNotMatch(server, /String\(error\)/)
 })
 
 test('import preview renders removed rows with a 将移除 badge instead of a permanent probing badge', async () => {
@@ -945,4 +953,250 @@ test('dark small-text overrides lift the diff removed, probing health and zero b
     mobile,
     /html\.dark \.wd-entry__badge\.is-zero,\s*html\.dark \.wd-entry--info \.wd-entry__badge\s*\{[^}]*color:\s*var\(--tf-text-secondary\)/,
   )
+})
+
+
+/* ---------------------------------------------------------------- T3 #75 warnings & scope */
+
+test('new tool warnings map to gentle Chinese notices and custom models stay confirmable', () => {
+  assert.match(safeWarningText({ code: 'model_unverified' }), /自定义模型/)
+  assert.match(safeWarningText({ code: 'agent_chat_only' }), /Chat 模式/)
+  assert.match(safeWarningText({ code: 'agent_requires_worktree' }), /现有工作区/)
+  assert.match(safeWarningText({ code: 'agent_does_not_accept_model' }), /不支持指定模型/)
+  assert.match(safeWarningText({ code: 'agent_unconfigured' }), /尚未完成配置/)
+  assert.match(safeWarningText({ code: 'variant_effort_conflict' }), /#variant/)
+  assert.match(safeIssueText({ code: 'variant_effort_conflict' }), /#variant/)
+
+  const custom = previewResult({
+    checks: [check('x', { verified: false, warnings: ['model_unverified'] })],
+  })
+  assert.equal(importConfirmBlocker(custom), null, 'a custom unverified model is saveable')
+  assert.equal(canConfirmImport(custom), true)
+  const customChat = previewResult({
+    checks: [check('x', { verified: false, warnings: ['model_unverified', 'agent_chat_only'] })],
+  })
+  assert.equal(importConfirmBlocker(customChat), null)
+  const stale = previewResult({
+    checks: [check('x', { verified: false, warnings: ['probe_stale'] })],
+  })
+  assert.equal(importConfirmBlocker(stale), 'unverified', 'stale probe remains blocking')
+  assert.deepEqual(ruleHealth(check('x', { verified: false, warnings: ['model_unverified'] })), {
+    tone: 'unverified',
+    label: '自定义模型（未验证）',
+  })
+  assert.equal(ruleHealth(check('x', { valid: false, warnings: ['agent_unconfigured'] })).label, '工具尚未配置')
+})
+
+test('panel renders effort.label while submitting the standard effort value', async () => {
+  const document: WorkerRoutesDocument = {
+    schemaVersion: 1,
+    profiles: { default: { agent: 'antigravity', model: 'provider/model', effort: 'xhigh' } },
+  }
+  const harness = mountPanel(
+    defaultHandlers({
+      'taskflow.getWorkerRoutes': () => ({ ok: true, document, revision: 'rev-1', source: 'file', warnings: [] }),
+      'taskflow.listRouteAgents': () => ({
+        ok: true,
+        agents: [{ id: 'antigravity', name: 'Antigravity', installed: true }],
+        probe: { source: 'live', stale: false },
+      }),
+      'taskflow.listRouteModels': () => ({
+        ok: true,
+        agent: 'antigravity',
+        models: [
+          {
+            id: 'provider/model',
+            efforts: [{ value: 'xhigh', label: 'Extra' }, { value: 'high', label: 'High' }],
+            effortsKnown: true,
+          },
+        ],
+        probe: { source: 'live', stale: false },
+      }),
+      'taskflow.listWorkerRoutes': () => ({
+        ok: true,
+        routes: [
+          {
+            profile: 'default',
+            agent: 'antigravity',
+            model: 'provider/model',
+            effort: 'xhigh',
+            valid: true,
+            verified: true,
+          },
+        ],
+        revision: 'rev-1',
+        warnings: [],
+      }),
+    }),
+  )
+  await flush(20)
+  const html = harness.root.innerHTML
+  assert.ok(html.includes('<option value="xhigh" selected>Extra</option>'))
+  assert.ok(html.includes('<option value="high">High</option>'))
+  harness.panel.dispose()
+})
+
+test('panel forwards the optional worktree scope to probe, list, preview and save RPCs', async () => {
+  const previewInputs: Array<Record<string, unknown>> = []
+  const saveInputs: Array<Record<string, unknown>> = []
+  const harness = mountPanel(
+    defaultHandlers({
+      'taskflow.previewWorkerRoutes': (input) => {
+        previewInputs.push(input as Record<string, unknown>)
+        return VALID_PREVIEW
+      },
+      'taskflow.saveWorkerRoutes': (input) => {
+        saveInputs.push(input as Record<string, unknown>)
+        return { ok: true, revision: 'rev-2' }
+      },
+    }),
+  )
+  await flush(20)
+  harness.root.dispatch('change', {
+    target: { dataset: { role: 'worktree-scope' }, value: 'current' },
+  })
+  await flush(20)
+  assert.ok(
+    harness.calls.some(
+      (entry) =>
+        entry.name === 'taskflow.listRouteModels' &&
+        (entry.input as { worktree?: string }).worktree === 'current',
+    ),
+    'model probe receives the worktree scope',
+  )
+  assert.ok(
+    harness.calls.some(
+      (entry) =>
+        entry.name === 'taskflow.listWorkerRoutes' &&
+        (entry.input as { worktree?: string } | undefined)?.worktree === 'current',
+    ),
+    'rule health list receives the worktree scope',
+  )
+  clickRole(harness.root, 'open-import')
+  typeImportText(harness.root, '{"default":{"agent":"alpha"}}')
+  await flush(420)
+  assert.equal(previewInputs.at(-1)?.worktree, 'current')
+  clickRole(harness.root, 'import-confirm')
+  await flush(30)
+  assert.equal(saveInputs.at(-1)?.worktree, 'current')
+
+  // An invalid scope is rejected locally without sending a probe request.
+  const callsBefore = harness.calls.length
+  harness.root.dispatch('change', {
+    target: { dataset: { role: 'worktree-scope' }, value: '--flag' },
+  })
+  assert.ok(harness.root.innerHTML.includes('工作区作用域不合法'))
+  assert.equal(harness.calls.length, callsBefore)
+  harness.panel.dispose()
+})
+
+test('saveable custom-model warnings use neutral chrome, never the danger-red block', async () => {
+  assert.equal(
+    importConfirmBlocker(
+      previewResult({
+        checks: [check('x', { verified: false, warnings: ['probe_stale', 'model_unverified'] })],
+      }),
+    ),
+    'unverified',
+    'stale agent probe remains blocking even next to model_unverified',
+  )
+  const harness = mountPanel(
+    defaultHandlers({
+      'taskflow.previewWorkerRoutes': () =>
+        previewResult({
+          checks: [
+            check('default', {
+              agent: 'pi',
+              model: 'provider/custom-model',
+              verified: false,
+              warnings: ['model_unverified'],
+            }),
+          ],
+        }),
+    }),
+  )
+  await flush(20)
+  clickRole(harness.root, 'open-import')
+  typeImportText(harness.root, '{"default":{"agent":"pi","model":"provider/custom-model"}}')
+  await flush(420)
+  const html = harness.root.innerHTML
+  assert.ok(html.includes('data-role="import-gentle-warning"'))
+  assert.ok(html.includes('该模型不在当前探测列表中，已按自定义模型保留，尚未验证。'))
+  assert.equal(html.includes('tf-wr-check__block'), false, 'gentle hint must not reuse danger-red chrome')
+  const style = /data-role="import-gentle-warning" style="([^"]*)"/.exec(html)?.[1] ?? ''
+  assert.match(style, /var\(--tf-lane\)|var\(--tf-warning/)
+  assert.equal(/danger/i.test(style), false)
+  assert.equal(harness.root.innerHTML.includes('data-role="import-confirm" disabled'), false)
+  harness.panel.dispose()
+})
+
+test('preview ok=false with empty checks renders safe issue text and disables confirm', async () => {
+  const POISON = 'SECRET_SERVER_ISSUE_MESSAGE'
+  const conflictPreview = {
+    ok: false,
+    revision: 'rev-1',
+    digest: 'digest-1',
+    diff: { added: [], modified: [], removed: [] },
+    checks: [],
+    issues: [
+      {
+        path: 'profiles.default.effort',
+        code: 'variant_effort_conflict',
+        message: POISON,
+      },
+    ],
+    readOnly: false,
+  }
+  const harness = mountPanel(
+    defaultHandlers({
+      'taskflow.previewWorkerRoutes': () => conflictPreview,
+    }),
+  )
+  await flush(20)
+  clickRole(harness.root, 'open-import')
+  typeImportText(harness.root, '{"default":{"agent":"opencode","model":"provider/model#fast","effort":"high"}}')
+  await flush(420)
+  const html = harness.root.innerHTML
+  assert.ok(html.includes('data-role="import-issues"'))
+  assert.ok(html.includes(safeIssueText({ code: 'variant_effort_conflict' })))
+  assert.ok(html.includes('预检未通过，无法导入。'))
+  assert.ok(html.includes('data-role="import-confirm" disabled'))
+  assert.equal(html.includes(POISON), false, 'raw server issue message is never rendered')
+  harness.panel.dispose()
+
+  const emptyPreview = {
+    ...conflictPreview,
+    issues: [],
+  }
+  const emptyHarness = mountPanel(
+    defaultHandlers({
+      'taskflow.previewWorkerRoutes': () => emptyPreview,
+    }),
+  )
+  await flush(20)
+  clickRole(emptyHarness.root, 'open-import')
+  typeImportText(emptyHarness.root, '{"default":{"agent":"alpha"}}')
+  await flush(420)
+  const emptyHtml = emptyHarness.root.innerHTML
+  assert.ok(emptyHtml.includes('预检未通过，无法导入。'), 'preview_failed footer must not be swallowed')
+  assert.ok(emptyHtml.includes('data-role="import-confirm" disabled'))
+  emptyHarness.panel.dispose()
+})
+
+test('invalid custom model syntax fails preview and blocks import confirmation consistently', async () => {
+  const path = await tempRoutesPath()
+  const service = createWorkerRoutesService({ path, probe: freshProbe() })
+  for (const model of ['p//', '/a', 'a/', 'a//b', '@', '@/', '#', 'a#', '#b', 'a##', 'a##b', 'a#b#c', 'a:', ':b', 'a::b']) {
+    const preview = await service.previewWorkerRoutes({
+      document: { schemaVersion: 1, profiles: { default: { agent: 'alpha', model } } },
+      expectedRevision: WORKER_ROUTES_REVISION_ABSENT,
+    })
+    assert.equal(preview.ok, false, `invalid model must fail preview: ${model}`)
+    assert.ok(
+      (preview.issues ?? []).some((issue) => issue.path === 'profiles.default.model'),
+      `invalid model must carry a model issue: ${model}`,
+    )
+    assert.notEqual(importConfirmBlocker(preview), null, `invalid model must block confirm: ${model}`)
+    assert.equal(canConfirmImport(preview), false, `invalid model must not be confirmable: ${model}`)
+  }
 })

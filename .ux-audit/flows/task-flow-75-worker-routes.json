@@ -1,0 +1,100 @@
+{
+  "name": "task-flow-75-worker-routes",
+  "description": "#75 T3 Worker 路由主配置明暗双主题：effort.label 友好名称 Extra；工具级中文提醒（opencode2/dsh 仅 Chat、opencode 需现有 worktree、zcode/minimax-code 不支持模型、agent_unconfigured）清晰可见；无溢出与对比度问题。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "url": "{{baseUrl}}/preview/desktop.html?scenario=list&theme=light",
+  "steps": [
+    {
+      "name": "打开 Worker 路由主配置明色",
+      "action": "goto",
+      "url": "{{baseUrl}}/preview/desktop.html?scenario=list&theme=light",
+      "expect": {
+        "visible": "已探测 6 个 Agent"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "等待规则渲染",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "effort 友好名称 Extra 可见",
+      "action": "assert",
+      "expect": {
+        "text": "Extra"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "Chat 限制中文提醒可见",
+      "action": "assert",
+      "expect": {
+        "text": "该工具仅在 Chat 模式下接受模型参数。"
+      }
+    },
+    {
+      "name": "worktree 限制中文提醒可见",
+      "action": "assert",
+      "expect": {
+        "text": "该工具需要现有工作区才能应用模型参数。"
+      }
+    },
+    {
+      "name": "规则级提醒区可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"rule-warnings\"]"
+      }
+    },
+    {
+      "name": "明色 Worker 路由探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开 Worker 路由主配置暗色",
+      "action": "goto",
+      "url": "{{baseUrl}}/preview/desktop.html?scenario=list&theme=dark",
+      "expect": {
+        "visible": "已探测 6 个 Agent"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "等待暗色规则渲染",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "暗色 effort 与提醒文案可见",
+      "action": "assert",
+      "expect": {
+        "text": "该工具仅在 Chat 模式下接受模型参数。"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "暗色 Worker 路由探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

@@ -25,6 +25,7 @@ import {
   createWorkerRoutesService,
   type WorkerRoutesProbe,
 } from '../src/worker-routes-service.ts'
+import { validateWorkerRoutes } from '../src/worker-routes-file.ts'
 
 type ProbeCall = { method: 'agents' | 'models'; input?: unknown }
 
@@ -416,13 +417,12 @@ test('when no file-level rule survives, the third level is the confirmed local a
   assert.ok(codes.includes('default_fallback_local_agent'))
 })
 
-test('a confirmed-missing model downgrades to the next level instead of borrowing its agent', async () => {
+test('an unlisted model is kept as a custom model with model_unverified and can be saved', async () => {
   const path = await tempRoutesPath()
-  await writeFile(
-    path,
-    canonical(routesDocument({ default: { agent: 'alpha' }, review: { agent: 'alpha', model: 'provider/model', effort: 'high' } })),
-    'utf8',
+  const current = canonical(
+    routesDocument({ default: { agent: 'alpha' }, review: { agent: 'alpha', model: 'provider/model', effort: 'high' } }),
   )
+  await writeFile(path, current, 'utf8')
   const service = createWorkerRoutesService({
     path,
     probe: fakeProbe({
@@ -432,12 +432,33 @@ test('a confirmed-missing model downgrades to the next level instead of borrowin
   })
   const resolved = await service.resolveWorkerRoute({ profile: 'review' })
   assert.equal(resolved.ok, true)
-  assert.equal(resolved.resolvedFrom, 'default', 'a dead model jumps to the next usable level')
-  assert.equal(resolved.model, undefined)
-  assert.equal(resolved.effort, undefined)
-  assert.deepEqual(resolved.cliArgs, ['--agent=alpha'])
-  assert.ok(resolved.warnings.some((warning) => warning.code === 'model_unavailable'))
-  assert.ok(resolved.warnings.some((warning) => warning.code === 'profile_fallback_default'))
+  assert.equal(resolved.resolvedFrom, 'review', 'a custom model stays on its own rule')
+  assert.equal(resolved.model, 'provider/model')
+  assert.equal(resolved.effort, 'high')
+  assert.deepEqual(resolved.cliArgs, ['--agent=alpha', '--model=provider/model', '--effort=high'])
+  assert.ok(resolved.warnings.some((warning) => warning.code === 'model_unverified'))
+  assert.equal(resolved.warnings.some((warning) => warning.code === 'model_unavailable'), false)
+
+  const listed = await service.listWorkerRoutes()
+  const review = listed.routes.find((route) => route.profile === 'review')
+  assert.equal(review?.valid, true)
+  assert.equal(review?.verified, false)
+  assert.ok(review?.warnings?.includes('model_unverified'))
+
+  const preview = await service.previewWorkerRoutes({
+    document: routesDocument({ default: { agent: 'alpha' }, review: { agent: 'alpha', model: 'provider/model', effort: 'high' } }),
+    expectedRevision: revisionOf(current),
+  })
+  assert.equal(preview.ok, true)
+  assert.equal(preview.checks.find((check) => check.profile === 'review')?.verified, false)
+  assert.ok(preview.warnings?.some((warning) => warning.code === 'model_unverified'))
+  const saved = await service.saveWorkerRoutes({
+    document: routesDocument({ default: { agent: 'alpha' }, review: { agent: 'alpha', model: 'provider/model', effort: 'high' } }),
+    expectedRevision: preview.revision,
+    previewRevision: preview.revision,
+    previewDigest: preview.digest,
+  })
+  assert.equal(saved.ok, true, 'a custom unlisted model is saveable as unverified')
 })
 
 test('an invalid effort level only omits the effort, keeping model and resolvedFrom', async () => {
@@ -551,7 +572,9 @@ test('list reports every rule with validity, verification, revision and probe ca
   assert.equal(byProfile.get('default')?.valid, true)
   assert.equal(byProfile.get('ghost')?.valid, false, 'a confirmed-uninstalled agent is invalid')
   assert.equal(byProfile.get('review')?.valid, true)
-  assert.equal(byProfile.get('broken')?.valid, false, 'an unavailable model is invalid')
+  assert.equal(byProfile.get('broken')?.valid, true, 'an unlisted model is a saveable custom model')
+  assert.equal(byProfile.get('broken')?.verified, false)
+  assert.ok(byProfile.get('broken')?.warnings?.includes('model_unverified'))
   assert.deepEqual(byProfile.get('review')?.model, 'provider/model')
 })
 
@@ -945,9 +968,12 @@ test('a workspace-sensitive agent is never judged dead globally by an unscoped p
   assert.equal(saved.ok, false)
   assert.equal(saved.refusal, 'unverified_route', 'unverified workspace-scoped rules keep the draft')
 
-  // With an explicit workspace selector the same absence is a real answer for that scope.
+  // With an explicit workspace selector the same absence is a scoped miss: still a custom model.
   const scoped = await service.listWorkerRoutes({ worktree: 'synthetic-wt' })
-  assert.equal(scoped.routes.find((route) => route.profile === 'review')?.valid, false)
+  const scopedReview = scoped.routes.find((route) => route.profile === 'review')
+  assert.equal(scopedReview?.valid, true)
+  assert.equal(scopedReview?.verified, false)
+  assert.ok(scopedReview?.warnings?.includes('model_unverified'))
 })
 
 test('an old draft cannot overwrite an externally replaced version, even by swapping the version fields', async () => {
@@ -1115,13 +1141,15 @@ test('a failed model probe is unknown, never a confirmed missing model', async (
   })
   assert.equal(saved.refusal, 'unverified_route', 'unknown is blocked as unverified, not reported as invalid')
 
-  // A fresh live probe with a real, different model id is a genuine confirmation.
+  // A fresh live probe with a real, different model id keeps the declared model as custom/unverified.
   probe.config.modelsProbe = { source: 'live', stale: false }
   probe.config.models = { alpha: [{ id: 'other/model', efforts: [{ value: 'high' }], effortsKnown: true }] }
   const confirmed = await service.listWorkerRoutes()
   const confirmedReview = confirmed.routes.find((route) => route.profile === 'review')
-  assert.equal(confirmedReview?.valid, false)
-  assert.ok(confirmed.warnings.some((warning) => warning.code === 'model_unavailable'))
+  assert.equal(confirmedReview?.valid, true)
+  assert.equal(confirmedReview?.verified, false)
+  assert.ok(confirmed.warnings.some((warning) => warning.code === 'model_unverified'))
+  assert.equal(confirmed.warnings.some((warning) => warning.code === 'model_unavailable'), false)
 })
 
 test('a rejected draft never pollutes the phone health summary', async () => {
@@ -1225,4 +1253,190 @@ test('dataDir is passed through to the file layer so an out-of-root path is refu
   })
   assert.equal(saved.ok, false)
   assert.equal(saved.conflict, 'corrupt_current')
+})
+
+
+test('OpenCode #variant combined with effort is hard-blocked with a clear Chinese issue', async () => {
+  const path = await tempRoutesPath()
+  const current = canonical(routesDocument({ default: { agent: 'alpha' } }))
+  await writeFile(path, current, 'utf8')
+  const service = createWorkerRoutesService({ path, probe: fakeProbe({ defaultAgent: 'alpha' }) })
+  const invalid = routesDocument({
+    default: { agent: 'opencode', model: 'provider/model#fast', effort: 'high' },
+  })
+  const preview = await service.previewWorkerRoutes({ document: invalid, expectedRevision: revisionOf(current) })
+  assert.equal(preview.ok, false)
+  const issue = preview.issues.find((entry) => entry.code === 'variant_effort_conflict')
+  assert.ok(issue)
+  assert.match(issue.message, /#variant/)
+  assert.match(issue.message, /effort/)
+
+  // The file validator rejects the same combo before it can ever be dispatched.
+  const validation = validateWorkerRoutes(invalid)
+  assert.equal(validation.ok, false)
+  assert.ok(validation.issues.some((issue) => issue.code === 'variant_effort_conflict'))
+})
+
+test('tool-level model constraints surface structured warnings instead of generic probe_stale', async () => {
+  const path = await tempRoutesPath()
+  const doc = routesDocument({
+    default: { agent: 'opencode2', model: 'provider/model' },
+    dsh: { agent: 'dsh', model: 'provider/model' },
+    oc: { agent: 'opencode', model: 'provider/model' },
+    zcode: { agent: 'zcode', model: 'provider/model' },
+    minimax: { agent: 'minimax-code', model: 'provider/model' },
+  })
+  await writeFile(path, canonical(doc), 'utf8')
+  const probe = fakeProbe({
+    agents: [
+      { id: 'opencode2', installed: true },
+      { id: 'dsh', installed: true },
+      { id: 'opencode', installed: true },
+      { id: 'zcode', installed: true },
+      { id: 'minimax-code', installed: true },
+    ],
+    defaultAgent: 'opencode2',
+    models: {
+      opencode2: [{ id: 'provider/model', efforts: [], effortsKnown: true }],
+      dsh: [{ id: 'provider/model', efforts: [], effortsKnown: true }],
+      opencode: [{ id: 'provider/model', efforts: [], effortsKnown: true }],
+    },
+  })
+  const service = createWorkerRoutesService({ path, probe })
+  const listed = await service.listWorkerRoutes()
+  const byProfile = new Map(listed.routes.map((route) => [route.profile, route]))
+  assert.ok(byProfile.get('default')?.warnings?.includes('agent_chat_only'))
+  assert.ok(byProfile.get('dsh')?.warnings?.includes('agent_chat_only'))
+  assert.ok(byProfile.get('oc')?.warnings?.includes('agent_requires_worktree'))
+  assert.equal(byProfile.get('zcode')?.valid, false)
+  assert.ok(byProfile.get('zcode')?.warnings?.includes('agent_does_not_accept_model'))
+  assert.equal(byProfile.get('minimax')?.valid, false)
+  assert.ok(byProfile.get('minimax')?.warnings?.includes('agent_does_not_accept_model'))
+  assert.ok(listed.warnings.some((warning) => warning.code === 'agent_chat_only'))
+  assert.ok(listed.warnings.some((warning) => warning.code === 'agent_requires_worktree'))
+  assert.ok(listed.warnings.some((warning) => warning.code === 'agent_does_not_accept_model'))
+
+  const scoped = await service.listWorkerRoutes({ worktree: 'synthetic-wt' })
+  assert.equal(
+    scoped.routes.find((route) => route.profile === 'oc')?.warnings?.includes('agent_requires_worktree') ?? false,
+    false,
+    'an explicit worktree satisfies the opencode requirement',
+  )
+})
+
+test('structured agent models errors map to explicit invalid reasons, not probe_stale', async () => {
+  const path = await tempRoutesPath()
+  const doc = routesDocument({ default: { agent: 'alpha', model: 'provider/model' } })
+  await writeFile(path, canonical(doc), 'utf8')
+  const probe = fakeProbe({
+    defaultAgent: 'alpha',
+    models: { alpha: [] },
+    modelsProbe: { source: 'none', stale: false, error: 'agent_does_not_accept_model' },
+  })
+  const service = createWorkerRoutesService({ path, probe })
+  const listed = await service.listWorkerRoutes()
+  const check = listed.routes.find((route) => route.profile === 'default')
+  assert.equal(check?.valid, false)
+  assert.ok(check?.warnings?.includes('agent_does_not_accept_model'))
+  assert.equal(check?.warnings?.includes('probe_stale'), false)
+  const resolved = await service.resolveWorkerRoute({ profile: 'default' })
+  assert.equal(resolved.ok, true)
+  assert.equal(resolved.resolvedFrom, WORKER_ROUTE_RESOLVED_FROM_LOCAL_AGENT)
+  assert.equal(resolved.model, undefined, 'the unsupported model is never emitted')
+  assert.deepEqual(resolved.cliArgs, ['--agent=alpha'])
+  assert.ok(resolved.warnings.some((warning) => warning.code === 'agent_does_not_accept_model'))
+
+  probe.config.modelsProbe = { source: 'none', stale: false, error: 'agent_unconfigured' }
+  const unconfigured = await service.listWorkerRoutes()
+  const unconfiguredCheck = unconfigured.routes.find((route) => route.profile === 'default')
+  assert.equal(unconfiguredCheck?.valid, false)
+  assert.ok(unconfiguredCheck?.warnings?.includes('agent_unconfigured'))
+  assert.equal(unconfiguredCheck?.warnings?.includes('probe_stale'), false)
+})
+
+test('worktree scope is forwarded to model probes and invalid scopes are rejected', async () => {
+  const path = await tempRoutesPath()
+  const doc = routesDocument({ default: { agent: 'alpha', model: 'provider/model' } })
+  await writeFile(path, canonical(doc), 'utf8')
+  const probe = fakeProbe({
+    defaultAgent: 'alpha',
+    models: { alpha: [{ id: 'provider/model', efforts: [], effortsKnown: true }] },
+  })
+  const service = createWorkerRoutesService({ path, probe })
+  await service.listWorkerRoutes({ worktree: 'current' })
+  const modelCall = probe.calls.find((call) => call.method === 'models')
+  assert.deepEqual(modelCall?.input, { agent: 'alpha', worktree: 'current' })
+
+  const invalid = await service.listWorkerRoutes({ worktree: '--flag' })
+  assert.equal(invalid.ok, false)
+  assert.ok(invalid.warnings.some((warning) => warning.code === 'invalid_worktree'))
+  const resolved = await service.resolveWorkerRoute({ profile: 'default', worktree: 'a\nb' })
+  assert.equal(resolved.ok, false)
+  assert.ok(resolved.warnings.some((warning) => warning.code === 'invalid_worktree'))
+})
+
+test('overlong and shell-injection custom models are rejected before model_unverified can allow save', async () => {
+  const path = await tempRoutesPath()
+  const probe = fakeProbe({ agents: [{ id: 'pi', installed: true }], defaultAgent: 'pi', models: { pi: [] } })
+  const service = createWorkerRoutesService({ path, probe })
+  for (const model of ['$(id)', '`id`', 'provider/model;rm', 'x'.repeat(300)]) {
+    const document = routesDocument({ default: { agent: 'pi', model } })
+    const preview = await service.previewWorkerRoutes({ document, expectedRevision: WORKER_ROUTES_REVISION_ABSENT })
+    assert.equal(preview.ok, false)
+    assert.equal(preview.checks.length, 0)
+    assert.ok(preview.issues.some((issue) => issue.path === 'profiles.default.model'))
+    assert.equal(
+      preview.checks.some((check) => check.warnings?.includes('model_unverified')),
+      false,
+    )
+    const saved = await service.saveWorkerRoutes({
+      document,
+      expectedRevision: WORKER_ROUTES_REVISION_ABSENT,
+      previewRevision: preview.revision,
+      previewDigest: preview.digest,
+    })
+    assert.equal(saved.ok, false)
+    assert.equal(saved.refusal, 'invalid_route')
+    assert.ok(saved.issues?.some((issue) => issue.path === 'profiles.default.model'))
+  }
+})
+
+test('stale agent installation cache marks every rule stale and blocks custom-model save', async () => {
+  const path = await tempRoutesPath()
+  const document = routesDocument({ default: { agent: 'pi', model: 'provider/custom-model' } })
+  const text = canonical(document)
+  await writeFile(path, text, 'utf8')
+  const revision = revisionOf(text)
+  const probe = fakeProbe({
+    agents: [{ id: 'pi', installed: true }],
+    defaultAgent: 'pi',
+    agentsProbe: { source: 'cache', stale: true },
+    models: { pi: [] },
+    modelsProbe: { source: 'live', stale: false },
+  })
+  const service = createWorkerRoutesService({ path, probe })
+  const listed = await service.listWorkerRoutes()
+  const route = listed.routes.find((entry) => entry.profile === 'default')
+  assert.equal(route?.valid, true)
+  assert.equal(route?.verified, false)
+  assert.ok(route?.warnings?.includes('probe_stale'), 'per-rule warning must expose stale install cache')
+  assert.equal(route?.warnings?.includes('model_unverified'), false)
+
+  const preview = await service.previewWorkerRoutes({ document, expectedRevision: revision })
+  assert.equal(preview.ok, true)
+  const check = preview.checks.find((entry) => entry.profile === 'default')
+  assert.equal(check?.valid, true)
+  assert.equal(check?.verified, false)
+  assert.deepEqual(check?.warnings, ['probe_stale'])
+
+  const saved = await service.saveWorkerRoutes({
+    document,
+    expectedRevision: revision,
+    previewRevision: preview.revision,
+    previewDigest: preview.digest,
+  })
+  assert.equal(saved.ok, false)
+  assert.equal(saved.refusal, 'unverified_route')
+  assert.ok(saved.warnings?.some((warning) => warning.code === 'probe_stale'))
+  assert.equal(await readFile(path, 'utf8'), text, 'the file must not be overwritten')
 })

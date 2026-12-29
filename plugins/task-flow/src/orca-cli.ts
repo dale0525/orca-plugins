@@ -36,6 +36,7 @@ import type {
   WorkerReleaseResult,
   WorkerRoutesProbeError,
 } from './protocol.ts'
+import { validateWorkerRouteWorktree } from './protocol.ts'
 
 export type ExecFileResult = { stdout: string; stderr: string; code: number; timedOut?: boolean }
 export type ExecFileFn = (
@@ -2278,20 +2279,31 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
     },
     async agentModels(input) {
       const agent = typeof input?.agent === 'string' ? input.agent.trim() : ''
-      const worktree = typeof input?.worktree === 'string' ? input.worktree.trim() : ''
       // Only one non-flag, control-char-free token leaves here: `execFile` already avoids a shell, and
       // refusing a leading `-` stops a hostile id/selector from being parsed as another option.
       if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(agent)) {
         return { ok: false, agent, error: 'unknown' as const }
       }
-      if (worktree.length > 0 && (hasCommandControlChars(worktree) || worktree.startsWith('-'))) {
+      const worktreeProvided = typeof input?.worktree === 'string'
+      if (worktreeProvided && validateWorkerRouteWorktree(input.worktree) !== null) {
         return { ok: false, agent, error: 'unknown' as const }
       }
+      const worktree = worktreeProvided ? input.worktree! : ''
       const args = ['agent', 'models', '--agent', agent]
       if (worktree.length > 0) args.push('--worktree', worktree)
       args.push('--json')
       const result = await run(args, AGENT_MODELS_TIMEOUT_MS, 'interactive', 4 * 1024 * 1024)
       if (result.timedOut) return { ok: false, agent, error: 'timeout' as const }
+      // Orca reports tool-level model constraints as a structured JSON error envelope on stdout even
+      // when the exit code is non-zero. Preserve those two closed codes instead of collapsing them
+      // into the generic「未验证」path; raw messages/stderr never leave this seam.
+      const structured = parseCliErrorEnvelope(result.stdout)
+      if (structured?.code === 'capability_unsupported' || structured?.code === 'agent_does_not_accept_model') {
+        return { ok: false, agent, error: 'agent_does_not_accept_model' as const }
+      }
+      if (structured?.code === 'agent_unconfigured') {
+        return { ok: false, agent, error: 'agent_unconfigured' as const }
+      }
       if (result.code !== 0) {
         const detail = result.stderr.trim()
         const missing = /ENOENT|not found|no such file|不是内部或外部命令|系统找不到/i.test(detail)

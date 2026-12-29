@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Task Flow · Worker 路由 桌面预览（合成数据）</title>
+    <title>Task Flow · 真实面板桌面预览（合成数据）</title>
     <!-- Real design tokens + tab styles; no Tailwind runtime. -->
     <link rel="stylesheet" href="../src/ui/base.css" />
     <link rel="stylesheet" href="../src/ui/drawer.css" />
@@ -11,7 +11,8 @@
       .pv-bar {
         display: flex;
         align-items: center;
-        gap: 12px;
+        flex-wrap: wrap;
+        gap: 8px;
         padding: 8px 14px;
         border-bottom: 1px solid var(--tf-border);
         background: var(--tf-lane);
@@ -41,7 +42,6 @@
         background: var(--tf-canvas);
         overflow: hidden;
       }
-      .pv-stage[hidden] { display: none !important; }
       .pv-stage .tf-drawer { box-shadow: none; }
       /* Orca host token fallbacks (base.css relies on these being injected by the host). */
       :root {
@@ -55,21 +55,21 @@
         --orca-border: #262c38; --orca-ring: #3b82f6; --orca-destructive: #ef4444;
       }
       .pv-hint { color: var(--tf-text-muted); }
-      .pv-chevron { display: inline-block; color: var(--tf-text-muted); }
     </style>
   </head>
   <body>
     <div class="pv-bar">
-      <strong>Worker 路由 · 桌面预览</strong>
-      <span class="pv-hint">合成数据 · 真实 --tf-* 令牌</span>
+      <strong>Task Flow · 真实面板预览</strong>
+      <span class="pv-hint" id="pv-status">加载中…</span>
       <span style="flex: 1 1 auto"></span>
-      <button type="button" data-screen="list" aria-pressed="true">主配置页</button>
-      <button type="button" data-screen="import" aria-pressed="false">导入预检</button>
+      <button type="button" data-scenario="cli" aria-pressed="false">Agent CLI 工具（21 项）</button>
+      <button type="button" data-scenario="list" aria-pressed="false">路由规则与约束</button>
+      <button type="button" data-scenario="list-scoped" aria-pressed="false">工作区作用域</button>
+      <button type="button" data-scenario="import-custom" aria-pressed="false">自定义模型预检</button>
+      <button type="button" data-scenario="import-conflict" aria-pressed="false">OpenCode 冲突预检</button>
       <button type="button" id="pv-theme" aria-pressed="false">切换暗色</button>
     </div>
-
-    <!-- list screen -->
-    <div class="pv-stage" data-stage="list">
+    <main class="pv-stage">
       <section class="tf-drawer" role="dialog" aria-modal="true" aria-label="Task Flow 设置">
         <header class="tf-drawer__head tf-settings-head">
           <div class="tf-settings-head__row">
@@ -77,216 +77,427 @@
             <button class="tf-icon-btn" type="button" aria-label="关闭">✕</button>
           </div>
           <div class="tf-settings-tabs" role="tablist" aria-label="Task Flow 设置分组">
-            <button class="tf-settings-tab" type="button" role="tab" aria-selected="false">看板</button>
-            <button class="tf-settings-tab" type="button" role="tab" aria-selected="false">CLI</button>
             <button class="tf-settings-tab is-active" type="button" role="tab" aria-selected="true">Worker 路由</button>
+            <button class="tf-settings-tab" type="button" role="tab" aria-selected="false">Agent CLI</button>
           </div>
         </header>
         <div class="tf-drawer__body tf-drawer__body--flush">
-          <div class="tf-settings-pane tf-settings-pane--fill">
-            <div class="tf-wr">
-              <div class="tf-wr__toolbar">
-                <div class="tf-wr__toolbar-row tf-wr__toolbar-row--top">
-                  <div class="tf-wr__toolbar-left">
-                    <span class="tf-wr__probe"><span class="tf-dot tf-dot--success"></span>已探测 3 个 Agent</span>
-                    <button class="tf-icon-btn tf-icon-btn--outline tf-icon-btn--28" type="button" aria-label="刷新探测">↻</button>
-                  </div>
-                  <div class="tf-wr__toolbar-right">
-                    <button class="tf-primary-btn tf-wr__btn" type="button">+ 新增规则</button>
-                  </div>
-                </div>
-                <div class="tf-wr__toolbar-row tf-wr__toolbar-row--bottom">
-                  <button class="tf-secondary-btn tf-wr__btn" type="button" data-screen="import">导入 JSON</button>
-                  <button class="tf-secondary-btn tf-wr__btn" type="button">导出 JSON</button>
-                </div>
-              </div>
-              <div class="tf-wr__list tf-scroll">
-                <!-- default -->
-                <article class="tf-wr-rule">
-                  <div class="tf-wr-rule__head">
-                    <div class="tf-wr-rule__name-wrap">
-                      <span class="tf-wr-rule__name tf-mono-md">default</span>
-                      <span class="tf-wr-rule__lock">默认兜底 · 不可删除</span>
-                    </div>
-                    <div class="tf-wr-rule__actions">
-                      <span class="tf-wr-health tf-wr-health--ok">可用</span>
-                    </div>
-                  </div>
-                  <div class="tf-wr-rule__fields">
-                    <label class="tf-wr-field"><span class="tf-wr-field__label">Agent</span>
-                      <span class="tf-select-wrap"><select class="tf-select"><option selected>codex</option><option>claude</option><option>antigravity</option></select><span class="tf-select-wrap__chevron">▾</span></span>
-                    </label>
-                    <label class="tf-wr-field"><span class="tf-wr-field__label">Model</span>
-                      <span class="tf-select-wrap"><select class="tf-select"><option selected>acme-gateway/cluster-east/group/ultra-long-model-name-v2</option></select><span class="tf-select-wrap__chevron">▾</span></span>
-                      <div class="tf-wr-rule__model-id tf-mono-sm">acme-gateway/cluster-east/group/ultra-long-model-name-v2</div>
-                    </label>
-                    <label class="tf-wr-field"><span class="tf-wr-field__label">思考强度</span>
-                      <span class="tf-select-wrap"><select class="tf-select"><option selected>high</option><option>medium</option><option>low</option></select><span class="tf-select-wrap__chevron">▾</span></span>
-                    </label>
-                  </div>
-                </article>
-                <!-- valid custom, blank model disables effort -->
-                <article class="tf-wr-rule">
-                  <div class="tf-wr-rule__head">
-                    <div class="tf-wr-rule__name-wrap">
-                      <input class="tf-wr-rule__name-input tf-mono-md" value="code_review" aria-label="Profile 名称" />
-                    </div>
-                    <div class="tf-wr-rule__actions">
-                      <span class="tf-wr-health tf-wr-health--ok">可用</span>
-                      <button class="tf-icon-btn" type="button" title="删除该 Profile">🗑</button>
-                    </div>
-                  </div>
-                  <div class="tf-wr-rule__fields">
-                    <label class="tf-wr-field"><span class="tf-wr-field__label">Agent</span>
-                      <span class="tf-select-wrap"><select class="tf-select"><option>codex</option><option selected>claude</option><option>antigravity</option></select><span class="tf-select-wrap__chevron">▾</span></span>
-                    </label>
-                    <label class="tf-wr-field"><span class="tf-wr-field__label">Model</span>
-                      <span class="tf-select-wrap"><select class="tf-select"><option selected>跟随 Agent 默认</option></select><span class="tf-select-wrap__chevron">▾</span></span>
-                    </label>
-                    <label class="tf-wr-field"><span class="tf-wr-field__label">思考强度</span>
-                      <span class="tf-select-wrap"><select class="tf-select" disabled><option selected>默认</option></select><span class="tf-select-wrap__chevron">▾</span></span>
-                      <span class="tf-wr-field__hint">选择具体模型后可设置思考强度</span>
-                    </label>
-                  </div>
-                </article>
-                <!-- confirmed missing -->
-                <article class="tf-wr-rule">
-                  <div class="tf-wr-rule__head">
-                    <div class="tf-wr-rule__name-wrap"><input class="tf-wr-rule__name-input tf-mono-md" value="docs_writer" aria-label="Profile 名称" /></div>
-                    <div class="tf-wr-rule__actions">
-                      <span class="tf-wr-health tf-wr-health--missing">确认缺失</span>
-                      <button class="tf-icon-btn" type="button" title="删除该 Profile">🗑</button>
-                    </div>
-                  </div>
-                  <div class="tf-wr-rule__fields">
-                    <label class="tf-wr-field"><span class="tf-wr-field__label">Model</span>
-                      <span class="tf-select-wrap"><select class="tf-select"><option selected>provider-b/legacy-model-v1</option></select><span class="tf-select-wrap__chevron">▾</span></span>
-                      <div class="tf-wr-rule__model-id tf-mono-sm">provider-b/legacy-model-v1</div>
-                    </label>
-                  </div>
-                </article>
-                <!-- workspace difference -->
-                <article class="tf-wr-rule">
-                  <div class="tf-wr-rule__head">
-                    <div class="tf-wr-rule__name-wrap"><input class="tf-wr-rule__name-input tf-mono-md" value="qa_runner" aria-label="Profile 名称" /></div>
-                    <div class="tf-wr-rule__actions">
-                      <span class="tf-wr-health tf-wr-health--workspace">工作区差异</span>
-                      <button class="tf-icon-btn" type="button" title="删除该 Profile">🗑</button>
-                    </div>
-                  </div>
-                  <div class="tf-wr-rule__fields">
-                    <label class="tf-wr-field"><span class="tf-wr-field__label">Agent</span>
-                      <span class="tf-select-wrap"><select class="tf-select"><option>codex</option><option>claude</option><option selected>antigravity</option></select><span class="tf-select-wrap__chevron">▾</span></span>
-                    </label>
-                    <label class="tf-wr-field"><span class="tf-wr-field__label">Model</span>
-                      <span class="tf-select-wrap"><select class="tf-select"><option selected>provider-a/fast-model</option></select><span class="tf-select-wrap__chevron">▾</span></span>
-                      <div class="tf-wr-rule__model-id tf-mono-sm">provider-a/fast-model</div>
-                    </label>
-                  </div>
-                </article>
-              </div>
-              <div class="tf-wr__foot">
-                <span class="tf-wr__foot-note">草稿尚未保存</span>
-                <div class="tf-wr__foot-actions">
-                  <button class="tf-ghost-btn" type="button">重置</button>
-                  <button class="tf-primary-btn" type="button">保存配置</button>
-                </div>
-              </div>
-            </div>
-          </div>
+          <div class="tf-settings-pane tf-settings-pane--fill" id="pv-panel-root"></div>
         </div>
       </section>
-    </div>
+    </main>
+    <script type="module">
+      import { mountAgentCliPanel } from '../src/ui/agent-cli-panel.ts'
+      import { mountWorkerRoutesPanel } from '../src/ui/worker-routes-panel.ts'
+      import {
+        isWorkerRouteVariantEffortConflict,
+        WORKER_ROUTE_VARIANT_EFFORT_MESSAGE,
+      } from '../src/protocol.ts'
 
-    <!-- import screen -->
-    <div class="pv-stage" data-stage="import" hidden>
-      <section class="tf-drawer" role="dialog" aria-modal="true" aria-label="导入路由配置">
-        <header class="tf-drawer__head tf-settings-head">
-          <div class="tf-settings-head__row">
-            <h2 class="tf-headline-sm tf-drawer__title">Task Flow 设置</h2>
-            <button class="tf-icon-btn" type="button" aria-label="关闭">✕</button>
-          </div>
-        </header>
-        <div class="tf-drawer__body tf-drawer__body--flush">
-          <div class="tf-settings-pane tf-settings-pane--fill">
-            <div class="tf-wr" data-mode="import">
-              <div class="tf-wr__subhead">
-                <button class="tf-wr__back" type="button" data-screen="list">← 返回 Worker 路由</button>
-                <h3 class="tf-wr__subtitle">导入路由配置</h3>
-              </div>
-              <div class="tf-wr__scroll tf-scroll">
-                <div class="tf-wr__tabs" role="tablist">
-                  <button class="tf-wr__tab" type="button" role="tab" aria-selected="false">选择 JSON 文件</button>
-                  <button class="tf-wr__tab is-active" type="button" role="tab" aria-selected="true">直接粘贴 JSON</button>
-                </div>
-                <textarea class="tf-wr__json tf-mono-sm" rows="6" spellcheck="false">{
-  "default": { "agent": "alpha", "model": "provider-b/pro-model" },
-  "docs_writer": { "agent": "alpha", "model": "provider-a/fast-model" },
-  "perf_audit": { "agent": "beta", "model": "provider-c/missing-model" }
-}</textarea>
-                <div class="tf-wr__jsonmeta"><span class="tf-wr-health tf-wr-health--ok">JSON 语法有效</span><span class="tf-mono-sm">3 条路由规则</span></div>
-                <div class="tf-wr__diffs">
-                  <span class="tf-wr-diff tf-wr-diff--added">+2 新增</span>
-                  <span class="tf-wr-diff tf-wr-diff--modified">~1 变更</span>
-                  <span class="tf-wr-diff tf-wr-diff--removed">-1 删除</span>
-                  <span class="tf-wr-diff tf-wr-diff--blocked">存在本机确认无效（确认缺失）的规则，导入已阻断。</span>
-                </div>
-                <div class="tf-wr__checks">
-                  <div class="tf-wr-check">
-                    <div class="tf-wr-check__head"><span class="tf-wr-diff tf-wr-diff--added">+ 新增</span><span class="tf-wr-check__name tf-mono-md">docs_writer</span><span class="tf-wr-health tf-wr-health--ok">可用</span></div>
-                    <div class="tf-wr-check__model tf-mono-sm">provider-a/fast-model</div>
-                  </div>
-                  <div class="tf-wr-check">
-                    <div class="tf-wr-check__head"><span class="tf-wr-diff tf-wr-diff--modified">~ 变更</span><span class="tf-wr-check__name tf-mono-md">default</span><span class="tf-wr-health tf-wr-health--unverified">未知未验证</span></div>
-                    <div class="tf-wr-check__model tf-mono-sm">provider-a/base-model → provider-b/pro-model</div>
-                  </div>
-                  <div class="tf-wr-check is-removed">
-                    <div class="tf-wr-check__head"><span class="tf-wr-diff tf-wr-diff--removed">- 删除</span><span class="tf-wr-check__name tf-mono-md">legacy_qa</span><span class="tf-wr-health tf-wr-health--removed">将移除</span></div>
-                    <div class="tf-wr-check__model is-struck">将从配置中移除</div>
-                  </div>
-                  <div class="tf-wr-check">
-                    <div class="tf-wr-check__head"><span class="tf-wr-diff tf-wr-diff--added">+ 新增</span><span class="tf-wr-check__name tf-mono-md">perf_audit</span><span class="tf-wr-health tf-wr-health--missing">确认缺失</span></div>
-                    <div class="tf-wr-check__model tf-mono-sm">provider-c/missing-model</div>
-                    <div class="tf-wr-check__block">⚠ 本机未找到目标 Agent 或模型，无法导入</div>
-                  </div>
-                </div>
-              </div>
-              <div class="tf-wr__foot">
-                <div class="tf-wr__banner tf-wr__banner--error" style="flex:1 1 100%">⚠ 存在本机确认无效（确认缺失）的规则，导入已阻断。</div>
-                <div class="tf-wr__foot-actions">
-                  <button class="tf-secondary-btn" type="button" data-screen="list">取消</button>
-                  <button class="tf-primary-btn" type="button" disabled>确认替换并保存</button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-    </div>
+      const root = document.getElementById('pv-panel-root')
+      const statusEl = document.getElementById('pv-status')
+      const log = (window.__TF_PREVIEW_LOG__ = [])
+      const clone = (value) => JSON.parse(JSON.stringify(value ?? null))
+      let activePanel = null
+      let activeScenarioName = ''
+      let lastWorktree = ''
 
-    <script>
+      const updateStatus = () => {
+        const scenario = SCENARIOS[activeScenarioName]
+        if (!scenario) return
+        const suffix = scenario.kind === 'worker' ? ` · worktree=${lastWorktree || '未限定'}` : ''
+        statusEl.textContent = `${scenario.title}${suffix}`
+      }
+
+      /* ------------------------------------------------------------ Agent CLI mock */
+      const CLI_MANAGERS = [
+        { id: 'npm', available: true, version: '10.9.0' },
+        { id: 'pnpm', available: true, version: '9.0.0' },
+        { id: 'yarn', available: false },
+        { id: 'brew', available: true, version: '4.6.0' },
+        { id: 'mise', available: false },
+        { id: 'winget', available: false },
+      ]
+      const CLI_ROWS = [
+        { id: 'claude', name: 'Claude Code', command: 'claude', source: 'orca', installed: true, version: '2.1.0', manager: 'npm', pkg: '@anthropic-ai/claude-code' },
+        { id: 'codex', name: 'Codex CLI', command: 'codex', source: 'orca', installed: true, version: '0.42.0', manager: 'npm', pkg: '@openai/codex' },
+        { id: 'grok', name: 'Grok CLI', command: 'grok', source: 'orca', installed: false, version: null, manager: 'npm', pkg: '@xai-official/grok' },
+        { id: 'opencode', name: 'OpenCode', command: 'opencode', source: 'orca', installed: true, version: '2.0.0', manager: 'brew', formula: 'opencode' },
+        { id: 'opencode2', name: 'OpenCode 2', command: 'opencode2', source: 'orca', installed: true, version: '2.0.0', manager: 'npm', pkg: '@opencode/cli' },
+        { id: 'omp', name: 'OMP', command: 'omp', source: 'orca', installed: false, version: null, manager: 'npm', pkg: '@oh-my-pi/pi-coding-agent' },
+        { id: 'copilot', name: 'GitHub Copilot CLI', command: 'copilot', source: 'orca', installed: true, version: '0.0.42', manager: 'npm', pkg: '@github/copilot' },
+        { id: 'kimi', name: 'Kimi Code', command: 'kimi', source: 'orca', installed: false, version: null, manager: 'npm', pkg: '@moonshot-ai/kimi-code' },
+        { id: 'cursor', name: 'Cursor Agent', command: 'cursor-agent', source: 'orca', installed: false, version: null, manager: null, manual: 'curl https://cursor.com/install -fsS | bash' },
+        { id: 'aug', name: 'Auggie', command: 'auggie', source: 'orca', installed: false, version: null, manager: 'npm', pkg: '@augmentcode/auggie' },
+        { id: 'kilo', name: 'Kilo Code', command: 'kilo', source: 'orca', installed: false, version: null, manager: 'npm', pkg: '@kilocode/cli' },
+        { id: 'mimo-code', name: 'MiMo Code', command: 'mimo', source: 'orca', installed: true, version: '0.1.0', manager: 'npm', pkg: '@mimo-ai/cli' },
+        { id: 'qwen-code', name: 'Qwen Code', command: 'qwen', source: 'orca', installed: false, version: null, manager: 'npm', pkg: '@qwen-code/qwen-code' },
+        { id: 'codebuddy', name: 'CodeBuddy Code', command: 'codebuddy', source: 'orca', installed: false, version: null, manager: 'npm', pkg: '@tencent-ai/codebuddy-code' },
+        { id: 'antigravity', name: 'Antigravity', command: 'agy', source: 'orca', installed: true, version: '1.2.0', manager: null, manual: '请通过 Antigravity 官方安装包安装 CLI（agy）' },
+        { id: 'dsh', name: 'DeepSeek Harness', command: 'dsh', source: 'orca', installed: true, version: '0.16.0', manager: 'npm', pkg: '@deepseek-ai/dsh' },
+        { id: 'zcode', name: 'ZCode', command: 'zcode', source: 'orca', installed: true, version: '0.8.0', manager: null, manual: '请通过 ZCode 官方安装指引安装 CLI（zcode）' },
+        { id: 'muse', name: 'Muse', command: 'muse', source: 'orca', installed: false, version: null, manager: null, manual: '请通过 Muse 官方安装指引安装 CLI（muse）' },
+        { id: 'minimax-code', name: 'MiniMax Code', command: 'mcode', source: 'orca', installed: true, version: '0.5.0', manager: null, manual: '请通过 MiniMax Code 官方安装指引安装 CLI（mcode）' },
+        { id: 'hermes', name: 'Hermes', command: 'hermes', source: 'orca', installed: true, version: '0.16.0', manager: null, manual: 'hermes update' },
+        { id: 'pi', name: 'Pi', command: 'pi', source: 'external', installed: true, version: '1.8.0', manager: null, manual: 'npm install -g @earendil-works/pi-coding-agent@latest' },
+      ]
+      const officialManual = (row) => `请通过 ${row.name} 官方安装指引或原安装渠道更新（${row.command}）`
+      const cliPlan = (row) => {
+        if (row.manager === 'brew' && row.formula) {
+          const args = ['upgrade', row.formula]
+          return { manager: 'brew', file: 'brew', args, display: `brew ${args.join(' ')}` }
+        }
+        if (row.manager === 'npm' && row.pkg) {
+          const args = ['install', '-g', `${row.pkg}@latest`]
+          return { manager: 'npm', file: 'npm', args, display: `npm ${args.join(' ')}` }
+        }
+        return null
+      }
+      const buildCliItems = (fast) =>
+        CLI_ROWS.map((row) => {
+          const installed = row.installed === true
+          const action = installed ? 'update' : 'install'
+          const plan = fast ? null : cliPlan(row)
+          const manager = fast ? null : row.manager
+          const manual = fast
+            ? installed
+              ? officialManual(row)
+              : row.manual ?? officialManual(row)
+            : plan
+              ? plan.display
+              : row.installed
+                ? row.manual && !/^(npm|pnpm|yarn|brew|mise|winget)\b/i.test(row.manual)
+                  ? row.manual
+                  : officialManual(row)
+                : row.manual ?? officialManual(row)
+          return {
+            id: row.id,
+            name: row.name,
+            command: row.command,
+            source: row.source,
+            installed,
+            version: fast ? null : row.version,
+            orcaRecognized: installed,
+            action,
+            manager,
+            commandPlan: plan,
+            manualCommand: manual,
+          }
+        })
+
+      /* ------------------------------------------------------------ Worker routes mock */
+      const BASE_DOC = {
+        schemaVersion: 1,
+        profiles: { default: { agent: 'antigravity', model: 'provider/model' } },
+      }
+      const LIST_DOC = {
+        schemaVersion: 1,
+        profiles: {
+          default: { agent: 'antigravity', model: 'provider/model', effort: 'xhigh' },
+          custom_pi: { agent: 'pi', model: 'provider/custom-model' },
+          chat_only: { agent: 'opencode2', model: 'provider/model' },
+          needs_worktree: { agent: 'opencode', model: 'provider/model' },
+          no_model: { agent: 'zcode', model: 'provider/model' },
+          unconfigured: { agent: 'codex', model: 'provider/model' },
+        },
+      }
+      const AGENTS = [
+        { id: 'antigravity', name: 'Antigravity', installed: true },
+        { id: 'pi', name: 'Pi', installed: true },
+        { id: 'opencode2', name: 'OpenCode 2', installed: true },
+        { id: 'opencode', name: 'OpenCode', installed: true },
+        { id: 'zcode', name: 'ZCode', installed: true },
+        { id: 'codex', name: 'Codex CLI', installed: true },
+      ]
+      const MODELS = {
+        antigravity: [
+          {
+            id: 'provider/model',
+            name: 'Provider Model',
+            isDefault: true,
+            efforts: [
+              { value: 'xhigh', label: 'Extra' },
+              { value: 'high', label: 'High' },
+            ],
+            defaultEffort: 'high',
+            effortsKnown: true,
+          },
+        ],
+        pi: [],
+        opencode2: [{ id: 'provider/model', name: 'Provider Model', efforts: [], effortsKnown: true }],
+        opencode: [
+          { id: 'provider/model', name: 'Provider Model', efforts: [], effortsKnown: true },
+          { id: 'provider/model#fast', name: 'Provider Model #fast', efforts: [], effortsKnown: true },
+        ],
+        zcode: [],
+        codex: [],
+      }
+      const SCENARIOS = {
+        cli: { kind: 'cli', title: 'Agent CLI 工具（21 项，首屏渐进更新）' },
+        list: { kind: 'worker', title: '路由规则与约束', doc: LIST_DOC },
+        'list-scoped': { kind: 'worker', title: '工作区作用域 current', doc: LIST_DOC, worktree: 'current' },
+        'import-custom': { kind: 'worker', title: '自定义模型预检', doc: BASE_DOC },
+        'import-conflict': { kind: 'worker', title: 'OpenCode #variant + effort 冲突预检', doc: BASE_DOC },
+      }
+      let activeRevision = 'preview-rev-1'
+      let currentDoc = BASE_DOC
+
+      const routeWarningsFor = (profile, rule, worktree) => {
+        if (rule.agent === 'pi' && rule.model === 'provider/custom-model') {
+          return { valid: true, verified: false, warnings: ['model_unverified'] }
+        }
+        if (rule.agent === 'opencode2' && rule.model) {
+          return { valid: true, verified: true, warnings: ['agent_chat_only'] }
+        }
+        if (rule.agent === 'opencode' && rule.model) {
+          return { valid: true, verified: true, warnings: worktree ? [] : ['agent_requires_worktree'] }
+        }
+        if (rule.agent === 'zcode' && rule.model) {
+          return { valid: false, verified: false, warnings: ['agent_does_not_accept_model'] }
+        }
+        if (rule.agent === 'codex' && rule.model) {
+          return { valid: false, verified: false, warnings: ['agent_unconfigured'] }
+        }
+        if (isWorkerRouteVariantEffortConflict(rule)) {
+          return { valid: false, verified: false, warnings: ['variant_effort_conflict'] }
+        }
+        return { valid: true, verified: true, warnings: [] }
+      }
+
+      const mockRequest = async (name, input) => {
+        log.push({ name, input: clone(input) })
+        if (name === 'taskflow.listAgentClis') {
+          if (input?.fast === true) {
+            return {
+              ok: true,
+              items: buildCliItems(true),
+              managers: [],
+              checkedAt: Date.now(),
+              partial: true,
+              activeRun: null,
+            }
+          }
+          await new Promise((resolve) => setTimeout(resolve, 350))
+          return {
+            ok: true,
+            items: buildCliItems(false),
+            managers: clone(CLI_MANAGERS),
+            checkedAt: Date.now(),
+            partial: false,
+            activeRun: null,
+          }
+        }
+        if (name === 'taskflow.getWorkerRoutes') {
+          return { ok: true, document: clone(currentDoc), revision: activeRevision, source: 'file', warnings: [] }
+        }
+        if (name === 'taskflow.listRouteAgents') {
+          return { ok: true, agents: clone(AGENTS), probe: { source: 'live', stale: false } }
+        }
+        if (name === 'taskflow.listRouteModels') {
+          const agent = String(input?.agent ?? '')
+          const probe =
+            agent === 'codex'
+              ? { source: 'none', stale: false, error: 'agent_unconfigured' }
+              : { source: 'live', stale: false }
+          return { ok: true, agent, models: clone(MODELS[agent] ?? []), probe }
+        }
+        if (name === 'taskflow.listWorkerRoutes') {
+          if (typeof input?.worktree === 'string' && input.worktree.length > 0) {
+            lastWorktree = input.worktree
+            updateStatus()
+          }
+          const worktree = typeof input?.worktree === 'string' ? input.worktree : ''
+          const routes = Object.entries(currentDoc.profiles ?? {}).map(([profile, rule]) => ({
+            profile,
+            agent: rule.agent,
+            ...(rule.model ? { model: rule.model } : {}),
+            ...(rule.effort ? { effort: rule.effort } : {}),
+            ...routeWarningsFor(profile, rule, worktree),
+          }))
+          const warnings = [
+            { code: 'model_unverified', message: 'unverified' },
+            { code: 'agent_chat_only', message: 'chat' },
+            { code: 'agent_does_not_accept_model', message: 'unsupported' },
+            { code: 'agent_unconfigured', message: 'unconfigured' },
+            ...(worktree ? [] : [{ code: 'agent_requires_worktree', message: 'worktree' }]),
+          ]
+          return { ok: true, routes, revision: activeRevision, warnings }
+        }
+        if (name === 'taskflow.previewWorkerRoutes') {
+          const document = input?.document ?? {}
+          const profiles = document && typeof document === 'object' ? document.profiles ?? {} : {}
+          const issues = []
+          for (const [profile, rule] of Object.entries(profiles)) {
+            if (rule && typeof rule === 'object' && isWorkerRouteVariantEffortConflict(rule)) {
+              issues.push({
+                path: `profiles.${profile}.effort`,
+                code: 'variant_effort_conflict',
+                message: WORKER_ROUTE_VARIANT_EFFORT_MESSAGE,
+              })
+            }
+          }
+          if (issues.length > 0) {
+            return {
+              ok: false,
+              revision: activeRevision,
+              diff: { added: [], modified: [], removed: [] },
+              checks: [],
+              issues,
+              warnings: [],
+            }
+          }
+          const checks = Object.entries(profiles).map(([profile, rule]) => {
+            const checked = routeWarningsFor(profile, rule, lastWorktree)
+            return {
+              profile,
+              agent: rule.agent,
+              ...(rule.model ? { model: rule.model } : {}),
+              ...(rule.effort ? { effort: rule.effort } : {}),
+              ...checked,
+            }
+          })
+          const names = Object.keys(profiles)
+          return {
+            ok: true,
+            revision: activeRevision,
+            digest: 'preview-digest-1',
+            diff: { added: names, modified: [], removed: [] },
+            checks,
+            issues: [],
+            readOnly: false,
+            warnings: checks.some((check) => check.warnings?.includes('model_unverified'))
+              ? [{ code: 'model_unverified', message: 'unverified' }]
+              : [],
+          }
+        }
+        if (name === 'taskflow.saveWorkerRoutes') {
+          activeRevision = 'preview-rev-saved'
+          return { ok: true, revision: activeRevision, message: '已保存（预览）' }
+        }
+        if (name === 'taskflow.runAgentCliAction') {
+          return {
+            ok: false,
+            cliId: input?.cliId ?? '',
+            runId: 'preview-run',
+            action: input?.action ?? 'update',
+            exitCode: null,
+            command: null,
+            tail: [],
+            installed: false,
+            version: null,
+            orcaRecognized: false,
+            message: '预览模式不执行真实安装命令',
+          }
+        }
+        if (name === 'taskflow.cancelAgentCliAction') {
+          return { ok: true, message: '已取消执行' }
+        }
+        throw new Error(`unknown preview RPC: ${name}`)
+      }
+
+      const progressListeners = new Set()
+      globalThis.orca = {
+        plugin: {
+          request: (name, input) => mockRequest(name, input),
+          on: (_event, listener) => {
+            progressListeners.add(listener)
+            return { dispose: () => progressListeners.delete(listener) }
+          },
+        },
+      }
+
+      function disposePanel() {
+        if (activePanel && typeof activePanel.dispose === 'function') activePanel.dispose()
+        activePanel = null
+        root.innerHTML = ''
+      }
+
+      const IMPORT_JSON = {
+        'import-custom': JSON.stringify(
+          { schemaVersion: 1, profiles: { default: { agent: 'pi', model: 'provider/custom-model' } } },
+          null,
+          2,
+        ),
+        'import-conflict': JSON.stringify(
+          {
+            schemaVersion: 1,
+            profiles: { default: { agent: 'opencode', model: 'provider/model#fast', effort: 'high' } },
+          },
+          null,
+          2,
+        ),
+      }
+
+      function driveScenario(name) {
+        const scenario = SCENARIOS[name]
+        if (!scenario || scenario.kind !== 'worker') return
+        if (name === 'list-scoped') {
+          setTimeout(() => {
+            const scope = root.querySelector('[data-role="worktree-scope"]')
+            if (!scope) return
+            scope.value = scenario.worktree ?? 'current'
+            scope.dispatchEvent(new Event('change', { bubbles: true }))
+          }, 150)
+          return
+        }
+        if (IMPORT_JSON[name]) {
+          setTimeout(() => {
+            const open = root.querySelector('[data-role="open-import"]')
+            if (!open) return
+            open.click()
+            setTimeout(() => {
+              const area = root.querySelector('[data-role="import-text"]')
+              if (!area) return
+              area.value = IMPORT_JSON[name]
+              area.dispatchEvent(new Event('input', { bubbles: true }))
+            }, 80)
+          }, 120)
+        }
+      }
+
+      function setScenario(name, updateUrl = true) {
+        const scenario = SCENARIOS[name] ? name : 'list'
+        activeScenarioName = scenario
+        currentDoc = SCENARIOS[scenario].doc ? clone(SCENARIOS[scenario].doc) : BASE_DOC
+        lastWorktree = ''
+        activeRevision = 'preview-rev-1'
+        if (updateUrl) {
+          const url = new URL(window.location.href)
+          url.searchParams.set('scenario', scenario)
+          window.history.replaceState(null, '', url.pathname + url.search)
+        }
+        document.querySelectorAll('.pv-bar [data-scenario]').forEach((button) => {
+          button.setAttribute('aria-pressed', String(button.dataset.scenario === scenario))
+        })
+        disposePanel()
+        updateStatus()
+        if (SCENARIOS[scenario].kind === 'cli') {
+          activePanel = mountAgentCliPanel(root)
+        } else {
+          activePanel = mountWorkerRoutesPanel(root, {
+            request: (rpcName, rpcInput) => mockRequest(rpcName, rpcInput),
+          })
+          driveScenario(scenario)
+        }
+      }
+
       const html = document.documentElement
-      if (new URLSearchParams(location.search).get('theme') === 'dark') document.documentElement.classList.add('dark')
-
+      const params = new URLSearchParams(location.search)
+      if (params.get('theme') === 'dark') {
+        html.classList.add('dark')
+        document.getElementById('pv-theme').setAttribute('aria-pressed', 'true')
+        document.getElementById('pv-theme').textContent = '切换亮色'
+      }
       document.getElementById('pv-theme').addEventListener('click', (event) => {
         const on = html.classList.toggle('dark')
         event.currentTarget.setAttribute('aria-pressed', String(on))
         event.currentTarget.textContent = on ? '切换亮色' : '切换暗色'
       })
-      function show(screen) {
-        document.querySelectorAll('[data-stage]').forEach((stage) => {
-          stage.hidden = stage.dataset.stage !== screen
-        })
-        document.querySelectorAll('.pv-bar [data-screen]').forEach((button) => {
-          button.setAttribute('aria-pressed', String(button.dataset.screen === screen))
-        })
-      }
-      const initialScreen = new URLSearchParams(location.search).get('screen')
-      if (initialScreen) show(initialScreen)
       document.addEventListener('click', (event) => {
-        const target = event.target.closest('[data-screen]')
-        if (target) show(target.dataset.screen)
+        const target = event.target.closest?.('[data-scenario]')
+        if (target) setScenario(target.dataset.scenario)
       })
+      setScenario(params.get('scenario') || 'list', false)
     </script>
   </body>
 </html>
