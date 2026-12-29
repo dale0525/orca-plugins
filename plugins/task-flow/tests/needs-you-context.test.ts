@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { request as httpRequest } from 'node:http'
+import { createServer as createNetServer } from 'node:net'
 import {
   LEGACY_STORAGE_KEY,
   extractFromHeader,
+  extractOrchestratorBrief,
   isNoReplyMarkdown,
   needsYouExplanationEntries,
   parseExplanationSpeaker,
@@ -195,7 +198,17 @@ type CtxState = {
   handoffs: HandoffInput[]
   agentReadEntries: unknown[]
   agentReadOk: boolean
+  agentReadLimited: boolean
   agentReadCalls: { chatId: string; limit: number }[]
+  agentReadHook?: (
+    chatId: string,
+    limit: number,
+    callIndex: number,
+  ) => { ok: boolean; entries: unknown[]; limited?: boolean; state?: string | null; error?: string }
+  agentSends: { chatId: string; text: string }[]
+  agentSendOptions: unknown[]
+  sendGate: { promise: Promise<void>; hit: () => void } | null
+  sendResult: { ok: boolean; requestId?: string | null; delivery?: string | null; error?: string }
 }
 
 function ctxState(): CtxState {
@@ -247,7 +260,12 @@ function ctxState(): CtxState {
     handoffs: [],
     agentReadEntries: [],
     agentReadOk: true,
+    agentReadLimited: false,
     agentReadCalls: [],
+    agentSends: [],
+    agentSendOptions: [],
+    sendGate: null,
+    sendResult: { ok: true, requestId: 'req', delivery: 'admitted_queued' },
   }
 }
 
@@ -293,10 +311,28 @@ function ctxFakeCli(target: CtxState): OrcaCli {
     },
     async agentRead(chatId: string, limit = 50) {
       target.agentReadCalls.push({ chatId, limit })
-      return { ok: target.agentReadOk, entries: target.agentReadOk ? ctxClone(target.agentReadEntries) : [], limited: false, state: null, ...(target.agentReadOk ? {} : { error: 'agent read failed' }) }
+      if (target.agentReadHook) {
+        const result = target.agentReadHook(chatId, limit, target.agentReadCalls.length)
+        return {
+          ok: result.ok,
+          entries: result.ok ? ctxClone(result.entries) : [],
+          limited: result.limited === true,
+          state: result.state ?? null,
+          ...(result.ok ? {} : { error: result.error ?? 'agent read failed' }),
+        }
+      }
+      return { ok: target.agentReadOk, entries: target.agentReadOk ? ctxClone(target.agentReadEntries) : [], limited: target.agentReadLimited, state: null, ...(target.agentReadOk ? {} : { error: 'agent read failed' }) }
     },
-    async agentSend() {
-      return { ok: true, requestId: 'req', delivery: 'admitted_queued' }
+    async agentSend(chatId: string, text: string, options?: { now?: boolean }) {
+      if (target.sendGate) {
+        const gate = target.sendGate
+        target.sendGate = null
+        gate.hit()
+        await gate.promise
+      }
+      target.agentSends.push({ chatId, text })
+      target.agentSendOptions.push(options)
+      return { ...target.sendResult }
     },
     async terminalListVisualLayouts() {
       return { terminals: [], visualLayouts: [] }
@@ -353,16 +389,96 @@ async function ctxStorageKey(): Promise<string> {
   return LEGACY_STORAGE_KEY
 }
 
-async function mountContextWorker(decisions: StoredDecision[]): Promise<{
+function ctxFreePort(): Promise<number> {
+  return new Promise((resolvePort, rejectPort) => {
+    const server = createNetServer()
+    server.once('error', rejectPort)
+    server.listen(0, '0.0.0.0', () => {
+      const address = server.address()
+      if (address === null || typeof address === 'string') {
+        server.close()
+        rejectPort(new Error('no port'))
+        return
+      }
+      const port = address.port
+      server.close(() => resolvePort(port))
+    })
+  })
+}
+
+type TestHttpResponse = {
+  status: number
+  text: string
+  json: () => unknown
+}
+
+function ctxRequest(
+  port: number,
+  path: string,
+  options: { method?: string; headers?: Record<string, string>; body?: string } = {},
+): Promise<TestHttpResponse> {
+  return new Promise((resolveResponse, rejectResponse) => {
+    const req = httpRequest(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path,
+        method: options.method ?? 'GET',
+        headers: {
+          ...(options.headers ?? {}),
+          ...(options.body !== undefined
+            ? { 'content-length': String(Buffer.byteLength(options.body)) }
+            : {}),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8')
+          resolveResponse({
+            status: res.statusCode ?? 0,
+            text,
+            json: () => (text.length > 0 ? JSON.parse(text) : null),
+          })
+        })
+      },
+    )
+    req.on('error', rejectResponse)
+    if (options.body !== undefined) req.write(options.body)
+    req.end()
+  })
+}
+
+function ctxPostJson(port: number, path: string, body: unknown): Promise<TestHttpResponse> {
+  return ctxRequest(port, path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+}
+
+async function mountContextWorker(
+  decisions: StoredDecision[],
+  options: { enableMobileWeb?: boolean; prepareState?: (target: CtxState) => void } = {},
+): Promise<{
   worker: TestWorker
   target: CtxState
   runtime: () => WorkerRuntime | null
   root: string
+  port: number | null
 }> {
   const target = ctxState()
+  options.prepareState?.(target)
   const root = mkdtempSync(join(tmpdir(), 'task-flow-ctx-'))
+  const port = options.enableMobileWeb === true ? await ctxFreePort() : null
+  const settings = {
+    orchestratorBot: 'Orch',
+    enableMobileWeb: options.enableMobileWeb === true,
+    ...(port !== null ? { mobileWebPort: port } : {}),
+  }
   const host = mockHost({
-    settings: { orchestratorBot: 'Orch', enableMobileWeb: false },
+    settings,
     storage: {
       [await ctxStorageKey()]: { cards: {}, watchdog: {}, todos: [], bindings: [], decisions },
     },
@@ -377,7 +493,9 @@ async function mountContextWorker(decisions: StoredDecision[]): Promise<{
         env: { ORCA_USER_DATA_PATH: root },
         minRefreshGapMs: 0,
         pathPresence: () => 'present',
-        mobileInterfaces: {} as never,
+        mobileInterfaces: (options.enableMobileWeb === true
+          ? { en0: [{ address: '192.168.1.20', family: 'IPv4', internal: false }] }
+          : {}) as never,
         mobileHostname: 'test-mac',
         mobileLogger: () => undefined,
       } satisfies RuntimeDeps)
@@ -388,8 +506,15 @@ async function mountContextWorker(decisions: StoredDecision[]): Promise<{
     },
   }
   const worker = await mountWorker(module, { host })
-  await ctxWaitUntil(() => worker.host.callsOf('statusBar.update').length >= 2, 'ctx runtime startup')
-  return { worker, target, runtime: () => runtime, root }
+  if (port !== null) {
+    await ctxWaitUntil(async () => {
+      const snapshot = (await worker.request('taskflow.getSnapshot', {})) as Snapshot
+      return snapshot.mobileWeb.listening === true && snapshot.mobileWeb.port === port
+    }, 'ctx server listening')
+  } else {
+    await ctxWaitUntil(() => worker.host.callsOf('statusBar.update').length >= 2, 'ctx runtime startup')
+  }
+  return { worker, target, runtime: () => runtime, root, port }
 }
 
 test('#62 getNeedsYouContext items[] carries full question + source extras + closed without extra agentRead', async () => {
@@ -862,6 +987,459 @@ test('#83 dual itemNumber+decisionId uses the multi-decision assignment while si
       rejected = true
     }
     assert.equal(rejected, true, 'a decision bound to another item is still rejected')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+// --- #85 T1: orchestrator brief extraction (pure) ------------------------------------------
+const briefMsg = (role: 'user' | 'assistant', text: string): Record<string, unknown> => ({
+  kind: 'message',
+  role,
+  text,
+})
+const internalMail = (from: string, body = '内部邮件正文'): Record<string, unknown> => ({
+  kind: 'message',
+  role: 'user',
+  text: `──── From: ${from} ────\nSubject: 例行\n\n${body}`,
+})
+
+test('#85 T1 常规态：真实 owner 后连续 2 条 assistant（长报告 + 尾句）正序完整返回 latestBurst', () => {
+  const raw = [
+    briefMsg('user', '老板提问：进度如何？'),
+    briefMsg('assistant', '第一段长报告\n这里是很长的细节内容'),
+    briefMsg('assistant', '尾句：请拍板'),
+  ]
+  const brief = extractOrchestratorBrief(raw, speakerContext)
+  assert.deepEqual(
+    brief.latestBurst.map((entry) => entry.markdown),
+    ['第一段长报告\n这里是很长的细节内容', '尾句：请拍板'],
+  )
+  assert.equal(brief.waitingForReply, false)
+  assert.equal(brief.latestUserMarkdown, undefined)
+  assert.equal(brief.hasMoreEarlier, true, 'owner 提问及其更早对话进入 earlierPool')
+  assert.equal(brief.emptyReason, undefined)
+  assert.equal(brief.windowLimited, false)
+})
+
+test('#85 T1 内部 Bot/插件/Worker 来信不截断连续回复、不误置 waitingForReply', () => {
+  const raw = [
+    briefMsg('user', '老板提问'),
+    briefMsg('assistant', '回复A'),
+    internalMail('plugin:task-flow', '插件内部催办'),
+    internalMail('STRUCTWORKER_abc', 'Worker 来信'),
+    briefMsg('assistant', '回复B'),
+  ]
+  const brief = extractOrchestratorBrief(raw, speakerContext)
+  assert.deepEqual(brief.latestBurst.map((entry) => entry.markdown), ['回复A', '回复B'])
+  assert.equal(brief.waitingForReply, false, '内部邮件既不切断 burst 也不触发等待态')
+})
+
+test('#85 T1 等待回复态：最后一条为真实 owner → waitingForReply、latestUserMarkdown 准确、上一轮 assistant 回退', () => {
+  const raw = [
+    briefMsg('assistant', '开场白'),
+    briefMsg('user', '第一问'),
+    briefMsg('assistant', '上一轮有效回复'),
+    briefMsg('user', '第二问（最新，未获回复）'),
+  ]
+  const brief = extractOrchestratorBrief(raw, speakerContext)
+  assert.equal(brief.waitingForReply, true)
+  assert.equal(brief.latestUserMarkdown, '第二问（最新，未获回复）')
+  assert.deepEqual(brief.latestBurst.map((entry) => entry.markdown), ['上一轮有效回复'])
+})
+
+test('#85 T1 极端边界：最后一条真实 owner 之后仅有内部非 owner 邮件、无 assistant → 回退上一轮不空白', () => {
+  const raw = [
+    briefMsg('assistant', '开场白'),
+    briefMsg('user', '第一问'),
+    briefMsg('assistant', '上一轮回复'),
+    briefMsg('user', '第二问'),
+    internalMail('plugin:task-flow', '插件催办'),
+  ]
+  const brief = extractOrchestratorBrief(raw, speakerContext)
+  assert.equal(brief.waitingForReply, true)
+  assert.equal(brief.latestUserMarkdown, '第二问')
+  assert.deepEqual(brief.latestBurst.map((entry) => entry.markdown), ['上一轮回复'])
+})
+
+test('#85 T1 无真实 owner 兜底：窗口内无 owner → 返回末尾连续 assistant', () => {
+  const allAssistant = extractOrchestratorBrief(
+    [briefMsg('assistant', 'A0'), briefMsg('assistant', 'A1'), briefMsg('assistant', 'A2')],
+    speakerContext,
+  )
+  assert.deepEqual(allAssistant.latestBurst.map((entry) => entry.markdown), ['A0', 'A1', 'A2'])
+  assert.equal(allAssistant.waitingForReply, false)
+  assert.equal(allAssistant.hasMoreEarlier, false)
+
+  const withLeadingMail = extractOrchestratorBrief(
+    [internalMail('plugin:task-flow', '更早的内部邮件'), briefMsg('assistant', 'A0'), briefMsg('assistant', 'A1')],
+    speakerContext,
+  )
+  assert.deepEqual(withLeadingMail.latestBurst.map((entry) => entry.markdown), ['A0', 'A1'])
+  assert.equal(withLeadingMail.hasMoreEarlier, true, '末尾连续段之前的内容归入 earlierPool')
+})
+
+test('#85 T1 空态：全是 tool/system/NO_REPLY → emptyReason、latestBurst=[]', () => {
+  const brief = extractOrchestratorBrief(
+    [
+      { kind: 'tool', name: 'read' },
+      { kind: 'system', role: 'system', text: '系统噪声' },
+      briefMsg('assistant', 'NO_REPLY'),
+      briefMsg('assistant', '`NO_REPLY`'),
+    ],
+    speakerContext,
+  )
+  assert.equal(brief.emptyReason, 'no_readable_messages')
+  assert.deepEqual(brief.latestBurst, [])
+  assert.equal(brief.waitingForReply, false)
+
+  const paged = extractOrchestratorBrief(
+    [{ kind: 'tool', name: 'read' }, briefMsg('assistant', 'NO_REPLY')],
+    speakerContext,
+    { includeEarlier: true },
+  )
+  assert.deepEqual(paged.earlierEntries, [])
+  assert.equal(paged.hasMoreEarlier, false)
+})
+
+test('#85 T1 清洗校验：task-flow/Payload/Agent mail/From/NO_REPLY/reasoning 全被清洗，botName 透传', () => {
+  const raw = [
+    briefMsg('user', '老板'),
+    briefMsg('assistant', '[task-flow:dispatch] 正文第一段'),
+    briefMsg('assistant', '[Payload: {"a":1}] 正文第二段'),
+    briefMsg('assistant', '[Agent mail] 正文第三段'),
+    briefMsg('assistant', '──── From: plugin:task-flow ────\nSubject: 例行\n\n正文第四段'),
+    briefMsg('assistant', 'NO_REPLY'),
+    {
+      kind: 'message',
+      role: 'assistant',
+      blocks: [
+        { type: 'reasoning', text: '这是不应出现的思考过程' },
+        { type: 'text', text: '正文第五段' },
+      ],
+    },
+  ]
+  const brief = extractOrchestratorBrief(raw, speakerContext, { botName: '编排助手' })
+  assert.deepEqual(brief.latestBurst.map((entry) => entry.markdown), [
+    '正文第一段',
+    '正文第二段',
+    '正文第三段',
+    '正文第四段',
+    '正文第五段',
+  ])
+  assert.ok(!brief.latestBurst.some((entry) => entry.markdown.includes('思考过程')), 'reasoning block 不进入正文')
+  assert.ok(!brief.latestBurst.some((entry) => /task-flow:|Payload:|Agent mail|From:|NO_REPLY/.test(entry.markdown)))
+  assert.equal(brief.botName, '编排助手')
+
+  const noName = extractOrchestratorBrief([briefMsg('user', '老板'), briefMsg('assistant', '正文')], speakerContext)
+  assert.equal('botName' in noName, false, '缺失 botName 不报错也不臆造')
+})
+
+test('#85 T1 「查看更早对话」按需分页：默认不返回 earlierEntries 但 hasMoreEarlier 准确；按 beforeIndex/limit 切片不重不漏', () => {
+  const raw: Record<string, unknown>[] = []
+  for (let i = 0; i < 6; i += 1) {
+    raw.push(briefMsg('user', `问${i}`))
+    raw.push(briefMsg('assistant', `答${i}`))
+  }
+  // last owner at raw index 10, trailing assistant at 11 → regular burst=[答5], earlierPool=0..10.
+  const defaultBrief = extractOrchestratorBrief(raw, speakerContext)
+  assert.equal('earlierEntries' in defaultBrief, false, '未请求时不返回 earlierEntries')
+  assert.equal(defaultBrief.hasMoreEarlier, true)
+
+  const paged = extractOrchestratorBrief(raw, speakerContext, { includeEarlier: true, earlierLimit: 3 })
+  assert.deepEqual(paged.earlierEntries?.map((entry) => entry.markdown), ['问4', '答4', '问5'], '取末尾 3 条正序')
+  assert.deepEqual(paged.earlierEntries?.map((entry) => entry.index), [8, 9, 10])
+  assert.equal(paged.hasMoreEarlier, true)
+
+  const cursor = extractOrchestratorBrief(raw, speakerContext, { earlierBeforeIndex: 6, earlierLimit: 2 })
+  assert.deepEqual(cursor.earlierEntries?.map((entry) => entry.markdown), ['问2', '答2'], 'index<6 的末尾 2 条')
+  assert.deepEqual(cursor.earlierEntries?.map((entry) => entry.index), [4, 5])
+  assert.equal(cursor.hasMoreEarlier, true)
+
+  const edge = extractOrchestratorBrief(raw, speakerContext, { earlierBeforeIndex: 2, earlierLimit: 10 })
+  assert.deepEqual(edge.earlierEntries?.map((entry) => entry.index), [0, 1])
+  assert.equal(edge.hasMoreEarlier, false, '无更早条目时 hasMoreEarlier=false')
+})
+
+// --- #85 T1: service integration --------------------------------------------------------
+type BriefResult = {
+  chatId: string
+  closed?: boolean
+  orchestratorBrief?: {
+    botName?: string
+    latestBurst: { markdown: string; index?: number }[]
+    waitingForReply: boolean
+    latestUserMarkdown?: string
+    hasMoreEarlier: boolean
+    earlierEntries?: { markdown: string; index?: number }[]
+    windowLimited: boolean
+    closed: boolean
+    emptyReason?: string
+  }
+  explanation: { sourceChatId: string; entries: { markdown: string }[] }
+}
+
+test('#85 T1 扩页策略：首读 60 limited 占满工具行 → 自动扩读一次至 100，windowLimited 透传', async () => {
+  const { worker, target } = await mountContextWorker([])
+  try {
+    target.agentReadHook = (_chatId, limit) => {
+      if (limit >= 100) {
+        return {
+          ok: true,
+          limited: true,
+          entries: [briefMsg('user', '老板'), briefMsg('assistant', '回复1'), briefMsg('assistant', '回复2')],
+        }
+      }
+      return { ok: true, limited: true, entries: [{ kind: 'tool', name: 'read' }, briefMsg('assistant', 'NO_REPLY')] }
+    }
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    target.agentReadCalls.length = 0
+    const result = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      includeOrchestratorBrief: true,
+    })) as BriefResult
+    assert.deepEqual(target.agentReadCalls.map((call) => call.limit), [60, 100], '首读 60 再扩读到 100，无多余双读')
+    assert.deepEqual(result.orchestratorBrief?.latestBurst.map((entry) => entry.markdown), ['回复1', '回复2'])
+    assert.equal(result.orchestratorBrief?.windowLimited, true, 'windowLimited 如实透传 final read.limited')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#85 T1 场景 B（无开放 needs-you Item / 决策）仍返回 orchestratorBrief、closed、chatId', async () => {
+  const { worker, target } = await mountContextWorker([])
+  try {
+    target.agentReadEntries = [briefMsg('user', '老板'), briefMsg('assistant', '回复')]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const result = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      includeOrchestratorBrief: true,
+    })) as BriefResult
+    assert.equal(result.chatId, 'chat-root')
+    assert.equal(result.closed, false)
+    assert.ok(result.orchestratorBrief, '无拍板项时仍正常返回 orchestratorBrief')
+    assert.deepEqual(result.orchestratorBrief?.latestBurst.map((entry) => entry.markdown), ['回复'])
+    assert.equal(result.orchestratorBrief?.closed, false)
+    assert.equal(result.orchestratorBrief?.botName, 'Orch', '动态 botName 由 rootChatId 的 bot 解析')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#85 T1 source=downstream 与 kind:question 锚点零回归', async () => {
+  const decision: StoredDecision = {
+    decisionId: 'dec-ctx',
+    sessionId: 'chat-root',
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    ask: '确认发布',
+    options: [{ label: '是' }, { label: '否' }],
+    status: 'open',
+    createdAt: 1,
+    updatedAt: 2,
+  }
+  const { worker, target } = await mountContextWorker([decision])
+  try {
+    target.itemsByBot['bot-orch']!.push({
+      uid: 'item-needs',
+      number: 5,
+      title: '确认发布',
+      status: 'needs_you',
+      version: 1,
+      chat: { id: 'chat-root' },
+      question: { text: '确认发布', decisions: [{ question: '继续？', options: [{ label: '是' }, { label: '否' }] }] },
+    })
+    target.agentReadEntries = [
+      briefMsg('assistant', '提问前的解释'),
+      { kind: 'question', text: '确认发布' },
+      briefMsg('assistant', '提问之后的消息'),
+    ]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+
+    const anchored = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      itemNumber: 5,
+    })) as BriefResult
+    assert.deepEqual(anchored.explanation.entries.map((entry) => entry.markdown), ['提问前的解释'], 'question 锚点仍只取提问之前')
+    assert.equal('orchestratorBrief' in anchored, false, '未请求时不返回 orchestratorBrief')
+
+    const downstream = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      itemNumber: 5,
+      source: 'downstream',
+      includeOrchestratorBrief: true,
+    })) as BriefResult
+    assert.equal(downstream.explanation.sourceChatId, 'chat-pm', 'downstream 来源不变')
+    assert.equal('orchestratorBrief' in downstream, false, 'downstream 不产生编排简报')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#85 T1 web-server 透传 4 个 query 参数并校验非法值', async () => {
+  const { worker, target, port } = await mountContextWorker([], { enableMobileWeb: true })
+  try {
+    assert.ok(port)
+    target.agentReadEntries = [
+      briefMsg('user', '老板'),
+      briefMsg('assistant', '回复A'),
+      briefMsg('user', '老板二'),
+      briefMsg('assistant', '回复B'),
+    ]
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+
+    const ok = await ctxRequest(port!, '/api/chat/chat-root/needs-you-context?includeOrchestratorBrief=1')
+    assert.equal(ok.status, 200)
+    const okBody = ok.json() as BriefResult
+    assert.ok(okBody.orchestratorBrief, 'includeOrchestratorBrief=1 透传生效')
+    assert.deepEqual(okBody.orchestratorBrief?.latestBurst.map((entry) => entry.markdown), ['回复B'])
+
+    const paged = await ctxRequest(
+      port!,
+      '/api/chat/chat-root/needs-you-context?includeOrchestratorBrief=1&includeEarlier=true&earlierLimit=2',
+    )
+    assert.equal(paged.status, 200)
+    const pagedBody = paged.json() as BriefResult
+    assert.deepEqual(pagedBody.orchestratorBrief?.earlierEntries?.map((entry) => entry.markdown), ['回复A', '老板二'])
+    assert.equal(pagedBody.orchestratorBrief?.earlierEntries?.length, 2)
+
+    for (const bad of ['abc', '-1', '1.5']) {
+      const res = await ctxRequest(
+        port!,
+        `/api/chat/chat-root/needs-you-context?earlierBeforeIndex=${encodeURIComponent(bad)}`,
+      )
+      assert.equal(res.status, 400, `earlierBeforeIndex=${bad} 应 400`)
+      assert.equal((res.json() as { error: string }).error, 'invalid_before_index')
+    }
+    for (const bad of ['0', 'abc', '1.5']) {
+      const res = await ctxRequest(
+        port!,
+        `/api/chat/chat-root/needs-you-context?earlierLimit=${encodeURIComponent(bad)}`,
+      )
+      assert.equal(res.status, 400, `earlierLimit=${bad} 应 400`)
+      assert.equal((res.json() as { error: string }).error, 'invalid_limit')
+    }
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+const rpcError = async (promise: Promise<unknown>): Promise<Record<string, unknown> | null> => {
+  try {
+    await promise
+    return null
+  } catch (failure) {
+    return failure as Record<string, unknown>
+  }
+}
+
+test('#85 T1 桌面 sendChatMessage：2000 码点放行、2001 拦截、幂等、在途锁、closed、now', async () => {
+  const { worker, target } = await mountContextWorker([])
+  try {
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+
+    // 恰好 2000 码点（UTF-16 length=4000）放行。
+    const allowed = (await worker.request('taskflow.sendChatMessage', {
+      chatId: 'chat-root',
+      text: '😀'.repeat(2000),
+    })) as { ok: boolean; requestId?: string | null }
+    assert.equal(allowed.ok, true)
+    assert.equal(target.agentSends.length, 1)
+
+    // 2001 码点拦截 400 invalid_text。
+    const tooLong = await rpcError(
+      worker.request('taskflow.sendChatMessage', { chatId: 'chat-root', text: '😀'.repeat(2001) }),
+    )
+    assert.ok(tooLong)
+    assert.equal(tooLong!.code, 'invalid_text')
+    assert.equal(tooLong!.status, 400)
+    assert.equal(target.agentSends.length, 1, '超限不发送')
+
+    // clientRequestId 30s 幂等：相同 id 第二次命中缓存不再发送。
+    target.agentSends.length = 0
+    const first = (await worker.request('taskflow.sendChatMessage', {
+      chatId: 'chat-root',
+      text: '继续推进',
+      clientRequestId: 'cid-send',
+    })) as { ok: boolean; requestId?: string | null }
+    const second = (await worker.request('taskflow.sendChatMessage', {
+      chatId: 'chat-root',
+      text: '继续推进',
+      clientRequestId: 'cid-send',
+    })) as { ok: boolean; requestId?: string | null }
+    assert.deepEqual(second, first)
+    assert.equal(target.agentSends.length, 1, '同 clientRequestId 30s 内幂等')
+
+    // now 非 boolean → 400 invalid_now。
+    const badNow = await rpcError(
+      worker.request('taskflow.sendChatMessage', { chatId: 'chat-root', text: '插队', now: 'yes' }),
+    )
+    assert.ok(badNow)
+    assert.equal(badNow!.code, 'invalid_now')
+    assert.equal(badNow!.status, 400)
+
+    // now: true 透传给 agentSend。
+    target.agentSendOptions.length = 0
+    await worker.request('taskflow.sendChatMessage', { chatId: 'chat-root', text: '立即', now: true })
+    assert.deepEqual(target.agentSendOptions.at(-1), { now: true })
+
+    // mobileSendLocks 在途 → 409 send_in_flight。
+    let resolveGate: () => void = () => undefined
+    let hit: () => void = () => undefined
+    const hitPromise = new Promise<void>((resolveHit) => {
+      hit = resolveHit
+    })
+    const gatePromise = new Promise<void>((resolve) => {
+      resolveGate = resolve
+    })
+    target.sendGate = { promise: gatePromise, hit: () => hit() }
+    const pending = worker.request('taskflow.sendChatMessage', { chatId: 'chat-root', text: '第一条' })
+    await hitPromise
+    const conflict = await rpcError(
+      worker.request('taskflow.sendChatMessage', { chatId: 'chat-root', text: '第二条' }),
+    )
+    assert.ok(conflict)
+    assert.equal(conflict!.code, 'send_in_flight')
+    assert.equal(conflict!.status, 409)
+    resolveGate()
+    await pending
+
+    // closed 会话 → 409 chat_closed。
+    target.chatsByBot['bot-orch']![0]!.closed = true
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const closed = await rpcError(
+      worker.request('taskflow.sendChatMessage', { chatId: 'chat-root', text: '还能发吗' }),
+    )
+    assert.ok(closed)
+    assert.equal(closed!.code, 'chat_closed')
+    assert.equal(closed!.status, 409)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#85 T1 手机 sendChatMessage 仍允许 2001–8000 UTF-16 字符，桌面不收窄手机端', async () => {
+  const { worker, target, port } = await mountContextWorker([], { enableMobileWeb: true })
+  try {
+    assert.ok(port)
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+
+    // 3000 个 ASCII 字符（UTF-16=3000）手机端放行。
+    const long = await ctxPostJson(port!, '/api/chat/chat-root/send', { text: 'a'.repeat(3000) })
+    assert.equal(long.status, 200, '手机端允许 3000 UTF-16 字符')
+
+    // 2001 个 emoji（UTF-16=4002，码点=2001）：桌面端拦截，但手机端仍放行，证明未收窄。
+    const emoji = '😀'.repeat(2001)
+    const mobileEmoji = await ctxPostJson(port!, '/api/chat/chat-root/send', { text: emoji })
+    assert.equal(mobileEmoji.status, 200, '手机端仍允许 >2000 码点（未收窄到桌面 2000）')
+
+    // 桌面端对同一串 emoji 明确拦截。
+    const desktopReject = await rpcError(
+      worker.request('taskflow.sendChatMessage', { chatId: 'chat-root', text: emoji }),
+    )
+    assert.ok(desktopReject)
+    assert.equal(desktopReject!.code, 'invalid_text')
+    assert.ok(target.agentSends.length >= 2)
   } finally {
     await worker.deactivate()
   }

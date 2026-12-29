@@ -71,6 +71,7 @@ import {
   DECISION_TEXT_MAX_LENGTH,
   DOWNGRADE_MARKER,
   truncateByCodePoints,
+  codePointLength,
   NO_REPLY_HINT,
   OWNER_ANSWER_MARKER,
   OWNER_ANSWER_PROTOCOL_MARKER,
@@ -193,6 +194,7 @@ import type {
   NeedsYouContextResponse,
   NeedsYouExplanationEntry,
   NeedsYouSpeakerKind,
+  OrchestratorBrief,
   NeedsYouSourceHop,
   MobileWebView,
   ProjectOption,
@@ -3472,30 +3474,29 @@ export function isNoReplyMarkdown(md: string): boolean {
   return /^NO_REPLY[.。!！]?$/i.test(value)
 }
 
+/** One cleaned explanation entry plus the raw window index it came from (stable for pagination). */
+type CleanedExplanation = {
+  role: 'assistant' | 'user'
+  markdown: string
+  timestamp?: string
+  speakerKind: NeedsYouSpeakerKind
+  speakerName?: string
+  speakerBotId?: string
+  rawIndex: number
+}
+
 /**
- * Turn `orca agent read` entries into the bounded, cleaned explanation list: assistant and user text
- * messages survive (system/tool/question rows, empty/cleaned-away text and `NO_REPLY` placeholders
- * are dropped). The real CLI carries no timestamps at all, so there is deliberately no time
- * filtering. By default the last `limit` entries in original order are kept; when a positional
- * question anchor is supplied, only explanations before it are considered. `hasMore` reports whether
- * earlier entries were cut off. Each kept entry gains a 0-based `index`, `isLatest` (last one) and
- * `isCore` (the last assistant row), plus speaker metadata resolved from the raw (pre-clean) text.
+ * The single cleaning pipeline shared by `needsYouExplanationEntries` and `extractOrchestratorBrief`:
+ * keep assistant/user text messages, drop system/tool/question rows, empty/cleaned-away text and
+ * `NO_REPLY` placeholders, and resolve the speaker from the raw (pre-clean) text. The optional
+ * `beforeIndex` caps the scan at a positional question anchor. Pure: same input, same output.
  */
-export function needsYouExplanationEntries(
+function collectCleanedExplanationEntries(
   rawEntries: unknown[],
-  limit: number,
-  options: NeedsYouExplanationOptions = {},
-): { entries: NeedsYouExplanationEntry[]; hasMore: boolean } {
-  const beforeIndex =
-    typeof options.beforeIndex === 'number' && Number.isFinite(options.beforeIndex)
-      ? Math.max(0, Math.trunc(options.beforeIndex))
-      : undefined
-  const speakerContext: NeedsYouSpeakerContext = options.speakerContext ?? {
-    botIdForChat: () => null,
-    botNameForId: () => undefined,
-    sourceChatId: '',
-  }
-  const all: NeedsYouExplanationEntry[] = []
+  speakerContext: NeedsYouSpeakerContext,
+  beforeIndex?: number,
+): CleanedExplanation[] {
+  const cleaned: CleanedExplanation[] = []
   const rawList = Array.isArray(rawEntries) ? rawEntries : []
   for (let index = 0; index < rawList.length; index += 1) {
     if (beforeIndex !== undefined && index >= beforeIndex) break
@@ -3524,17 +3525,58 @@ export function needsYouExplanationEntries(
     if (markdown.length === 0) continue
     if (isNoReplyMarkdown(markdown)) continue
     const timestamp = typeof record.timestamp === 'string' ? record.timestamp : undefined
-    all.push({
+    cleaned.push({
       role: effectiveRole,
       markdown,
       ...(timestamp ? { timestamp } : {}),
       speakerKind: speaker.speakerKind,
       ...(speaker.speakerName !== undefined ? { speakerName: speaker.speakerName } : {}),
       ...(speaker.speakerBotId !== undefined ? { speakerBotId: speaker.speakerBotId } : {}),
+      rawIndex: index,
     })
   }
+  return cleaned
+}
+
+/** Project one cleaned entry onto the wire DTO, keeping its stable raw `index`. */
+function toExplanationEntry(entry: CleanedExplanation): NeedsYouExplanationEntry {
+  return {
+    role: entry.role,
+    markdown: entry.markdown,
+    index: entry.rawIndex,
+    ...(entry.timestamp ? { timestamp: entry.timestamp } : {}),
+    speakerKind: entry.speakerKind,
+    ...(entry.speakerName !== undefined ? { speakerName: entry.speakerName } : {}),
+    ...(entry.speakerBotId !== undefined ? { speakerBotId: entry.speakerBotId } : {}),
+  }
+}
+
+/**
+ * Turn `orca agent read` entries into the bounded, cleaned explanation list: assistant and user text
+ * messages survive (system/tool/question rows, empty/cleaned-away text and `NO_REPLY` placeholders
+ * are dropped). The real CLI carries no timestamps at all, so there is deliberately no time
+ * filtering. By default the last `limit` entries in original order are kept; when a positional
+ * question anchor is supplied, only explanations before it are considered. `hasMore` reports whether
+ * earlier entries were cut off. Each kept entry gains a 0-based `index`, `isLatest` (last one) and
+ * `isCore` (the last assistant row), plus speaker metadata resolved from the raw (pre-clean) text.
+ */
+export function needsYouExplanationEntries(
+  rawEntries: unknown[],
+  limit: number,
+  options: NeedsYouExplanationOptions = {},
+): { entries: NeedsYouExplanationEntry[]; hasMore: boolean } {
+  const beforeIndex =
+    typeof options.beforeIndex === 'number' && Number.isFinite(options.beforeIndex)
+      ? Math.max(0, Math.trunc(options.beforeIndex))
+      : undefined
+  const speakerContext: NeedsYouSpeakerContext = options.speakerContext ?? {
+    botIdForChat: () => null,
+    botNameForId: () => undefined,
+    sourceChatId: '',
+  }
+  const all = collectCleanedExplanationEntries(rawEntries, speakerContext, beforeIndex)
   const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.max(1, Math.trunc(limit)) : 6
-  const entries = all.slice(-safeLimit)
+  const entries: NeedsYouExplanationEntry[] = all.slice(-safeLimit).map(toExplanationEntry)
   let lastAssistantIndex = -1
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     if (entries[i]!.role === 'assistant') {
@@ -3548,6 +3590,121 @@ export function needsYouExplanationEntries(
     entry.isCore = i === lastAssistantIndex
   })
   return { entries, hasMore: all.length > safeLimit }
+}
+
+export type OrchestratorBriefOptions = {
+  includeEarlier?: boolean
+  earlierBeforeIndex?: number
+  earlierLimit?: number
+  botName?: string
+  closed?: boolean
+  windowLimited?: boolean
+}
+
+/** A real-owner boundary: a `user` row that is NOT an internal bot / plugin / worker / run mail. */
+const isRealOwnerEntry = (entry: CleanedExplanation): boolean =>
+  entry.role === 'user' &&
+  entry.speakerKind !== 'bot' &&
+  entry.speakerKind !== 'plugin' &&
+  entry.speakerKind !== 'worker' &&
+  entry.speakerKind !== 'run'
+
+/**
+ * Extract the structured "orchestrator brief" from one `agent read` window: the latest assistant
+ * reply burst that answers the real owner, whether the orchestrator is still waiting on the owner,
+ * and an optional paginated slice of earlier dialogue. Pure (same input, same output). Internal
+ * bot/plugin/worker mail (a `user` row whose speaker resolves to bot/plugin/worker/run) never counts
+ * as an owner boundary, so it can neither trigger `waitingForReply` nor cut a reply burst.
+ */
+export function extractOrchestratorBrief(
+  rawEntries: unknown[],
+  speakerContext: NeedsYouSpeakerContext,
+  options: OrchestratorBriefOptions = {},
+): OrchestratorBrief {
+  const cleaned = collectCleanedExplanationEntries(rawEntries, speakerContext)
+  const assistantIn = (list: CleanedExplanation[]): NeedsYouExplanationEntry[] =>
+    list.filter((entry) => entry.role === 'assistant').map(toExplanationEntry)
+  const ownerIndices: number[] = []
+  cleaned.forEach((entry, index) => {
+    if (isRealOwnerEntry(entry)) ownerIndices.push(index)
+  })
+  const lastOwnerIdx = ownerIndices.length > 0 ? ownerIndices[ownerIndices.length - 1]! : -1
+
+  let latestBurst: NeedsYouExplanationEntry[] = []
+  let waitingForReply = false
+  let latestUserMarkdown: string | undefined
+  let earlierPool: CleanedExplanation[] = []
+  let emptyReason: 'no_readable_messages' | undefined
+
+  if (cleaned.length === 0) {
+    emptyReason = 'no_readable_messages'
+  } else if (lastOwnerIdx === -1) {
+    // No real owner in the window: keep the trailing consecutive assistant run and push the rest to
+    // the earlier pool. If the tail is all internal non-owner mail, the burst is empty.
+    let start = cleaned.length
+    while (start > 0 && cleaned[start - 1]!.role === 'assistant') start -= 1
+    latestBurst = assistantIn(cleaned.slice(start))
+    earlierPool = cleaned.slice(0, start)
+    if (latestBurst.length === 0) emptyReason = 'no_readable_messages'
+  } else if (lastOwnerIdx === cleaned.length - 1) {
+    // Waiting: the last message is the real owner's; show the previous round's assistant reply so
+    // the card is never blank.
+    waitingForReply = true
+    latestUserMarkdown = cleaned[lastOwnerIdx]!.markdown
+    const prevOwnerIdx = ownerIndices.length > 1 ? ownerIndices[ownerIndices.length - 2]! : -1
+    latestBurst = assistantIn(cleaned.slice(prevOwnerIdx + 1, lastOwnerIdx))
+    earlierPool = prevOwnerIdx >= 0 ? cleaned.slice(0, prevOwnerIdx + 1) : []
+  } else {
+    // Regular: a real owner message is followed by the bot's reply burst (possibly interleaved with
+    // internal bot/plugin/worker mail, which never breaks the run).
+    latestBurst = assistantIn(cleaned.slice(lastOwnerIdx + 1))
+    earlierPool = cleaned.slice(0, lastOwnerIdx + 1)
+    if (latestBurst.length === 0) {
+      // Extreme edge: only internal non-owner mail after the last real owner, no assistant reply.
+      // Fall back to the previous round's assistant burst rather than showing a blank card.
+      waitingForReply = true
+      latestUserMarkdown = cleaned[lastOwnerIdx]!.markdown
+      const prevOwnerIdx = ownerIndices.length > 1 ? ownerIndices[ownerIndices.length - 2]! : -1
+      latestBurst = assistantIn(cleaned.slice(prevOwnerIdx + 1, lastOwnerIdx))
+      earlierPool = prevOwnerIdx >= 0 ? cleaned.slice(0, prevOwnerIdx + 1) : []
+    }
+  }
+
+  const wantEarlier = options.includeEarlier === true || options.earlierBeforeIndex !== undefined
+  const rawLimit = options.earlierLimit
+  const earlierLimit =
+    typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+      ? Math.min(50, Math.max(1, Math.trunc(rawLimit)))
+      : 10
+  let earlierEntries: NeedsYouExplanationEntry[] | undefined
+  let hasMoreEarlier: boolean
+  if (wantEarlier) {
+    const poolForPage =
+      options.earlierBeforeIndex !== undefined
+        ? earlierPool.filter((entry) => entry.rawIndex < options.earlierBeforeIndex!)
+        : earlierPool
+    earlierEntries = poolForPage.slice(-earlierLimit).map(toExplanationEntry)
+    hasMoreEarlier = poolForPage.length > earlierEntries.length
+  } else {
+    hasMoreEarlier = earlierPool.length > 0
+  }
+
+  return {
+    ...(options.botName ? { botName: options.botName } : {}),
+    latestBurst,
+    waitingForReply,
+    ...(latestUserMarkdown !== undefined ? { latestUserMarkdown } : {}),
+    hasMoreEarlier,
+    ...(earlierEntries !== undefined ? { earlierEntries } : {}),
+    windowLimited: options.windowLimited === true,
+    closed: options.closed === true,
+    ...(emptyReason ? { emptyReason } : {}),
+  }
+}
+
+/** Whether the window contains at least one real-owner boundary (reuses the same cleaner). */
+function hasRealOwnerBoundary(rawEntries: unknown[], speakerContext: NeedsYouSpeakerContext): boolean {
+  return collectCleanedExplanationEntries(rawEntries, speakerContext).some(isRealOwnerEntry)
 }
 
 const MAX_TRANSCRIPT_ENTRY_CHARS = 4000
@@ -12037,6 +12194,27 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
   }
 
+  /**
+   * The desktop `taskflow.sendChatMessage` RPC. Adds the stricter desktop-only 2000-codepoint cap (so
+   * an emoji counts as one), then delegates to the exact mobile send path — reusing its 30s
+   * `clientRequestId` idempotency, `mobileSendLocks` 409, `--now` validation, `closed` 409 and reserved
+   * marker guard, without ever narrowing the mobile route's own 8000 UTF-16 ceiling.
+   */
+  const desktopSendChatMessage = async (input: {
+    chatId: string
+    text: unknown
+    clientRequestId?: unknown
+    now?: unknown
+  }): Promise<unknown> => {
+    if (typeof input.text !== 'string' || input.text.trim().length === 0) {
+      throw new MobileHttpError(400, 'invalid_text', '消息内容不能为空')
+    }
+    if (codePointLength(input.text) > DECISION_TEXT_MAX_LENGTH) {
+      throw new MobileHttpError(400, 'invalid_text', '追问内容过长（最多 2000 字）')
+    }
+    return mobileSendChatMessage(input)
+  }
+
   const mobileGetChatDecision = async (input: { chatId: string }): Promise<unknown> => {
     const { info } = await requireMobileChat(input.chatId)
     const wanted = normalizeSessionId(info.chatId) ?? info.chatId.toLowerCase()
@@ -12349,6 +12527,42 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       }
       itemNumberParam = rawItemNumber
     }
+    // The orchestrator brief is opt-in; a non-boolean from either transport is rejected strictly so a
+    // typo can never silently flip it on.
+    const rawIncludeOrchestratorBrief = (params as { includeOrchestratorBrief?: unknown }).includeOrchestratorBrief
+    if (rawIncludeOrchestratorBrief !== undefined && typeof rawIncludeOrchestratorBrief !== 'boolean') {
+      throw new MobileHttpError(400, 'invalid_include_brief', '包含编排简报参数无效')
+    }
+    const includeOrchestratorBrief = rawIncludeOrchestratorBrief === true
+    const rawIncludeEarlier = (params as { includeEarlier?: unknown }).includeEarlier
+    if (rawIncludeEarlier !== undefined && typeof rawIncludeEarlier !== 'boolean') {
+      throw new MobileHttpError(400, 'invalid_include_earlier', '包含更早对话参数无效')
+    }
+    const includeEarlier = rawIncludeEarlier === true
+    const rawEarlierBeforeIndex = (params as { earlierBeforeIndex?: unknown }).earlierBeforeIndex
+    let earlierBeforeIndex: number | undefined
+    if (rawEarlierBeforeIndex !== undefined && rawEarlierBeforeIndex !== null) {
+      if (
+        typeof rawEarlierBeforeIndex !== 'number' ||
+        !Number.isSafeInteger(rawEarlierBeforeIndex) ||
+        rawEarlierBeforeIndex < 0
+      ) {
+        throw new MobileHttpError(400, 'invalid_before_index', '更早对话游标无效')
+      }
+      earlierBeforeIndex = rawEarlierBeforeIndex
+    }
+    const rawEarlierLimit = (params as { earlierLimit?: unknown }).earlierLimit
+    let earlierLimit: number | undefined
+    if (rawEarlierLimit !== undefined && rawEarlierLimit !== null) {
+      if (
+        typeof rawEarlierLimit !== 'number' ||
+        !Number.isSafeInteger(rawEarlierLimit) ||
+        rawEarlierLimit < 1
+      ) {
+        throw new MobileHttpError(400, 'invalid_limit', '更早对话条数无效')
+      }
+      earlierLimit = Math.min(50, rawEarlierLimit)
+    }
     const { snapshot: visibleSnapshot, info } = await requireMobileChat(chatId)
     const visibleChatId = info.chatId
     const wanted = normalizeSessionId(visibleChatId) ?? visibleChatId.toLowerCase()
@@ -12579,21 +12793,42 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         anchorAmbiguous: false,
       }
     }
-    let fetchLimit = Math.min(100, Math.max(limit * 4, 40))
+    // When the caller asks for the structured orchestrator brief, back the explanation and the brief
+    // with ONE agentRead window: first read 60, then (if the CLI truncates and we still lack a real
+    // owner boundary / reply burst) widen once to the 100 cap. Never a second parallel read.
+    const wantBrief = source === 'orchestrator' && includeOrchestratorBrief
+    const briefOf = (entries: unknown[]): OrchestratorBrief =>
+      extractOrchestratorBrief(entries, speakerContext, {
+        includeEarlier,
+        ...(earlierBeforeIndex !== undefined ? { earlierBeforeIndex } : {}),
+        ...(earlierLimit !== undefined ? { earlierLimit } : {}),
+        ...(botNameForId(botIdForChat(rootChatId)) ? { botName: botNameForId(botIdForChat(rootChatId)) } : {}),
+        closed: info.closed === true,
+        windowLimited: read.limited === true,
+      })
+    let fetchLimit = wantBrief ? 60 : Math.min(100, Math.max(limit * 4, 40))
     let read = await client.agentRead(sourceChatId, fetchLimit)
     if (!read?.ok) {
       throw new MobileHttpError(502, 'agent_read_failed', `读取会话消息失败：${read?.error ?? '未知错误'}`)
     }
     let normalized = normalizedExplanation(read.entries)
-    // Tool/system rows can eat most of the fetched page; if we still lack explanation entries and
-    // the CLI reports more history, widen the read once to the CLI maximum before giving up.
-    if (normalized.entries.length < limit && read.limited === true && fetchLimit < 100) {
+    let brief = wantBrief ? briefOf(read.entries) : undefined
+    // Tool/system rows can eat most of the fetched page; if we still lack explanation entries (or a
+    // readable brief) and the CLI reports more history, widen the read once to the CLI maximum.
+    const briefNeedsWiden =
+      wantBrief && (!hasRealOwnerBoundary(read.entries, speakerContext) || brief!.latestBurst.length === 0)
+    if (
+      read.limited === true &&
+      fetchLimit < 100 &&
+      (normalized.entries.length < limit || briefNeedsWiden)
+    ) {
       fetchLimit = 100
       read = await client.agentRead(sourceChatId, fetchLimit)
       if (!read?.ok) {
         throw new MobileHttpError(502, 'agent_read_failed', `读取会话消息失败：${read?.error ?? '未知错误'}`)
       }
       normalized = normalizedExplanation(read.entries)
+      if (wantBrief) brief = briefOf(read.entries)
     }
     const entries = normalized.entries
     // `hasMore` is truthful only up to the CLI's real readable ceiling: below 100 there can be earlier
@@ -12673,6 +12908,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       ...(decisionIdParam || targetDecision ? { decisionId: decisionIdParam ?? targetDecision?.decisionId } : {}),
       ...(responseItems.length > 0 ? { items: responseItems } : {}),
       storedDecisions: decisionAssignment.unmatched.map((decision) => normalizeStoredDecision(decision)),
+      ...(brief ? { orchestratorBrief: brief } : {}),
       question: {
         text: questionText,
         ...(question && 'gist' in question && typeof question.gist === 'string' && question.gist.length > 0
@@ -13919,6 +14155,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   // On-demand needs-you context: never part of the 15s snapshot; the card pulls it when opened.
   handle('taskflow.getNeedsYouContext', (async (input: NeedsYouContextRequest) =>
     getNeedsYouContextService(input)))
+  // Desktop 追问：same send pipeline as mobile, plus the tighter desktop-only 2000-codepoint cap.
+  handle('taskflow.sendChatMessage', (async (input: {
+    chatId: string
+    text: unknown
+    clientRequestId?: unknown
+    now?: unknown
+  }) => desktopSendChatMessage(input)))
   // needs-you 拍板 submit, sharing the mobile CAS/idempotency semantics.
   handle('taskflow.answerNeedsYou', (async (input: AnswerNeedsYouRequest) => answerNeedsYouDesktop(input)))
   handle('taskflow.answerNeedsYouBatch', (async (input: AnswerNeedsYouBatchRequest) =>

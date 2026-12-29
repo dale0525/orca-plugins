@@ -1408,6 +1408,17 @@ export type NeedsYouContextRequest = {
   source?: 'orchestrator' | 'downstream'
   /** How many explanation entries to return (expand earlier dialogue); the server clamps it. */
   limit?: number
+  /**
+   * Ask for the structured orchestrator brief (latest reply burst + waiting state) in addition to the
+   * flat explanation. Only honored when `source` is `orchestrator` (or omitted). Backward compatible.
+   */
+  includeOrchestratorBrief?: boolean
+  /** Ask for the paginated earlier dialogue (`earlierEntries`). */
+  includeEarlier?: boolean
+  /** Positional cursor: only earlier entries whose raw `index` is strictly below this are paged in. */
+  earlierBeforeIndex?: number
+  /** Page size for `earlierEntries`; clamped to `1..50` server-side. */
+  earlierLimit?: number
 }
 
 /** Who is speaking in the needs-you explanation: a bot, the owner, a plugin, a worker, a run, or unknown. */
@@ -1433,6 +1444,33 @@ export type NeedsYouExplanationEntry = {
   speakerBotId?: string
   isLatest?: boolean
   isCore?: boolean
+}
+
+/**
+ * The structured "orchestrator brief" extracted from one `agent read` window: the latest burst of
+ * assistant replies that answers the owner, whether the orchestrator is still waiting on the owner,
+ * and a paginated slice of the earlier dialogue. Every new field is optional/back-compatible, so old
+ * callers that never request it see no change.
+ */
+export interface OrchestratorBrief {
+  /** Display name of the orchestrator bot (the source chat's bot), when resolvable. */
+  botName?: string
+  /** The latest assistant reply burst (正序 — never only the last sentence). */
+  latestBurst: NeedsYouExplanationEntry[]
+  /** True when the last real-owner message has no assistant reply after it (still awaiting the bot). */
+  waitingForReply: boolean
+  /** The owner's latest message that is still awaiting a reply (only in `waitingForReply` state). */
+  latestUserMarkdown?: string
+  /** Whether more earlier entries exist beyond the returned `earlierEntries` (or the current pool). */
+  hasMoreEarlier: boolean
+  /** Paginated earlier dialogue, returned only when `includeEarlier`/`earlierBeforeIndex` is set. */
+  earlierEntries?: NeedsYouExplanationEntry[]
+  /** True when the CLI reported the read window was truncated (`read.limited === true`). */
+  windowLimited: boolean
+  /** Whether the addressed chat is already closed (read-only history). */
+  closed: boolean
+  /** Set to `no_readable_messages` when the window had no readable owner/assistant exchange. */
+  emptyReason?: 'no_readable_messages'
 }
 
 export type NeedsYouContextResponse = {
@@ -1490,6 +1528,8 @@ export type NeedsYouContextResponse = {
   }
   downstreamChatId?: string
   downstreamBotName?: string
+  /** Structured orchestrator brief (only present when `includeOrchestratorBrief` was requested). */
+  orchestratorBrief?: OrchestratorBrief
   /**
    * Open stored decisions that do NOT match any answerable Item in this chat, so the desktop card can
    * render every independent decision without missing any (mirrors mobile `mobileGetChatDecision`'s
