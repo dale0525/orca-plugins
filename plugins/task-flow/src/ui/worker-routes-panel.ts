@@ -13,6 +13,7 @@ import type {
   ListRouteModelsResult,
   PreviewWorkerRoutesResult,
   RouteAgentView,
+  RouteEffortOption,
   RouteModelView,
   SaveWorkerRoutesResult,
   WorkerRouteListItem,
@@ -26,6 +27,7 @@ import type {
   WorkerRoutesSaveRefusalCode,
   WorkerRoutesValidationIssue,
 } from '../protocol.ts'
+import { validateWorkerRouteWorktree } from '../protocol.ts'
 import { escapeHtml } from './format.ts'
 import { icon } from './icons.ts'
 
@@ -108,11 +110,37 @@ export function ruleHealth(
   extra: { workspaceDiffer?: boolean; model?: string; modelVisible?: boolean } = {},
 ): RuleHealth {
   if (!check) return { tone: 'probing', label: '探测中…' }
-  if (check.valid === false) return { tone: 'missing', label: '确认缺失' }
+  if (check.valid === false) {
+    if (check.warnings?.includes('agent_unconfigured')) return { tone: 'unverified', label: '工具尚未配置' }
+    if (check.warnings?.includes('agent_does_not_accept_model')) return { tone: 'missing', label: '不支持指定模型' }
+    if (check.warnings?.includes('variant_effort_conflict')) return { tone: 'missing', label: '参数冲突' }
+    return { tone: 'missing', label: '确认缺失' }
+  }
   const workspaceDiffer = extra.workspaceDiffer === true && Boolean(extra.model) && extra.modelVisible === false
   if (workspaceDiffer) return { tone: 'workspace', label: '工作区差异' }
-  if (check.verified === false) return { tone: 'unverified', label: '未知未验证' }
+  if (check.verified === false) {
+    if (check.warnings?.includes('model_unverified')) return { tone: 'unverified', label: '自定义模型（未验证）' }
+    if (check.warnings?.includes('agent_unconfigured')) return { tone: 'unverified', label: '工具尚未配置' }
+    return { tone: 'unverified', label: '未知未验证' }
+  }
   return { tone: 'ok', label: '可用' }
+}
+
+/** Non-blocking warning codes that may accompany a saveable unverified (custom-model) check. */
+export const NON_BLOCKING_UNVERIFIED_CODES: readonly WorkerRouteWarningCode[] = [
+  'model_unverified',
+  'agent_chat_only',
+  'agent_requires_worktree',
+]
+
+/** Gentle hints that are saveable/informational and must not use danger-red warning chrome. */
+const GENTLE_WARNING_CODES: readonly WorkerRouteWarningCode[] = [...NON_BLOCKING_UNVERIFIED_CODES, 'effort_omitted']
+
+/** A rule whose only unverified reason is a custom model / tool hint may still be confirmed & saved. */
+export function isNonBlockingUnverifiedCheck(check: WorkerRouteListItem): boolean {
+  if (check.valid !== true || check.verified !== false) return false
+  const warnings = check.warnings ?? []
+  return warnings.length > 0 && warnings.every((code) => NON_BLOCKING_UNVERIFIED_CODES.includes(code))
 }
 
 /** A monotonic guard: `begin()` returns a token, `isCurrent(token)` is false once a newer call began. */
@@ -241,7 +269,7 @@ export function importConfirmBlocker(preview: PreviewWorkerRoutesResult | null, 
   if ((preview.issues?.length ?? 0) > 0) return 'issues'
   const checks = preview.checks ?? []
   if (checks.some((check) => check.valid === false)) return 'missing'
-  if (checks.some((check) => check.verified === false)) return 'unverified'
+  if (checks.some((check) => check.verified === false && !isNonBlockingUnverifiedCheck(check))) return 'unverified'
   return null
 }
 
@@ -273,6 +301,13 @@ const WARNING_TEXT: Record<WorkerRouteWarningCode, string> = {
   corrupt_fallback: '当前配置损坏，已按只读回退展示。',
   unsupported_version: '当前配置为未知高版本，仅只读保护。',
   invalid_profile: '存在无效的 Profile。',
+  model_unverified: '该模型不在当前探测列表中，已按自定义模型保留，尚未验证。',
+  agent_does_not_accept_model: '该工具不支持指定模型，请移除模型参数。',
+  agent_unconfigured: '该工具尚未完成配置，请先在 Orca 中完成配置。',
+  agent_chat_only: '该工具仅在 Chat 模式下接受模型参数。',
+  agent_requires_worktree: '该工具需要现有工作区才能应用模型参数。',
+  variant_effort_conflict: 'OpenCode 模型已包含 #variant，不能再同时设置思考强度（--effort）。',
+  invalid_worktree: '工作区作用域参数不合法，未做任何探测。',
 }
 
 const ISSUE_TEXT: Record<WorkerRoutesIssueCode, string> = {
@@ -285,6 +320,7 @@ const ISSUE_TEXT: Record<WorkerRoutesIssueCode, string> = {
   path: '字段不能是路径。',
   credential: '字段疑似包含凭据。',
   effort_without_model: '思考强度仅在指定模型时有效。',
+  variant_effort_conflict: 'OpenCode 模型已包含 #variant，不能再同时设置思考强度（--effort）。',
   missing_default: '必须恰有一条 default 规则。',
   multiple_default: '必须恰有一条 default 规则。',
   unknown_version: 'schemaVersion 不受支持。',
@@ -328,6 +364,7 @@ export type ImportRow = {
   health: RuleHealth
   model?: string
   previousModel?: string
+  warnings?: WorkerRouteWarningCode[]
 }
 
 /**
@@ -354,6 +391,7 @@ export function buildImportRows(
       // for it; showing「将移除」instead of a permanent probing badge keeps the preview honest.
       health: diffKind === 'removed' ? { tone: 'removed', label: '将移除' } : ruleHealth(check, { model }),
       ...(model ? { model } : {}),
+      ...(check?.warnings?.length ? { warnings: [...check.warnings] } : {}),
       ...(diffKind === 'modified' && current?.profiles[name]?.model
         ? { previousModel: current.profiles[name]!.model }
         : {}),
@@ -425,6 +463,9 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
   let revision = 'absent'
   let source: 'file' | 'virtual-default' = 'virtual-default'
   let warnings: WorkerRouteWarning[] = []
+  let probeWarnings: WorkerRouteWarning[] = []
+  /** Optional workspace selector for model probing (empty string means unscoped). */
+  let worktreeScope = ''
 
   // Local editable state.
   let rules: RuleDraft[] = []
@@ -482,9 +523,23 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
   function modelsFor(agent: string): RouteModelView[] {
     return modelsByAgent.get(agent)?.models ?? []
   }
-  function effortsFor(agent: string, model: string): string[] {
+  function effortOptionsFor(agent: string, model: string): RouteEffortOption[] {
     const view = modelsFor(agent).find((entry) => entry.id === model)
-    return view && view.effortsKnown ? view.efforts.map((option) => option.value) : []
+    return view && view.effortsKnown ? view.efforts : []
+  }
+  function effortsFor(agent: string, model: string): string[] {
+    return effortOptionsFor(agent, model).map((option) => option.value)
+  }
+  function allWarnings(): WorkerRouteWarning[] {
+    const out: WorkerRouteWarning[] = []
+    const seen = new Set<string>()
+    for (const entry of [...warnings, ...probeWarnings]) {
+      const key = `${entry.code}\u0000${entry.message}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(entry)
+    }
+    return out
   }
   function modelVisible(agent: string, model: string): boolean {
     if (model === '') return true
@@ -530,11 +585,13 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
 
   function effortOptionsHtml(rule: RuleDraft): string {
     const parts = [`<option value=""${rule.effort === '' ? ' selected' : ''}>默认</option>`]
-    const efforts = effortsFor(rule.agent, rule.model)
+    const efforts = effortOptionsFor(rule.agent, rule.model)
     let known = false
-    for (const value of efforts) {
+    for (const option of efforts) {
+      const value = option.value
+      const label = option.label && option.label.trim() !== '' ? option.label : value
       if (value === rule.effort) known = true
-      parts.push(`<option value="${escapeHtml(value)}"${value === rule.effort ? ' selected' : ''}>${escapeHtml(value)}</option>`)
+      parts.push(`<option value="${escapeHtml(value)}"${value === rule.effort ? ' selected' : ''}>${escapeHtml(label)}</option>`)
     }
     if (rule.effort !== '' && !known) {
       parts.push(`<option value="${escapeHtml(rule.effort)}" selected>${escapeHtml(rule.effort)}</option>`)
@@ -575,6 +632,9 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
           ${reason ? `<span class="tf-wr-field__hint">${escapeHtml(reason)}</span>` : ''}
         </label>
       </div>
+      ${(healthByRule.get(rule.name)?.warnings ?? []).length > 0
+        ? `<div class="tf-wr-field__hint" data-role="rule-warnings">${(healthByRule.get(rule.name)?.warnings ?? []).map((code) => `<div>${escapeHtml(safeWarningText({ code }))}</div>`).join('')}</div>`
+        : ''}
     </article>`
   }
 
@@ -594,6 +654,10 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
       <div class="tf-wr__toolbar-row tf-wr__toolbar-row--bottom">
         <button class="tf-secondary-btn tf-wr__btn" type="button" data-role="open-import">导入 JSON</button>
         <button class="tf-secondary-btn tf-wr__btn" type="button" data-role="open-export">导出 JSON</button>
+        <label class="tf-wr-field tf-wr__scope" style="display:flex;align-items:center;gap:6px;min-width:0;flex:1 1 140px">
+          <span class="tf-wr-field__label" style="white-space:nowrap">工作区作用域</span>
+          <input class="tf-select" type="text" data-role="worktree-scope" value="${escapeHtml(worktreeScope)}" placeholder="可选，如 current" aria-label="工作区作用域" spellcheck="false" autocomplete="off" style="min-width:0;flex:1 1 auto" />
+        </label>
       </div>
     </div>`
   }
@@ -622,8 +686,9 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
 
   function listHtml(): string {
     const cards = rules.map((rule, index) => ruleCardHtml(rule, index)).join('')
-    const warn = warnings.length
-      ? `<div class="tf-wr__warnings" role="status">${warnings.map((entry) => `<div class="tf-wr__warning">${escapeHtml(safeWarningText(entry))}</div>`).join('')}</div>`
+    const visibleWarnings = allWarnings()
+    const warn = visibleWarnings.length
+      ? `<div class="tf-wr__warnings" role="status">${visibleWarnings.map((entry) => `<div class="tf-wr__warning">${escapeHtml(safeWarningText(entry))}</div>`).join('')}</div>`
       : ''
     return `<div class="tf-wr" data-mode="list">
       ${toolbarHtml()}
@@ -650,6 +715,9 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
             : row.diffKind === 'removed'
               ? '将从配置中移除'
               : row.model ?? ''
+        const rowWarnings = row.warnings ?? []
+        const blockingWarnings = rowWarnings.filter((code) => !GENTLE_WARNING_CODES.includes(code))
+        const gentleWarnings = rowWarnings.filter((code) => GENTLE_WARNING_CODES.includes(code))
         return `<div class="tf-wr-check ${row.diffKind === 'removed' ? 'is-removed' : ''}">
           <div class="tf-wr-check__head">
             <span class="${diffClass}">${diffLabel}</span>
@@ -658,6 +726,8 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
           </div>
           ${modelText ? `<div class="tf-wr-check__model ${row.diffKind === 'removed' ? 'is-struck' : 'tf-mono-sm'}">${escapeHtml(modelText)}</div>` : ''}
           ${row.health.tone === 'missing' ? `<div class="tf-wr-check__block">${icon('warning', 14)}<span>本机未找到目标 Agent 或模型，无法导入</span></div>` : ''}
+          ${blockingWarnings.length > 0 ? `<div class="tf-wr-check__block">${icon('warning', 14)}<span>${escapeHtml(blockingWarnings.map((code) => safeWarningText({ code })).join(' '))}</span></div>` : ''}
+          ${gentleWarnings.length > 0 ? `<div class="tf-wr-field__hint" data-role="import-gentle-warning" style="display:flex;align-items:flex-start;gap:6px;padding:6px 8px;border-radius:var(--tf-r-sm);background:var(--tf-lane);color:var(--tf-text-secondary)">${icon('warning', 14)}<span>${escapeHtml(gentleWarnings.map((code) => safeWarningText({ code })).join(' '))}</span></div>` : ''}
         </div>`
       })
       .join('')
@@ -672,9 +742,15 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
         ? `<span class="tf-wr-health tf-wr-health--ok">JSON 语法有效</span>`
         : ''
     const ruleCount = importPreview ? (importPreview.checks?.length ?? 0) : 0
-    const footerError = blocker && blocker !== 'preview_failed' && importText.trim() !== ''
-      ? `<div class="tf-wr__banner tf-wr__banner--error">${icon('warning', 14)}<span>${escapeHtml(IMPORT_FAILURE_TEXT[blocker])}</span></div>`
-      : ''
+    const issues = importPreview?.issues ?? []
+    const issuesHtml =
+      issues.length > 0
+        ? `<div class="tf-wr__banner tf-wr__banner--error" role="alert" data-role="import-issues">${icon('warning', 14)}<span>${escapeHtml(issues.map((issue) => safeIssueText(issue)).join(' '))}</span></div>`
+        : ''
+    const footerError =
+      blocker && importText.trim() !== '' && (blocker !== 'preview_failed' || importPreview !== null)
+        ? `<div class="tf-wr__banner tf-wr__banner--error" role="alert">${icon('warning', 14)}<span>${escapeHtml(IMPORT_FAILURE_TEXT[blocker])}</span></div>`
+        : ''
     const disabled = blocker !== null || importBusy
     return `<div class="tf-wr" data-mode="import">
       <div class="tf-wr__subhead">
@@ -705,6 +781,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
               </div>`
             : ''
         }
+        ${issuesHtml}
         <div class="tf-wr__checks" data-role="import-checks">${importRowsHtml()}</div>
       </div>
       <div class="tf-wr__foot">
@@ -762,6 +839,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
       revision = got.revision
       source = got.source
       warnings = got.warnings ?? []
+      probeWarnings = []
       rules = toDrafts(storedDocument)
       baselineSignature = signatureOf(rules)
     } catch (failure) {
@@ -778,7 +856,11 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
     modelGuards.set(agent, guard)
     const token = guard.begin()
     try {
-      const res = await request<ListRouteModelsResult>('taskflow.listRouteModels', { agent, ...(refresh ? { refresh: true } : {}) })
+      const res = await request<ListRouteModelsResult>('taskflow.listRouteModels', {
+        agent,
+        ...(worktreeScope ? { worktree: worktreeScope } : {}),
+        ...(refresh ? { refresh: true } : {}),
+      })
       if (disposed || !guard.isCurrent(token) || batch !== probeSeq) return
       modelsByAgent.set(agent, { models: res.models ?? [], probe: res.probe })
     } catch {
@@ -801,10 +883,14 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
       await Promise.all(distinct.map((agent) => loadModels(agent, refresh, batch)))
       if (disposed || batch !== probeSeq) return
       // Per-rule availability (valid/verified) comes from the read-only list RPC.
-      const list = await request<{ routes: WorkerRouteListItem[] }>('taskflow.listWorkerRoutes')
+      const list = await request<{ routes: WorkerRouteListItem[]; warnings?: WorkerRouteWarning[] }>(
+        'taskflow.listWorkerRoutes',
+        worktreeScope ? { worktree: worktreeScope } : undefined,
+      )
       if (disposed || batch !== probeSeq) return
       healthByRule.clear()
       for (const route of list.routes ?? []) healthByRule.set(route.profile, route)
+      probeWarnings = Array.isArray(list.warnings) ? list.warnings : []
     } catch {
       // Closed, value-free failure: leave the badges on their last known state.
     } finally {
@@ -862,6 +948,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
       const preview = await request<PreviewWorkerRoutesResult>('taskflow.previewWorkerRoutes', {
         document: doc,
         expectedRevision: revision,
+        ...(worktreeScope ? { worktree: worktreeScope } : {}),
       })
       if (disposed) return null
       const blocker = importConfirmBlocker(preview)
@@ -880,6 +967,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
         expectedRevision: revision,
         previewRevision: preview.revision,
         previewDigest: preview.digest,
+        ...(worktreeScope ? { worktree: worktreeScope } : {}),
       })
       if (disposed) return result
       const outcome = describeSaveResult(result)
@@ -936,6 +1024,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
       const preview = await request<PreviewWorkerRoutesResult>('taskflow.previewWorkerRoutes', {
         document: parsed.document,
         expectedRevision: revision,
+        ...(worktreeScope ? { worktree: worktreeScope } : {}),
       })
       if (disposed || !previewGuard.isCurrent(token, importText)) return
       importPreview = preview
@@ -971,6 +1060,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
         expectedRevision: confirmedPreview.revision,
         previewRevision: confirmedPreview.revision,
         previewDigest: confirmedPreview.digest,
+        ...(worktreeScope ? { worktree: worktreeScope } : {}),
       })
       if (disposed) return
       // Bind the result to the input snapshot and preview generation captured before the save. If
@@ -1142,6 +1232,32 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
 
   function onChange(event: Event): void {
     const target = event.target as HTMLSelectElement | HTMLInputElement | null
+    if (target?.dataset?.role === 'worktree-scope') {
+      const raw = target.value
+      if (raw === '') {
+        worktreeScope = ''
+        error = null
+        modelsByAgent.clear()
+        healthByRule.clear()
+        probeWarnings = []
+        render()
+        void loadProbe(false)
+        return
+      }
+      if (validateWorkerRouteWorktree(raw) !== null) {
+        error = '工作区作用域不合法：不能为空、不能有首尾空白或控制字符，且不能以 - 开头。'
+        render()
+        return
+      }
+      worktreeScope = raw
+      error = null
+      modelsByAgent.clear()
+      healthByRule.clear()
+      probeWarnings = []
+      render()
+      void loadProbe(false)
+      return
+    }
     const field = target?.dataset?.field
     if (!field) return
     const located = ruleAt(target as HTMLElement)

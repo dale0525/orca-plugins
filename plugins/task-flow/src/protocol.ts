@@ -698,6 +698,8 @@ export type ListAgentClisResult = {
   items: AgentCliItemView[]
   managers: AgentCliManagerView[]
   checkedAt: number
+  /** True for the instant first render from `agent installed` before version probes settle. */
+  partial?: boolean
   activeRun?: AgentCliActiveRunView | null
   message?: string
 }
@@ -716,6 +718,8 @@ export type AgentCliRunResult = {
   version: string | null
   orcaRecognized: boolean
   message: string
+  /** Closed refusal code for backend guards (e.g. Orca-managed entries). */
+  error?: 'orca_managed'
   needsOrcaRestart?: boolean
 }
 
@@ -1715,7 +1719,7 @@ declare module 'orca' {
       output: { ok: boolean; message: string; newChatId?: string | null }
     }
     'taskflow.listAgentClis': {
-      input: { refresh?: boolean } | undefined
+      input: { fast?: boolean; refresh?: boolean } | undefined
       output: ListAgentClisResult
     }
     'taskflow.runAgentCliAction': {
@@ -1755,6 +1759,11 @@ declare module 'orca' {
     'taskflow.listRouteModels': {
       input: ListRouteModelsInput
       output: ListRouteModelsResult
+    }
+    /** Worker 集中路由：逐条本机可用性列表（面板徽标用，只读；可选工作区作用域）。 */
+    'taskflow.listWorkerRoutes': {
+      input: { worktree?: string } | undefined
+      output: WorkerRouteListResult
     }
     /** Worker 集中路由：导入/保存前 dry-run 预检（diff + 逐条本机校验，不写盘）。 */
     'taskflow.previewWorkerRoutes': {
@@ -2248,7 +2257,13 @@ export type RouteAgentView = {
 
 /** 探针来源与新鲜度：失败沿用缓存并标记未验证，绝不据此删规则。 */
 export type WorkerRoutesProbeSource = 'live' | 'cache' | 'none'
-export type WorkerRoutesProbeError = 'timeout' | 'cli_missing' | 'parse_error' | 'unknown'
+export type WorkerRoutesProbeError =
+  | 'timeout'
+  | 'cli_missing'
+  | 'parse_error'
+  | 'unknown'
+  | 'agent_does_not_accept_model'
+  | 'agent_unconfigured'
 export type WorkerRoutesProbeState = {
   source: WorkerRoutesProbeSource
   /** 上次实探失败 / 超时、当前为可能过期的缓存时为 true（前端标「未验证」）。 */
@@ -2267,12 +2282,19 @@ export type WorkerRouteWarningCode =
   | 'default_fallback_local_agent'
   | 'agent_uninstalled'
   | 'model_unavailable'
+  | 'model_unverified'
   | 'effort_omitted'
   | 'probe_stale'
   | 'no_trusted_agent'
   | 'corrupt_fallback'
   | 'unsupported_version'
   | 'invalid_profile'
+  | 'agent_does_not_accept_model'
+  | 'agent_unconfigured'
+  | 'agent_chat_only'
+  | 'agent_requires_worktree'
+  | 'variant_effort_conflict'
+  | 'invalid_worktree'
 export type WorkerRouteWarning = { code: WorkerRouteWarningCode; message: string }
 
 /** 第三级兜底：无有效 default 时用「已确认本机默认 Agent」构造的虚拟结果，绝不落盘。 */
@@ -2296,8 +2318,8 @@ export type WorkerRouteResolveResult = {
   warnings: WorkerRouteWarning[]
 }
 
-/** 一只只读 MCP 工具的输入。 */
-export type WorkerRouteResolveInput = { profile: string }
+/** 一只只读 MCP 工具的输入；`worktree` 为可选工作区选择器（如 current / path:...）。 */
+export type WorkerRouteResolveInput = { profile: string; worktree?: string }
 
 /** 由已解析路由生成扁平 `cliArgs`：`effort` 仅在 `model` 存在时出现；每项都是不可再拆的单一 token。 */
 export function buildWorkerRouteCliArgs(route: { agent: string; model?: string; effort?: string }): string[] {
@@ -2322,6 +2344,8 @@ export type WorkerRouteListItem = {
    * 保存必须拒绝任何 `valid:false` 或 `verified:false` 的规则，避免把未核实内容落盘。
    */
   verified?: boolean
+  /** 规则级降级 / 工具约束告警码；保存可放行仅含非阻断码（如 model_unverified）的未验证规则。 */
+  warnings?: WorkerRouteWarningCode[]
   issues?: WorkerRoutesValidationIssue[]
 }
 
@@ -2344,6 +2368,7 @@ export type WorkerRoutesIssueCode =
   | 'path'
   | 'credential'
   | 'effort_without_model'
+  | 'variant_effort_conflict'
   | 'missing_default'
   | 'multiple_default'
   | 'unknown_version'
@@ -2417,6 +2442,48 @@ export function validateWorkerRouteProfileName(value: unknown): WorkerRouteProfi
   return null
 }
 
+/** 自定义模型标识上限：允许合法 selector / 变体，但拒绝超长垃圾输入。 */
+export const WORKER_ROUTE_MODEL_MAX_LENGTH = 256
+
+/** 工作区选择器上限：与 MCP / 桌面 RPC / CLI 参数统一。 */
+export const WORKER_ROUTE_WORKTREE_MAX_LENGTH = 512
+
+/** 可选 worktree 作用域参数的问题码（封闭，不携带原文）。 */
+export type WorkerRouteWorktreeProblem = 'not_string' | 'empty' | 'edge_whitespace' | 'too_long' | 'control_char' | 'option_disguise'
+
+/**
+ * worktree 作用域参数校验：只允许非空字符串、无首尾空白、无控制字符、不以 - 开头、长度受限。
+ * 合法值原样交给 CLI；返回 null 表示合法。
+ */
+export function validateWorkerRouteWorktree(value: unknown): WorkerRouteWorktreeProblem | null {
+  if (typeof value !== 'string') return 'not_string'
+  if (value.length === 0 || value.trim().length === 0) return 'empty'
+  if (value !== value.trim()) return 'edge_whitespace'
+  if (value.length > WORKER_ROUTE_WORKTREE_MAX_LENGTH) return 'too_long'
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(value)) return 'control_char'
+  if (value.startsWith('-')) return 'option_disguise'
+  return null
+}
+
+/** OpenCode 模型自带 `#variant` 时不能同时传 `--effort`；返回 true 表示冲突。 */
+export function isWorkerRouteVariantEffortConflict(route: {
+  agent: string
+  model?: string
+  effort?: string
+}): boolean {
+  const agent = typeof route.agent === 'string' ? route.agent.trim().toLowerCase() : ''
+  return (
+    (agent === 'opencode' || agent === 'opencode2') &&
+    typeof route.model === 'string' &&
+    route.model.includes('#') &&
+    typeof route.effort === 'string' &&
+    route.effort.length > 0
+  )
+}
+
+export const WORKER_ROUTE_VARIANT_EFFORT_MESSAGE =
+  'OpenCode 模型已包含 #variant，不能再同时设置思考强度（--effort）。'
+
 /** 两只只读 MCP 工具名（冻结字面量，供 tools/list 与测试逐字断言）。 */
 export const WORKER_ROUTES_MCP_TOOL_NAMES = [
   'taskflow_resolve_worker_route',
@@ -2463,7 +2530,7 @@ export type ListRouteModelsResult = {
   probe: WorkerRoutesProbeState
 }
 
-export type PreviewWorkerRoutesInput = { document: unknown; expectedRevision?: WorkerRoutesRevision }
+export type PreviewWorkerRoutesInput = { document: unknown; expectedRevision?: WorkerRoutesRevision; worktree?: string }
 
 export type PreviewWorkerRoutesResult = {
   ok: boolean
@@ -2494,6 +2561,8 @@ export type SaveWorkerRoutesInput = {
   previewRevision?: WorkerRoutesRevision
   /** 预检返回的绑定摘要；提交须与预检内容及 `previewRevision` 完全一致（必填）。 */
   previewDigest?: string
+  /** 可选工作区作用域（仅影响本机可用性核对，不写入正本或摘要）。 */
+  worktree?: string
 }
 
 export type WorkerRoutesRevisionConflict = 'revision_mismatch' | 'unsupported_version' | 'corrupt_current'

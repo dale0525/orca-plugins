@@ -5,14 +5,17 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import {
   DECISION_TEXT_MAX_LENGTH,
   WORKER_ROUTE_PROFILE_NAME_MAX_LENGTH,
+  WORKER_ROUTE_WORKTREE_MAX_LENGTH,
   codePointLength,
   truncateByCodePoints,
   validateWorkerRouteProfileName,
+  validateWorkerRouteWorktree,
   type DecisionOption,
   type RawItemQuestion,
   type ReportKind,
   type WorkerRouteProfileNameProblem,
   type WorkerRouteResolveInput,
+  type WorkerRouteWorktreeProblem,
 } from './protocol.ts'
 
 /** The fixed loopback port advertised by `contributes.mcpServers[].url`. */
@@ -252,6 +255,12 @@ const TOOL_DEFINITIONS = [
           minLength: 1,
           maxLength: WORKER_ROUTE_PROFILE_NAME_MAX_LENGTH,
           description: '语义 profile 名（如 default / review）；未配置时按回退链解析',
+        },
+        worktree: {
+          type: 'string',
+          minLength: 1,
+          maxLength: WORKER_ROUTE_WORKTREE_MAX_LENGTH,
+          description: '可选：工作区选择器（如 current / path:...）；用于按工作区隔离模型能力探测',
         },
       },
     },
@@ -528,16 +537,31 @@ const PROFILE_NAME_ERRORS: Record<WorkerRouteProfileNameProblem, string> = {
   credential: 'profile 疑似凭据',
 }
 
+const WORKTREE_ERRORS: Record<WorkerRouteWorktreeProblem, string> = {
+  not_string: 'worktree 必须是字符串',
+  empty: 'worktree 不能为空',
+  edge_whitespace: 'worktree 不能有首尾空白',
+  too_long: `worktree 超过长度上限 ${WORKER_ROUTE_WORKTREE_MAX_LENGTH}`,
+  control_char: 'worktree 含非法控制字符',
+  option_disguise: 'worktree 不能以 - 开头',
+}
+
 export function validateWorkerRouteResolveInput(raw: unknown): ValidationResult<WorkerRouteResolveInput> {
   if (!isRecord(raw)) return { ok: false, error: '入参必须是 JSON 对象' }
-  const unknown = rejectUnknownKeys(raw, ['profile'])
+  const unknown = rejectUnknownKeys(raw, ['profile', 'worktree'])
   if (unknown) return { ok: false, error: unknown }
   const profile = raw.profile
   if (typeof profile !== 'string') return { ok: false, error: 'profile 必须是字符串' }
   // 不 trim：首尾空白永远无法与文档键精确命中，必须直接拒绕。
   const problem = validateWorkerRouteProfileName(profile)
   if (problem) return { ok: false, error: PROFILE_NAME_ERRORS[problem] }
-  return { ok: true, value: { profile } }
+  let worktree: string | undefined
+  if (raw.worktree !== undefined) {
+    const worktreeProblem = validateWorkerRouteWorktree(raw.worktree)
+    if (worktreeProblem) return { ok: false, error: WORKTREE_ERRORS[worktreeProblem] }
+    worktree = raw.worktree as string
+  }
+  return { ok: true, value: { profile, ...(worktree !== undefined ? { worktree } : {}) } }
 }
 
 /** 列出路由无需任何入参；显式拒绝未知字段，保持 read-only 工具的入参面最小。 */

@@ -3,7 +3,7 @@
 // install/update commands, and a cancellable streaming runner. Nothing here ever runs a shell string,
 // elevates privileges, or edits a shell profile.
 import { execFile as execFileCallback, spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type {
@@ -33,6 +33,8 @@ export type AgentCliCatalogEntry = {
   wingetId?: string
   /** Shown when no package manager is available (display only, never executed). */
   manualCommand: string
+  /** Alternate executable names probed after the primary command (e.g. dsh-tui for dsh). */
+  fallbackCommands?: string[]
   /** Common install locations relative to the user's home, probed after PATH. */
   commonPaths?: string[]
 }
@@ -75,7 +77,7 @@ export const AGENT_CLI_CATALOG: readonly AgentCliCatalogEntry[] = [
     packageName: '@xai-official/grok',
     wingetId: 'xAI.GrokBuild',
     manualCommand: 'npm install -g @xai-official/grok@latest',
-    commonPaths: ['.local/bin/grok'],
+    commonPaths: ['.grok/bin/grok', '.local/bin/grok'],
   },
   {
     id: 'opencode',
@@ -87,6 +89,16 @@ export const AGENT_CLI_CATALOG: readonly AgentCliCatalogEntry[] = [
     brewFormula: 'opencode',
     manualCommand: 'npm install -g opencode-ai',
     commonPaths: ['.opencode/bin/opencode', '.local/bin/opencode'],
+  },
+  {
+    id: 'opencode2',
+    name: 'OpenCode 2',
+    command: 'opencode2',
+    versionArgs: ['--version'],
+    source: 'orca',
+    packageName: '@opencode/cli',
+    manualCommand: 'npm install -g @opencode/cli@latest',
+    commonPaths: ['.opencode/bin/opencode2', '.local/bin/opencode2'],
   },
   {
     id: 'omp',
@@ -197,7 +209,44 @@ export const AGENT_CLI_CATALOG: readonly AgentCliCatalogEntry[] = [
     source: 'orca',
     packageName: '@deepseek-ai/dsh',
     manualCommand: 'npm install -g @deepseek-ai/dsh@latest',
-    commonPaths: ['.local/bin/dsh'],
+    fallbackCommands: ['dsh-tui'],
+    commonPaths: ['.local/bin/dsh', '.dsh/bin/dsh'],
+  },
+  {
+    id: 'zcode',
+    name: 'ZCode',
+    command: 'zcode',
+    versionArgs: ['--version'],
+    source: 'orca',
+    manualCommand: '请通过 ZCode 官方安装指引安装 CLI（zcode）',
+    commonPaths: ['.zcode/bin/zcode', '.local/bin/zcode'],
+  },
+  {
+    id: 'muse',
+    name: 'Muse',
+    command: 'muse',
+    versionArgs: ['--version'],
+    source: 'orca',
+    manualCommand: '请通过 Muse 官方安装指引安装 CLI（muse）',
+    commonPaths: ['.muse/bin/muse', '.local/bin/muse'],
+  },
+  {
+    id: 'minimax-code',
+    name: 'MiniMax Code',
+    command: 'mcode',
+    versionArgs: ['--version'],
+    source: 'orca',
+    manualCommand: '请通过 MiniMax Code 官方安装指引安装 CLI（mcode）',
+    commonPaths: ['.minimax-code/bin/mcode', '.local/bin/mcode'],
+  },
+  {
+    id: 'hermes',
+    name: 'Hermes',
+    command: 'hermes',
+    versionArgs: ['--version'],
+    source: 'orca',
+    manualCommand: 'hermes update',
+    commonPaths: ['.hermes/bin/hermes', '.local/bin/hermes'],
   },
   {
     id: 'pi',
@@ -268,13 +317,54 @@ export function managerFile(manager: PackageManagerId, platform: NodeJS.Platform
   return manager
 }
 
+export type AgentCliCommandOptions = { version?: string | null }
+
+function semverMajor(version: string | null | undefined): number | null {
+  const match = /^v?(\d+)\./.exec(String(version ?? '').trim())
+  return match ? Number(match[1]) : null
+}
+
+/**
+ * Version-aware package name: OpenCode 2.x moved to `@opencode/cli`, while 1.x stays on
+ * `opencode-ai`. Unknown versions keep the catalog default so no unconfirmed name is fabricated.
+ */
+export function resolvePackageName(
+  entry: AgentCliCatalogEntry,
+  version?: string | null,
+): string | undefined {
+  if (entry.id === 'opencode') {
+    const major = semverMajor(version)
+    if (major !== null && major >= 2) return '@opencode/cli'
+    return entry.packageName ?? 'opencode-ai'
+  }
+  return entry.packageName
+}
+
+/** Manual fallback follows the same version-aware package name for OpenCode. */
+export function manualCommandFor(entry: AgentCliCatalogEntry, version?: string | null): string {
+  if (entry.id === 'opencode' && resolvePackageName(entry, version) === '@opencode/cli') {
+    return 'npm install -g @opencode/cli@latest'
+  }
+  return entry.manualCommand
+}
+
+/**
+ * Original-channel / official manual guidance for an installed CLI whose ownership is native or
+ * unknown. Never guesses an npm/pnpm/brew command for an install we do not own.
+ */
+export function officialManualCommand(entry: AgentCliCatalogEntry): string {
+  if (!/^(npm|pnpm|yarn|brew|mise|winget)\b/i.test(entry.manualCommand)) return entry.manualCommand
+  return `请通过 ${entry.name} 官方安装指引或原安装渠道更新（${entry.command}）`
+}
+
 /** Static, whitelist-only argument arrays for one catalog entry + manager + action. */
 export function commandArgsFor(
   entry: AgentCliCatalogEntry,
   manager: PackageManagerId,
   action: 'install' | 'update',
+  options: AgentCliCommandOptions = {},
 ): string[] | null {
-  const pkg = entry.packageName
+  const pkg = resolvePackageName(entry, options.version)
   if (manager === 'npm' && pkg) return ['install', '-g', `${pkg}@latest`]
   if (manager === 'pnpm' && pkg) return ['add', '-g', `${pkg}@latest`]
   if (manager === 'yarn' && pkg) return ['global', 'add', `${pkg}@latest`]
@@ -306,8 +396,9 @@ export function resolveAgentCliCommand(
   manager: PackageManagerId,
   action: 'install' | 'update',
   platform: NodeJS.Platform = process.platform,
+  options: AgentCliCommandOptions = {},
 ): AgentCliCommand | null {
-  const args = commandArgsFor(entry, manager, action)
+  const args = commandArgsFor(entry, manager, action, options)
   if (!args) return null
   const file = managerFile(manager, platform)
   return { manager, file, args, display: `${manager} ${args.join(' ')}` }
@@ -383,6 +474,7 @@ export type AgentCliProbeDeps = {
   platform?: NodeJS.Platform
   home?: string
   exists?: (path: string) => boolean
+  realpath?: (path: string) => string
   now?: () => number
   /** Checked between probes so a cancelled run stops probing promptly. */
   shouldAbort?: () => boolean
@@ -421,21 +513,50 @@ export async function probePackageManagers(deps: AgentCliProbeDeps): Promise<Age
   return managers
 }
 
-/** Probes one CLI's version via PATH first, then the catalog's common install locations. */
+async function resolveBinaryPath(
+  execFile: ExecFileFn,
+  candidateFile: string,
+  isAbsoluteCandidate: boolean,
+  env: Record<string, string | undefined>,
+  platform: NodeJS.Platform,
+  realpath: (path: string) => string,
+): Promise<string | null> {
+  let found: string | null = null
+  if (isAbsoluteCandidate) {
+    found = candidateFile
+  } else {
+    const locator = platform === 'win32' ? 'where' : 'which'
+    const located = await runProbe(execFile, locator, [candidateFile], env)
+    if (located.code === 0) {
+      const first = located.stdout.split(/\r?\n/).map((line) => line.trim()).find(Boolean)
+      if (first) found = first
+    }
+  }
+  if (!found) return null
+  try {
+    return realpath(found)
+  } catch {
+    return found
+  }
+}
+
+/** Probes one CLI's version via PATH first, then fallbacks and catalog common install locations. */
 export async function probeAgentCli(
   entry: AgentCliCatalogEntry,
   deps: AgentCliProbeDeps,
-): Promise<{ installed: boolean; version: string | null }> {
+): Promise<{ installed: boolean; version: string | null; path: string | null }> {
   const platform = deps.platform ?? process.platform
   const home = deps.home?.trim() || deps.env?.HOME?.trim() || deps.env?.USERPROFILE?.trim() || homedir()
   const env = toolchainEnv(deps.env ?? process.env, home, platform)
   const exists = deps.exists ?? ((path: string) => existsSync(path))
-  const candidates: { file: string; args: string[]; check?: boolean }[] = [
-    { file: entry.command, args: entry.versionArgs },
-  ]
-  if (platform === 'win32') {
-    candidates.push({ file: `${entry.command}.cmd`, args: entry.versionArgs })
-    candidates.push({ file: `${entry.command}.exe`, args: entry.versionArgs })
+  const realpath = deps.realpath ?? ((path: string) => realpathSync(path))
+  const candidates: { file: string; args: string[]; check?: boolean }[] = []
+  for (const command of [entry.command, ...(entry.fallbackCommands ?? [])]) {
+    candidates.push({ file: command, args: entry.versionArgs })
+    if (platform === 'win32') {
+      candidates.push({ file: `${command}.cmd`, args: entry.versionArgs })
+      candidates.push({ file: `${command}.exe`, args: entry.versionArgs })
+    }
   }
   for (const relative of entry.commonPaths ?? []) {
     const base = join(home, relative)
@@ -451,22 +572,87 @@ export async function probeAgentCli(
     if (candidate.check && !exists(candidate.file)) continue
     const result = await runProbe(deps.execFile, candidate.file, candidate.args, env)
     if (result.code === 0) {
-      return { installed: true, version: parseVersionText(`${result.stdout}\n${result.stderr}`) }
+      const version = parseVersionText(`${result.stdout}\n${result.stderr}`)
+      const path = await resolveBinaryPath(deps.execFile, candidate.file, candidate.check === true, env, platform, realpath)
+      return { installed: true, version, path }
     }
     // A binary that answers with a non-zero code but printed a version still exists on this host.
     const version = parseVersionText(`${result.stdout}\n${result.stderr}`)
-    if (candidate.check && version) return { installed: true, version }
+    if (candidate.check && version) {
+      const path = await resolveBinaryPath(deps.execFile, candidate.file, true, env, platform, realpath)
+      return { installed: true, version, path }
+    }
   }
-  return { installed: false, version: null }
+  return { installed: false, version: null, path: null }
 }
 
-/** The manager chosen for a CLI: the first detected available manager with a static template. */
+/** Classifies a real binary path into the package manager that owns it (or `native`). */
+export function detectPackageManagerFromPath(
+  binaryPath: string | null | undefined,
+  platform: NodeJS.Platform = process.platform,
+): PackageManagerId | 'native' | null {
+  if (!binaryPath) return null
+  const normalized = (platform === 'win32' ? binaryPath.replace(/\\/g, '/') : binaryPath).toLowerCase()
+  // Package-owner directories win over the manager prefix: e.g. Homebrew's global npm packages live
+  // under /opt/homebrew/lib/node_modules and are npm-owned, not brew-owned.
+  if (
+    normalized.includes('/.pnpm/') ||
+    normalized.includes('/pnpm/') ||
+    normalized.includes('library/pnpm/') ||
+    normalized.includes('appdata/local/pnpm/')
+  ) {
+    return 'pnpm'
+  }
+  if (normalized.includes('/.yarn/') || normalized.includes('/yarn/global/') || normalized.includes('/yarn/bin/')) {
+    return 'yarn'
+  }
+  if (
+    normalized.includes('/node_modules/') ||
+    normalized.includes('/.npm-global/') ||
+    normalized.includes('/npm-global/') ||
+    normalized.includes('appdata/roaming/npm/')
+  ) {
+    return 'npm'
+  }
+  if (normalized.includes('/mise/') || normalized.includes('/.local/share/mise/')) return 'mise'
+  if (normalized.includes('/microsoft/winget/')) return 'winget'
+  if (
+    normalized.includes('/cellar/') ||
+    normalized.includes('/homebrew/') ||
+    normalized.includes('/linuxbrew/') ||
+    normalized.includes('/opt/homebrew/') ||
+    normalized.includes('/usr/local/opt/')
+  ) {
+    return 'brew'
+  }
+  if (normalized.startsWith('/') || /^[a-z]:\//.test(normalized)) return 'native'
+  return null
+}
+
+/**
+ * The manager chosen for a CLI: when a real binary path is known, only the manager owning that
+ * install may update it (npm must never shadow a Homebrew/native install). Without a path, fall
+ * back to the first available manager with a static template.
+ */
 export function selectPackageManager(
   entry: AgentCliCatalogEntry,
   managers: readonly AgentCliManagerView[],
   platform: NodeJS.Platform = process.platform,
+  binaryPathOrOptions?: string | null | { binaryPath?: string | null },
 ): PackageManagerId | null {
+  const binaryPath =
+    typeof binaryPathOrOptions === 'string'
+      ? binaryPathOrOptions
+      : binaryPathOrOptions && typeof binaryPathOrOptions === 'object'
+        ? binaryPathOrOptions.binaryPath ?? null
+        : null
+  const detected = detectPackageManagerFromPath(binaryPath, platform)
   const available = new Set(managers.filter((manager) => manager.available).map((manager) => manager.id))
+  if (detected === 'native') return null
+  if (detected) {
+    if (!available.has(detected)) return null
+    return commandArgsFor(entry, detected, 'install') || commandArgsFor(entry, detected, 'update') ? detected : null
+  }
   for (const manager of managerOrderFor(platform)) {
     if (!available.has(manager)) continue
     if (commandArgsFor(entry, manager, 'install') || commandArgsFor(entry, manager, 'update')) return manager
@@ -636,17 +822,20 @@ export type AgentCliManagerDeps = AgentCliProbeDeps & {
   runTimeoutMs?: number
   /** Grace period between SIGTERM and SIGKILL (default 3 seconds). */
   killGraceMs?: number
+  /** TTL for the full list (managers + versions) so repeated tab switches do not rescan (default 60s). */
+  probeTtlMs?: number
 }
 
 export type AgentCliListResult = {
   items: AgentCliItemView[]
   managers: AgentCliManagerView[]
   checkedAt: number
+  partial?: boolean
   activeRun: AgentCliActiveRunView | null
 }
 
 export type AgentCliManager = {
-  list(): Promise<AgentCliListResult>
+  list(input?: { fast?: boolean; refresh?: boolean }): Promise<AgentCliListResult>
   run(input: {
     cliId: string
     action?: 'install' | 'update'
@@ -701,6 +890,13 @@ export function createAgentCliManager(deps: AgentCliManagerDeps): AgentCliManage
   const active = new Map<string, ActiveRun>()
   let seq = 0
   const killGraceMs = deps.killGraceMs ?? KILL_GRACE_MS
+  const probeTtlMs = deps.probeTtlMs ?? 60_000
+  let cachedList: { at: number; items: AgentCliItemView[]; managers: AgentCliManagerView[] } | null = null
+  // Monotonic generation: refresh/install/uninstall advance it so a probe started earlier can never
+  // overwrite newer cache/state. In-flight requests of the same kind+generation are shared.
+  let generation = 0
+  let inflightFull: { generation: number; promise: Promise<AgentCliListResult> } | null = null
+  let inflightFast: { generation: number; promise: Promise<AgentCliListResult> } | null = null
 
   const activeRunView = (): AgentCliActiveRunView | null => {
     const record = active.values().next().value as ActiveRun | undefined
@@ -722,45 +918,168 @@ export function createAgentCliManager(deps: AgentCliManagerDeps): AgentCliManage
     }
   }
 
-  const list = async (): Promise<AgentCliListResult> => {
-    const managers = await probePackageManagers(deps)
-    const recognized = orcaRecognizedSet(await listOrcaInstalled())
-    const items: AgentCliItemView[] = []
-    // Probe versions with a small bounded pool so the drawer opens fast even with 16 CLIs.
-    const probePool = 4
-    let next = 0
-    const probed: { installed: boolean; version: string | null }[] = new Array(AGENT_CLI_CATALOG.length)
-    await Promise.all(
-      Array.from({ length: Math.min(probePool, AGENT_CLI_CATALOG.length) }, async () => {
-        while (next < AGENT_CLI_CATALOG.length) {
-          const index = next++
-          probed[index] = await probeAgentCli(AGENT_CLI_CATALOG[index]!, deps)
-        }
-      }),
-    )
-    for (let index = 0; index < AGENT_CLI_CATALOG.length; index += 1) {
-      const entry = AGENT_CLI_CATALOG[index]!
-      const orcaRecognized = isRecognized(entry, recognized)
-      const probe = probed[index] ?? { installed: false, version: null }
-      const installed = orcaRecognized || probe.installed
-      const action: 'install' | 'update' = installed ? 'update' : 'install'
-      const manager = selectPackageManager(entry, managers, platform)
-      const commandPlan = manager ? resolveAgentCliCommand(entry, manager, action, platform) : null
-      items.push({
-        id: entry.id,
-        name: entry.name,
-        command: entry.command,
-        source: entry.source,
-        installed,
-        version: probe.version,
-        orcaRecognized,
-        action,
-        manager,
-        commandPlan,
-        manualCommand: entry.manualCommand,
-      })
+  const cloneItems = (items: readonly AgentCliItemView[]): AgentCliItemView[] =>
+    items.map((item) => ({
+      ...item,
+      ...(item.commandPlan
+        ? { commandPlan: { ...item.commandPlan, args: [...item.commandPlan.args] } }
+        : {}),
+    }))
+
+  const cachedResult = (): AgentCliListResult => {
+    const cache = cachedList!
+    return {
+      items: cloneItems(cache.items),
+      managers: cache.managers.map((manager) => ({ ...manager })),
+      checkedAt: cache.at,
+      activeRun: activeRunView(),
     }
-    return { items, managers, checkedAt: now(), activeRun: activeRunView() }
+  }
+
+  const list = async (input?: { fast?: boolean; refresh?: boolean }): Promise<AgentCliListResult> => {
+    const refresh = input?.refresh === true
+    const fast = input?.fast === true
+    if (refresh) {
+      generation += 1
+      cachedList = null
+      inflightFull = null
+      inflightFast = null
+    } else if (cachedList && now() - cachedList.at < probeTtlMs) {
+      return cachedResult()
+    }
+    if (fast) {
+      if (!refresh && inflightFast && inflightFast.generation === generation) {
+        return inflightFast.promise
+      }
+      const startedGeneration = generation
+      const promise = (async (): Promise<AgentCliListResult> => {
+        const recognized = orcaRecognizedSet(await listOrcaInstalled())
+        if (startedGeneration !== generation) {
+          if (inflightFull && inflightFull.generation === generation) return inflightFull.promise
+          if (inflightFast && inflightFast.generation === generation) {
+            return inflightFast.promise
+          }
+          if (cachedList) return cachedResult()
+          return list({ fast: true })
+        }
+        const items = AGENT_CLI_CATALOG.map((entry): AgentCliItemView => {
+          const orcaRecognized = isRecognized(entry, recognized)
+          const installed = orcaRecognized
+          return {
+            id: entry.id,
+            name: entry.name,
+            command: entry.command,
+            source: entry.source,
+            installed,
+            version: null,
+            orcaRecognized,
+            action: installed ? 'update' : 'install',
+            manager: null,
+            commandPlan: null,
+            // Fast render has no resolved binary path yet: never guess npm for unknown ownership.
+            manualCommand: officialManualCommand(entry),
+          }
+        })
+        return { items, managers: [], checkedAt: now(), partial: true, activeRun: activeRunView() }
+      })()
+      inflightFast = { generation: startedGeneration, promise }
+      void promise
+        .finally(() => {
+          if (inflightFast?.promise === promise) inflightFast = null
+        })
+        .catch(() => {})
+      return promise
+    }
+    if (inflightFull && inflightFull.generation === generation) {
+      return inflightFull.promise
+    }
+    const startedGeneration = generation
+    const promise = (async (): Promise<AgentCliListResult> => {
+      const managers = await probePackageManagers(deps)
+      const recognized = orcaRecognizedSet(await listOrcaInstalled())
+      const items: AgentCliItemView[] = []
+      // Probe versions with a small bounded pool so the drawer opens fast even with 21 CLIs.
+      const probePool = 4
+      let next = 0
+      const probed: { installed: boolean; version: string | null; path: string | null }[] = new Array(
+        AGENT_CLI_CATALOG.length,
+      )
+      await Promise.all(
+        Array.from({ length: Math.min(probePool, AGENT_CLI_CATALOG.length) }, async () => {
+          while (next < AGENT_CLI_CATALOG.length) {
+            const index = next++
+            probed[index] = await probeAgentCli(AGENT_CLI_CATALOG[index]!, deps)
+          }
+        }),
+      )
+      if (startedGeneration !== generation) {
+        // A newer refresh/install/uninstall superseded this probe: discard it before touching cache
+        // or returning it to a caller (prefer the newer in-flight/cached answer when available).
+        if (inflightFull && inflightFull.generation === generation) {
+          return inflightFull.promise
+        }
+        if (cachedList) return cachedResult()
+        return list({})
+      }
+      for (let index = 0; index < AGENT_CLI_CATALOG.length; index += 1) {
+        const entry = AGENT_CLI_CATALOG[index]!
+        const orcaRecognized = isRecognized(entry, recognized)
+        const probe = probed[index] ?? { installed: false, version: null, path: null }
+        const installed = orcaRecognized || probe.installed
+        const action: 'install' | 'update' = installed ? 'update' : 'install'
+        const detected = detectPackageManagerFromPath(probe.path, platform)
+        // An installed CLI whose binary path could not be resolved has unknown ownership; never
+        // fall back to a guessed package manager (only missing entries may use the install fallback).
+        const manager =
+          installed && !probe.path
+            ? null
+            : selectPackageManager(entry, managers, platform, { binaryPath: probe.path })
+        const commandPlan = manager
+          ? resolveAgentCliCommand(entry, manager, action, platform, { version: probe.version })
+          : null
+        let manualCommand: string
+        if (manager && commandPlan) {
+          manualCommand = commandPlan.display
+        } else if (detected && detected !== 'native') {
+          const detectedPlan = resolveAgentCliCommand(entry, detected, action, platform, { version: probe.version })
+          manualCommand = detectedPlan ? detectedPlan.display : officialManualCommand(entry)
+        } else if (installed) {
+          manualCommand = officialManualCommand(entry)
+        } else {
+          manualCommand = manualCommandFor(entry, probe.version)
+        }
+        items.push({
+          id: entry.id,
+          name: entry.name,
+          command: entry.command,
+          source: entry.source,
+          installed,
+          version: probe.version,
+          orcaRecognized,
+          action,
+          manager,
+          commandPlan,
+          manualCommand,
+        })
+      }
+      if (startedGeneration !== generation) {
+        if (inflightFull && inflightFull.generation === generation) {
+          return inflightFull.promise
+        }
+        if (cachedList) return cachedResult()
+        return list({})
+      }
+      const checkedAt = now()
+      cachedList = { at: checkedAt, items: cloneItems(items), managers: managers.map((manager) => ({ ...manager })) }
+      return { items, managers, checkedAt, activeRun: activeRunView() }
+    })()
+    inflightFull = { generation: startedGeneration, promise }
+    void promise
+      .finally(() => {
+        if (inflightFull?.promise === promise) inflightFull = null
+      })
+      .catch(() => {})
+    return promise
   }
 
   const run = async (input: {
@@ -781,6 +1100,14 @@ export function createAgentCliManager(deps: AgentCliManagerDeps): AgentCliManage
       installed: false,
       version: null as string | null,
       orcaRecognized: false,
+    }
+    if (entry?.source === 'orca') {
+      return {
+        ...base,
+        ok: false,
+        error: 'orca_managed',
+        message: '该工具由 Orca 托管并自动更新，禁止通过 Task Flow 执行安装或更新操作',
+      }
     }
     // Single-active lock, taken synchronously before any await: a second click (or a remounted
     // panel) is refused even while the first run is still probing package managers.
@@ -874,11 +1201,39 @@ export function createAgentCliManager(deps: AgentCliManagerDeps): AgentCliManage
         message,
       }
     }
+    // Any run invalidates older probes immediately, and again on completion (a list started during
+    // the run must not repopulate the cache with pre-install state).
+    generation += 1
+    cachedList = null
+    inflightFull = null
+    inflightFast = null
     try {
       const managers = await probePackageManagers({ ...deps, shouldAbort: () => record.cancelled })
       if (record.cancelled) return cancelledResult()
-      const manager = selectPackageManager(entry, managers, platform)
-      command = manager ? resolveAgentCliCommand(entry, manager, action, platform) : null
+      const currentProbe = await probeAgentCli(entry, deps)
+      if (record.cancelled) return cancelledResult()
+      // Same Orca-installed source as list(): an Orca-recognized tool whose version/path probe
+      // failed is installed, so run() must not fall back to a guessed package manager.
+      const recognizedBeforeRun = orcaRecognizedSet(await listOrcaInstalled())
+      if (record.cancelled) return cancelledResult()
+      const orcaRecognizedBeforeRun = isRecognized(entry, recognizedBeforeRun)
+      const installedBeforeRun = orcaRecognizedBeforeRun || currentProbe.installed
+      const manager = installedBeforeRun
+        ? currentProbe.path
+          ? selectPackageManager(entry, managers, platform, { binaryPath: currentProbe.path })
+          : null
+        : selectPackageManager(entry, managers, platform, { binaryPath: null })
+      command = manager
+        ? resolveAgentCliCommand(entry, manager, action, platform, { version: currentProbe.version })
+        : null
+      if (installedBeforeRun && (!currentProbe.path || !manager || !command)) {
+        return {
+          ...base,
+          ok: false,
+          command: null,
+          message: `已检测到 ${entry.name} 已安装，但无法确认真实路径、安装归属或受信任的执行计划，已拒绝自动执行；请使用原安装渠道或官方手动指引：${officialManualCommand(entry)}`,
+        }
+      }
       if (!manager || !command) {
         return {
           ...base,
@@ -1000,6 +1355,10 @@ export function createAgentCliManager(deps: AgentCliManagerDeps): AgentCliManage
       emit('done', { tail: [...tail], exitCode: 0, message })
       return { ...resultBase, ok: true, message }
     } finally {
+      generation += 1
+      cachedList = null
+      inflightFull = null
+      inflightFast = null
       clearTimers()
       if (record.process && !settled) {
         try {

@@ -157,3 +157,33 @@ test('gateway forwards route calls and invalidates health after manual refresh',
   assert.deepEqual(modelInputs, [{ agent: 'codex', worktree: '/repo', refresh: true }])
   assert.equal(invalidations, 2, 'each manual refresh invalidates cached health after probing')
 })
+
+
+test('gateway forwards optional worktree scope and rejects malformed selectors', async () => {
+  const resolvedInputs: unknown[] = []
+  const listedCtxs: unknown[] = []
+  const fake = runtime({
+    async resolveWorkerRoute(input) {
+      resolvedInputs.push(input)
+      return { ok: true, profile: input.profile, resolvedFrom: 'default', cliArgs: [], warnings: [] }
+    },
+    async listWorkerRoutes(ctx) {
+      listedCtxs.push(ctx)
+      return { ok: true, routes: [], revision: 'r1', warnings: [] }
+    },
+  })
+  const gateway = createWorkerRoutesGateway({ load: async () => fake })
+  assert.equal((await gateway.resolveWorkerRoute({ profile: 'default', worktree: 'current' })).ok, true)
+  assert.deepEqual(resolvedInputs, [{ profile: 'default', worktree: 'current' }])
+  assert.equal((await gateway.listWorkerRoutes({ worktree: 'path:/repo/wt' })).ok, true)
+  assert.deepEqual(listedCtxs, [{ worktree: 'path:/repo/wt' }])
+
+  const invalid = await gateway.resolveWorkerRoute({ profile: 'default', worktree: '--flag' })
+  assert.equal(invalid.ok, false)
+  assert.equal(invalid.warnings[0]?.code, 'invalid_worktree')
+  const invalidList = await gateway.listWorkerRoutes({ worktree: 'a\nb' })
+  assert.equal(invalidList.ok, false)
+  assert.equal(invalidList.warnings[0]?.code, 'invalid_worktree')
+  const invalidModels = await gateway.listRouteModels({ agent: 'codex', worktree: ' current' })
+  assert.equal(invalidModels.ok, false)
+})

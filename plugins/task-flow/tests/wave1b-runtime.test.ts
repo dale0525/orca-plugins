@@ -229,6 +229,13 @@ function fakeAgentExec(target: FakeState): ExecFileFn {
     target.agentCalls.push({ file, args: [...args] })
     if (args[0] === '--version' && file === 'npm') return { stdout: '11.0.0\n', stderr: '', code: 0 }
     if (args[0] === '--version' && file === 'pi') return { stdout: '1.8.0\n', stderr: '', code: 0 }
+    if (file === 'which' && args[0] === 'pi') {
+      return {
+        stdout: '/home/tester/.local/lib/node_modules/@earendil-works/pi-coding-agent/bin/pi\n',
+        stderr: '',
+        code: 0,
+      }
+    }
     return { stdout: '', stderr: 'spawn ENOENT', code: 1 }
   }
 }
@@ -349,17 +356,29 @@ test('Agent CLI RPCs list, run with streaming progress, cancel, and reject unkno
     assert.equal(unknown.ok, false)
     assert.equal(target.spawns.length, 0)
 
-    // A successful install streams output via taskflow.agentCliProgress.
+    // Managed CLIs are write-protected at the backend for both update and install bypasses.
+    for (const action of ['update', 'install'] as const) {
+      const refused = (await worker.request('taskflow.runAgentCliAction', {
+        cliId: 'opencode',
+        action,
+      })) as AgentCliRunResult
+      assert.equal(refused.ok, false)
+      assert.equal(refused.error, 'orca_managed')
+      assert.match(refused.message, /托管|自动更新/)
+      assert.equal(target.spawns.length, 0)
+    }
+
+    // A successful external install streams output via taskflow.agentCliProgress.
     target.spawnBehavior = 'success'
     const run = (await worker.request('taskflow.runAgentCliAction', {
-      cliId: 'opencode',
+      cliId: 'pi',
       action: 'install',
     })) as AgentCliRunResult
     assert.equal(run.ok, true)
     assert.equal(run.exitCode, 0)
     assert.equal(target.spawns.length, 1)
     assert.equal(target.spawns[0]?.file, 'npm')
-    assert.deepEqual(target.spawns[0]?.args, ['install', '-g', 'opencode-ai@latest'])
+    assert.deepEqual(target.spawns[0]?.args, ['install', '-g', '@earendil-works/pi-coding-agent@latest'])
     const progress = worker.posts.filter((post) => post.event === 'taskflow.agentCliProgress')
     assert.ok(progress.length >= 2, 'progress events were posted while running')
     assert.ok(run.tail.some((line) => line.includes('added 1 package')))
@@ -367,7 +386,7 @@ test('Agent CLI RPCs list, run with streaming progress, cancel, and reject unkno
     // Failure keeps the exit code + log tail.
     target.spawnBehavior = 'fail'
     const failed = (await worker.request('taskflow.runAgentCliAction', {
-      cliId: 'opencode',
+      cliId: 'pi',
       action: 'install',
     })) as AgentCliRunResult
     assert.equal(failed.ok, false)
@@ -378,12 +397,12 @@ test('Agent CLI RPCs list, run with streaming progress, cancel, and reject unkno
     // Cancel aborts a hanging run.
     target.spawnBehavior = 'hang'
     const pending = worker.request('taskflow.runAgentCliAction', {
-      cliId: 'opencode',
+      cliId: 'pi',
       action: 'install',
     }) as Promise<AgentCliRunResult>
     await delay(40)
     const hangProc = target.spawns.at(-1)!
-    const cancelled = await worker.request('taskflow.cancelAgentCliAction', { cliId: 'opencode' })
+    const cancelled = await worker.request('taskflow.cancelAgentCliAction', { cliId: 'pi' })
     assert.equal(cancelled.ok, true)
     const result = await pending
     assert.equal(result.cancelled, true)
@@ -401,21 +420,21 @@ test('Agent CLI RPCs expose activeRun, refuse a duplicate run and clear after ca
   try {
     await settle(worker)
     const pending = worker.request('taskflow.runAgentCliAction', {
-      cliId: 'opencode',
+      cliId: 'pi',
       action: 'install',
     }) as Promise<AgentCliRunResult>
     await delay(50)
     const listed = (await worker.request('taskflow.listAgentClis', {})) as ListAgentClisResult
-    assert.equal(listed.activeRun?.cliId, 'opencode')
-    assert.match(listed.activeRun?.commandDisplay ?? '', /npm install -g opencode-ai@latest/)
+    assert.equal(listed.activeRun?.cliId, 'pi')
+    assert.match(listed.activeRun?.commandDisplay ?? '', /npm install -g @earendil-works\/pi-coding-agent@latest/)
     const duplicate = (await worker.request('taskflow.runAgentCliAction', {
-      cliId: 'codex',
+      cliId: 'pi',
       action: 'install',
     })) as AgentCliRunResult
     assert.equal(duplicate.ok, false)
     assert.match(duplicate.message, /已有 Agent CLI 安装任务正在执行/)
     assert.equal(target.spawns.length, 1)
-    const cancelled = await worker.request('taskflow.cancelAgentCliAction', { cliId: 'opencode' })
+    const cancelled = await worker.request('taskflow.cancelAgentCliAction', { cliId: 'pi' })
     assert.equal(cancelled.ok, true)
     const result = await pending
     assert.equal(result.cancelled, true)

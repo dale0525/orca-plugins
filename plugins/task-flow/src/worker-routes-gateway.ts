@@ -2,6 +2,7 @@
 // 回调与手机三字段摘要共用，并保证探针/读取异常不阻塞看板、手机只见三字段。
 import {
   WORKER_ROUTES_REVISION_ABSENT,
+  validateWorkerRouteWorktree,
   type GetWorkerRoutesResult,
   type ListRouteAgentsResult,
   type ListRouteModelsInput,
@@ -70,6 +71,10 @@ export const EMPTY_WORKER_ROUTE_HEALTH: WorkerRouteHealth = { ruleCount: 0, stat
 const WORKER_ROUTE_UNAVAILABLE_WARNING: WorkerRouteWarning = {
   code: 'no_trusted_agent',
   message: 'Worker 路由服务暂不可用',
+}
+const INVALID_WORKTREE_WARNING: WorkerRouteWarning = {
+  code: 'invalid_worktree',
+  message: '工作区作用域参数不合法，未做任何探测。',
 }
 const EMPTY_PROBE_STATE: WorkerRoutesProbeState = { source: 'none', stale: true, error: 'unknown' }
 
@@ -150,6 +155,15 @@ export function createWorkerRoutesGateway(deps: {
     reset,
     invalidateHealth,
     async resolveWorkerRoute(input) {
+      if (input?.worktree !== undefined && validateWorkerRouteWorktree(input.worktree) !== null) {
+        return {
+          ok: false,
+          profile: input?.profile ?? '',
+          resolvedFrom: '',
+          cliArgs: [],
+          warnings: [INVALID_WORKTREE_WARNING],
+        }
+      }
       const runtime = await ready()
       if (!runtime) {
         return {
@@ -160,9 +174,20 @@ export function createWorkerRoutesGateway(deps: {
           warnings: [WORKER_ROUTE_UNAVAILABLE_WARNING],
         }
       }
-      return runtime.service.resolveWorkerRoute({ profile: input.profile })
+      return runtime.service.resolveWorkerRoute({
+        profile: input.profile,
+        ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
+      })
     },
     async listWorkerRoutes(ctx) {
+      if (ctx?.worktree !== undefined && validateWorkerRouteWorktree(ctx.worktree) !== null) {
+        return {
+          ok: false,
+          routes: [],
+          revision: WORKER_ROUTES_REVISION_ABSENT,
+          warnings: [INVALID_WORKTREE_WARNING],
+        }
+      }
       const runtime = await ready()
       if (!runtime) {
         return { ok: false, routes: [], revision: WORKER_ROUTES_REVISION_ABSENT, warnings: [WORKER_ROUTE_UNAVAILABLE_WARNING] }
@@ -191,6 +216,9 @@ export function createWorkerRoutesGateway(deps: {
       return { ok: true, agents: Array.isArray(result.agents) ? result.agents : [], probe: result.probe }
     },
     async listRouteModels(input) {
+      if (input.worktree !== undefined && validateWorkerRouteWorktree(input.worktree) !== null) {
+        return { ok: false, agent: input.agent, models: [], probe: EMPTY_PROBE_STATE }
+      }
       const runtime = await ready()
       if (!runtime) return { ok: false, agent: input.agent, models: [], probe: EMPTY_PROBE_STATE }
       const result = await runtime.probe.listAgentModels({

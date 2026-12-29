@@ -61,9 +61,14 @@ export function agentCliStatus(item: AgentCliItemView): { label: string; tone: '
   return { label: '未安装', tone: 'idle' }
 }
 
-/** Whether a row can offer an install/update action (a static manager plan exists). */
+/** Orca-managed CLIs are updated by Orca itself; the panel must not double-write via a package manager. */
+export function isOrcaManagedAgentCli(item: AgentCliItemView): boolean {
+  return item.source === 'orca'
+}
+
+/** Whether a row can offer an install/update action (external CLI with a static manager plan). */
 export function canRunAgentCli(item: AgentCliItemView): boolean {
-  return item.commandPlan !== null
+  return !isOrcaManagedAgentCli(item) && item.commandPlan !== null
 }
 
 function tailHtml(tail: readonly string[], role = 'cli-log'): string {
@@ -120,7 +125,7 @@ export function mountAgentCliPanel(container: HTMLElement): AgentCliPanel {
     const confirming = state.confirmCliId === item.id
     const sourceBadge =
       item.source === 'orca'
-        ? `<span class="tf-cli-source tf-cli-source--orca">Orca 托管</span>`
+        ? `<span class="tf-cli-source tf-cli-source--orca">Orca 托管，自动更新</span>`
         : `<span class="tf-cli-source tf-cli-source--external">外部工具链</span>`
     const dotClass = running
       ? 'tf-dot--working'
@@ -130,9 +135,20 @@ export function mountAgentCliPanel(container: HTMLElement): AgentCliPanel {
           ? 'tf-dot--success'
           : 'tf-dot--idle'
     const actionLabel = item.action === 'update' ? '检查更新' : '安装'
+    const managed = isOrcaManagedAgentCli(item)
     const canRun = canRunAgentCli(item)
     const busy = state.running !== null
-    const actionButton = `<button class="tf-cli-action" type="button" data-role="cli-action" data-cli-id="${escapeHtml(item.id)}"${!canRun || busy || running ? ' disabled' : ''} title="${canRun ? (item.action === 'update' ? '检查并更新到最新版本' : '安装该 Agent CLI') : '未检测到可用包管理器，请手动安装'}">${escapeHtml(actionLabel)}</button>`
+    const rawManual = item.commandPlan?.display ?? item.manualCommand
+    const manualCommandText =
+      !item.commandPlan && item.installed && /^(npm|pnpm|yarn|brew|mise|winget)\b/i.test(rawManual)
+        ? `请通过 ${item.name} 官方安装指引或原安装渠道更新（${item.command}）`
+        : rawManual
+    const unavailableTitle = item.installed
+      ? '由原安装渠道 / 官方方式维护，请使用手动指引'
+      : '未检测到可用包管理器，请手动安装'
+    const actionButton = managed
+      ? ''
+      : `<button class="tf-cli-action" type="button" data-role="cli-action" data-cli-id="${escapeHtml(item.id)}"${!canRun || busy || running ? ' disabled' : ''} title="${canRun ? (item.action === 'update' ? '检查并更新到最新版本' : '安装该 Agent CLI') : unavailableTitle}">${escapeHtml(actionLabel)}</button>`
     let body = ''
     if (running) {
       body = `<div class="tf-cli-expand">
@@ -163,9 +179,13 @@ export function mountAgentCliPanel(container: HTMLElement): AgentCliPanel {
       </div>`
     }
     const manual =
-      !canRun && !running && !failure
-        ? `<div class="tf-cli-manual">请手动执行：<code>${escapeHtml(item.manualCommand)}</code></div>`
-        : ''
+      running || failure
+        ? ''
+        : managed
+          ? `<details class="tf-cli-manual tf-cli-manual--secondary" data-role="cli-manual"><summary style="cursor:pointer;color:var(--tf-text-secondary)">手动安装 / 更新（备用）</summary><div style="margin-top:4px">请手动执行：<code>${escapeHtml(manualCommandText)}</code></div></details>`
+          : !canRun
+            ? `<div class="tf-cli-manual">请手动执行：<code>${escapeHtml(manualCommandText)}</code></div>`
+            : ''
     return `<div class="tf-cli-row${confirming || running || failure ? ' is-open' : ''}" data-cli-id="${escapeHtml(item.id)}">
       <div class="tf-cli-row__main">
         <div class="tf-cli-row__text">
@@ -176,7 +196,7 @@ export function mountAgentCliPanel(container: HTMLElement): AgentCliPanel {
           </div>
           <div class="tf-cli-row__meta">${sourceBadge}</div>
         </div>
-        ${running || failure ? '' : actionButton}
+        ${running || failure || managed ? '' : actionButton}
       </div>
       ${manual}
       ${body}
@@ -185,7 +205,8 @@ export function mountAgentCliPanel(container: HTMLElement): AgentCliPanel {
 
   const render = (): void => {
     if (disposed) return
-    const unavailable = state.loaded && state.managers.every((manager) => !manager.available)
+    const unavailable =
+      state.loaded && !state.loading && state.managers.length > 0 && state.managers.every((manager) => !manager.available)
     const notice = state.notice
       ? `<div class="tf-cli-notice" role="status">${escapeHtml(state.notice)}</div>`
       : ''
@@ -210,14 +231,18 @@ export function mountAgentCliPanel(container: HTMLElement): AgentCliPanel {
     `
   }
 
-  const loadList = async (): Promise<void> => {
-    if (disposed) return
+  let loadSeq = 0
+  const loadList = async (input: { fast?: boolean; refresh?: boolean } = {}): Promise<boolean> => {
+    if (disposed) return false
+    const seq = ++loadSeq
     state.loading = true
     state.error = null
     render()
     try {
-      const answer = (await orca.plugin.request('taskflow.listAgentClis', {}, { timeoutMs: 60_000 })) as ListAgentClisResult
-      if (disposed) return
+      const answer = (await orca.plugin.request('taskflow.listAgentClis', input, {
+        timeoutMs: input.fast === true ? 15_000 : 60_000,
+      })) as ListAgentClisResult
+      if (disposed || seq !== loadSeq) return false
       state.loading = false
       state.loaded = true
       state.items = Array.isArray(answer.items) ? answer.items : []
@@ -231,17 +256,26 @@ export function mountAgentCliPanel(container: HTMLElement): AgentCliPanel {
       }
       if (!answer.ok && answer.message) state.error = answer.message
       render()
+      return answer.partial === true
     } catch (failure) {
-      if (disposed) return
+      if (disposed || seq !== loadSeq) return false
       state.loading = false
       state.loaded = true
       state.error = `检测 Agent CLI 失败：${failure instanceof Error ? failure.message : String(failure)}`
       render()
+      // A failed fast probe still gets one full attempt; a failed full probe does not loop.
+      return input.fast === true
     }
   }
 
+  const loadInitial = async (): Promise<void> => {
+    const partial = await loadList({ fast: true })
+    if (disposed || !partial) return
+    await loadList({})
+  }
+
   const runAction = async (item: AgentCliItemView): Promise<void> => {
-    if (state.running) return
+    if (state.running || isOrcaManagedAgentCli(item)) return
     const command = item.commandPlan
     if (!command) {
       state.notice = `未检测到可用的包管理器，请手动执行：${item.manualCommand}`
@@ -274,7 +308,7 @@ export function mountAgentCliPanel(container: HTMLElement): AgentCliPanel {
       } else {
         state.notice = result.message
       }
-      await loadList()
+      await loadList({})
       if (disposed) return
       // Preserve the run's own notice across the list reload.
       if (result.cancelled) state.notice = '已取消执行'
@@ -331,7 +365,7 @@ export function mountAgentCliPanel(container: HTMLElement): AgentCliPanel {
     }
     if (progress.phase === 'cancelled') state.notice = '已取消执行'
     else if (progress.message) state.notice = progress.message
-    void loadList()
+    void loadList({})
   }
 
   container.addEventListener('click', (event) => {
@@ -339,7 +373,7 @@ export function mountAgentCliPanel(container: HTMLElement): AgentCliPanel {
     const target = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-role]')
     const role = target?.dataset.role
     if (role === 'cli-recheck') {
-      void loadList()
+      void loadList({ refresh: true })
       return
     }
     if (role === 'cli-action') {
@@ -391,7 +425,7 @@ export function mountAgentCliPanel(container: HTMLElement): AgentCliPanel {
   })
 
   const disposable = orca.plugin.on('taskflow.agentCliProgress', (progress: AgentCliProgress) => onProgress(progress))
-  void loadList()
+  void loadInitial()
 
   return {
     dispose() {

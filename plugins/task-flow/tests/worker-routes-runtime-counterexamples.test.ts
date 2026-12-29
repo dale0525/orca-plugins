@@ -31,7 +31,7 @@ function seed(doc: unknown): string {
 }
 
 /** Synthetic CLI only: one installed agent `example`; model list flips on `state.modelsOk`. */
-function makeCli(state: { modelsOk: boolean; defaultAgent?: boolean }): OrcaCli {
+function makeCli(state: { modelsOk: boolean; defaultAgent?: boolean; unsupportedModel?: boolean }): OrcaCli {
   const empty = async () => []
   const base: Record<string, unknown> = {
     botList: empty,
@@ -61,19 +61,21 @@ function makeCli(state: { modelsOk: boolean; defaultAgent?: boolean }): OrcaCli 
       { id: 'example', name: 'Example', ...(state.defaultAgent === false ? {} : { default: true }) },
     ],
     agentModels: async (input: { agent: string }) =>
-      state.modelsOk
-        ? {
-            ok: true,
-            agent: input.agent,
-            models: [{ id: 'provider/model', efforts: [{ value: 'high' }], effortsKnown: true, isDefault: true }],
-            modelsDifferByWorkspace: false,
-          }
-        : {
-            ok: true,
-            agent: input.agent,
-            models: [{ id: 'other/model', efforts: [], effortsKnown: false }],
-            modelsDifferByWorkspace: false,
-          },
+      state.unsupportedModel
+        ? { ok: false, agent: input.agent, error: 'agent_does_not_accept_model' }
+        : state.modelsOk
+          ? {
+              ok: true,
+              agent: input.agent,
+              models: [{ id: 'provider/model', efforts: [{ value: 'high' }], effortsKnown: true, isDefault: true }],
+              modelsDifferByWorkspace: false,
+            }
+          : {
+              ok: true,
+              agent: input.agent,
+              models: [{ id: 'other/model', efforts: [], effortsKnown: false }],
+              modelsDifferByWorkspace: false,
+            },
     gitProbe: async (path: string) => ({
       path,
       isRepo: true,
@@ -252,10 +254,10 @@ test('COUNTEREXAMPLE 1: a preview that contains a model must save immediately an
   }
 })
 
-test('COUNTEREXAMPLE 2: a confirmed-invalid model must never be dispatched on two consecutive resolves', async () => {
+test('COUNTEREXAMPLE 2: a confirmed-unsupported model must never be dispatched on two consecutive resolves', async () => {
   seed({ schemaVersion: 1, profiles: { default: { agent: 'example', model: 'missing/model' } } })
-  // The probe never lists `missing/model`; the agent is installed.
-  const h = harness(makeCli({ modelsOk: false, defaultAgent: false }), { mcpPort: await freePort() })
+  // The host confirms the tool does not accept model parameters; the agent itself is installed.
+  const h = harness(makeCli({ modelsOk: false, defaultAgent: false, unsupportedModel: true }), { mcpPort: await freePort() })
   try {
     await new Promise<void>((resolve, reject) => {
       const deadline = Date.now() + 4000

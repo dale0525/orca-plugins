@@ -1,0 +1,101 @@
+{
+  "name": "task-flow-75-import-conflict",
+  "description": "#75 T3 OpenCode #variant + effort 冲突预检明暗双主题：ok=false 空 checks 场景仍显示中文冲突原因与「预检未通过，无法导入。」提示，确认按钮保持禁用；无溢出与对比度问题。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "url": "{{baseUrl}}/preview/desktop.html?scenario=import-conflict&theme=light",
+  "steps": [
+    {
+      "name": "打开 OpenCode 冲突预检明色场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/preview/desktop.html?scenario=import-conflict&theme=light",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待冲突预检渲染",
+      "action": "wait",
+      "ms": 1000
+    },
+    {
+      "name": "冲突原因区域出现",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"import-issues\"]"
+      }
+    },
+    {
+      "name": "中文冲突原因可见",
+      "action": "assert",
+      "expect": {
+        "text": "OpenCode 模型已包含 #variant，不能再同时设置思考强度（--effort）。"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "预检未通过提示可见",
+      "action": "assert",
+      "expect": {
+        "text": "预检未通过，无法导入。"
+      }
+    },
+    {
+      "name": "确认替换并保存保持禁用",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"import-confirm\"][disabled]"
+      }
+    },
+    {
+      "name": "明色冲突预检探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开 OpenCode 冲突预检暗色场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/preview/desktop.html?scenario=import-conflict&theme=dark",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待暗色冲突预检渲染",
+      "action": "wait",
+      "ms": 1000
+    },
+    {
+      "name": "暗色冲突原因区域出现",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"import-issues\"]"
+      }
+    },
+    {
+      "name": "暗色冲突原因与禁用按钮截图",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"import-confirm\"][disabled]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "暗色冲突预检探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

@@ -1,0 +1,79 @@
+{
+  "name": "task-flow-75-worker-routes-scoped",
+  "description": "#75 T3 带 worktree 作用域的路由查询与配置明暗双主题：作用域输入 current 生效，worktree 级提醒 agent_requires_worktree 不再出现；探针无溢出与对比度问题。",
+  "targetType": "web",
+  "viewport": "desktop",
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "url": "{{baseUrl}}/preview/desktop.html?scenario=list-scoped&theme=light",
+  "steps": [
+    {
+      "name": "打开工作区作用域明色场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/preview/desktop.html?scenario=list-scoped&theme=light",
+      "expect": {
+        "visible": "已探测 6 个 Agent"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "等待作用域规则渲染",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "作用域 current 已填入",
+      "action": "assert",
+      "expect": {
+        "visible": "input"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "明色作用域场景探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "none"
+    },
+    {
+      "name": "打开工作区作用域暗色场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/preview/desktop.html?scenario=list-scoped&theme=dark",
+      "expect": {
+        "visible": "已探测 6 个 Agent"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "等待暗色作用域规则渲染",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "暗色作用域场景截图",
+      "action": "assert",
+      "expect": {
+        "text": "该工具仅在 Chat 模式下接受模型参数。"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "暗色作用域场景探针",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ],
+      "screenshot": "none"
+    }
+  ]
+}

@@ -92,6 +92,9 @@ test('tools/list exposes both read-only route tools with a closed input schema',
   const resolve = byName.get('taskflow_resolve_worker_route')!
   assert.deepEqual(resolve.required, ['profile'])
   assert.equal(resolve.additionalProperties, false)
+  const resolveProps = resolve.properties as Record<string, Record<string, unknown>>
+  assert.equal(resolveProps.profile?.type, 'string')
+  assert.equal(resolveProps.worktree?.type, 'string')
   const list = byName.get('taskflow_list_worker_routes')!
   assert.equal(list.required, undefined, 'listing takes no required input')
   assert.equal(list.additionalProperties, false)
@@ -292,4 +295,41 @@ test('end to end: the real service answers both tools with the configured route 
   assert.match(listed.revision as string, /^[0-9a-f]{64}$/)
   assert.deepEqual(tools.calls, [], 'neither lookup dispatched anything')
   assert.equal(await readFile(path, 'utf8'), WORKER_ROUTES_V1_EXAMPLE_JSON, 'read tools never write the file')
+})
+
+test('resolve accepts an optional validated worktree scope and forwards it verbatim', async () => {
+  const calls: Call[] = []
+  const tools = recordingTools({
+    async resolveWorkerRoute(input) {
+      calls.push({ tool: 'resolveWorkerRoute', input })
+      return { ok: true, profile: input.profile, resolvedFrom: 'default', cliArgs: ['--agent=example'], warnings: [] }
+    },
+  })
+  const handle = createMcpMessageHandler({ tools })
+  const response = await call(handle, 'taskflow_resolve_worker_route', {
+    profile: 'default',
+    worktree: 'current',
+  })
+  assert.equal(response.result?.isError, undefined)
+  assert.deepEqual(calls, [{ tool: 'resolveWorkerRoute', input: { profile: 'default', worktree: 'current' } }])
+
+  const invalid = [
+    { profile: 'default', worktree: '' },
+    { profile: 'default', worktree: '   ' },
+    { profile: 'default', worktree: ' current' },
+    { profile: 'default', worktree: 'current ' },
+    { profile: 'default', worktree: '--flag' },
+    { profile: 'default', worktree: 'a\nb' },
+    { profile: 'default', worktree: 7 },
+    { profile: 'default', worktree: 'x'.repeat(513) },
+  ]
+  const before = calls.length
+  for (const args of invalid) {
+    const rejected = await call(handle, 'taskflow_resolve_worker_route', args)
+    assert.equal(rejected.result?.isError, true, `worktree ${JSON.stringify(args.worktree)} must be rejected`)
+  }
+  assert.equal(calls.length, before, 'invalid worktree never reaches the service')
+  const valid = validateWorkerRouteResolveInput({ profile: 'default', worktree: 'path:/repo/wt' })
+  assert.equal(valid.ok, true)
+  if (valid.ok) assert.equal(valid.value.worktree, 'path:/repo/wt')
 })

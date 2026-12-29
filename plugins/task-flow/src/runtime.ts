@@ -9281,7 +9281,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     },
     async resolveWorkerRoute(input: WorkerRouteResolveInput): Promise<ToolResult> {
       try {
-        return (await workerRoutesGateway.resolveWorkerRoute({ profile: String(input?.profile ?? '') })) as unknown as ToolResult
+        return (await workerRoutesGateway.resolveWorkerRoute({
+          profile: String(input?.profile ?? ''),
+          ...(typeof input?.worktree === 'string' ? { worktree: input.worktree } : {}),
+        })) as unknown as ToolResult
       } catch {
         // Closed, path-free failure: the MCP layer must never echo a raw exception message.
         return { ok: false, error: 'Worker 路由查询失败' }
@@ -9995,6 +9998,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     'taskflow.getWorkerRoutes',
     'taskflow.listRouteAgents',
     'taskflow.listRouteModels',
+    'taskflow.listWorkerRoutes',
     'taskflow.previewWorkerRoutes',
     'taskflow.selectChat',
     'taskflow.inspectCleanup',
@@ -11613,6 +11617,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     workerRoutesGateway.listRouteAgents(input)))
   handle('taskflow.listRouteModels', (async (input: ListRouteModelsInput) =>
     workerRoutesGateway.listRouteModels(input)))
+  handle('taskflow.listWorkerRoutes', (async (input: { worktree?: unknown } | undefined) =>
+    workerRoutesGateway.listWorkerRoutes(
+      input && Object.prototype.hasOwnProperty.call(input, 'worktree')
+        ? { worktree: input.worktree as string }
+        : undefined,
+    )))
   handle('taskflow.previewWorkerRoutes', (async (input: PreviewWorkerRoutesInput) =>
     workerRoutesGateway.previewWorkerRoutes(input)))
   handle('taskflow.saveWorkerRoutes', (async (input: SaveWorkerRoutesInput) =>
@@ -12177,14 +12187,18 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   // --- Agent CLI manager (view F): strictly on-demand, never part of the 15s poll --------------
 
-  handle('taskflow.listAgentClis', (async () => {
+  handle('taskflow.listAgentClis', (async (input: { fast?: boolean; refresh?: boolean } | undefined) => {
     try {
-      const result = await agentCliManager.list()
+      const result = await agentCliManager.list({
+        ...(input?.fast === true ? { fast: true } : {}),
+        ...(input?.refresh === true ? { refresh: true } : {}),
+      })
       return {
         ok: true,
         items: result.items,
         managers: result.managers,
         checkedAt: result.checkedAt,
+        ...(result.partial === true ? { partial: true } : {}),
         activeRun: result.activeRun ?? null,
       }
     } catch (error) {
