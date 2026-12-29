@@ -39,6 +39,8 @@ type Runtime = {
   jsonResponse: (data: unknown, status?: number) => unknown
   deferred: () => { promise: Promise<unknown>; resolve: (value: unknown) => void; reject: (error: unknown) => void }
   runPendingTimers: () => void
+  elements: Map<string, any>
+  makeElement: (id: string, props?: Record<string, unknown>) => any
 }
 
 function appRuntime(): Runtime {
@@ -186,7 +188,7 @@ function makeActionEl(dataset) {
   makeActionEl, state, createDetailState, getDecisionSession, applyDecisionData, loadDecision, loadDetailData,
   loadOrchestratorBrief, loadOrchestratorEarlier, renderDecisionZone, renderDetailMain, renderOrchestratorBrief,
   renderFooter, handleClick, selectOption, viewSourceQuote, clearDecisionTransientLoading,
-  decisionFormsModel, decisionDetailClosed, showBoard,
+  decisionFormsModel, decisionDetailClosed, showBoard, renderApp,
 }`
   const factory = new Function(
     'document', 'window', 'fetch', 'localStorage', 'location', 'history', 'requestAnimationFrame',
@@ -195,6 +197,11 @@ function makeActionEl(dataset) {
     'HTMLImageElement', 'renderMarkdown',
     body + suffix,
   )
+  const makeElement = (id: string, props: Record<string, unknown> = {}) => {
+    const el = new MockElement(id)
+    Object.assign(el, props)
+    return el
+  }
   const api = factory(
     document, window, fetchFn, localStorage, location, history, requestAnimationFrameFn,
     setTimeoutFn, clearTimeoutFn, setIntervalFn, clearIntervalFn,
@@ -222,7 +229,18 @@ function makeActionEl(dataset) {
     timers.clear()
     for (const timer of pending) timer.fn(...timer.args)
   }
-  return { api, document, windowListeners, fetchHandlers, fetchCalls, jsonResponse, deferred, runPendingTimers }
+  return {
+    api,
+    document,
+    windowListeners,
+    fetchHandlers,
+    fetchCalls,
+    jsonResponse,
+    deferred,
+    runPendingTimers,
+    elements,
+    makeElement,
+  }
 }
 
 const briefCard = {
@@ -328,7 +346,7 @@ test('pure helpers: needsYouContextPath carries the four optional brief params a
     [{ index: 5, markdown: '五' }, { index: 6, markdown: '六' }],
     [{ index: 3, markdown: '三' }, { index: 5, markdown: '五' }],
   )
-  assert.deepEqual(merged.map((entry) => entry.index), [3, 5, 6])
+  assert.deepEqual(merged.map((entry) => entry.index), [3, 5, 5, 6])
   assert.equal(api.orchestratorEarlierCursor(merged), 3)
   assert.equal(api.orchestratorBriefOverflows({ scrollHeight: 219, clientHeight: 210 }), true)
   assert.equal(api.orchestratorBriefOverflows({ scrollHeight: 218, clientHeight: 210 }), false)
@@ -424,7 +442,7 @@ test('real overflow gates fade and expand/collapse; short content has no button;
   assert.equal(runtime.document.getElementById('decision-zone').innerHTML, decisionHtml)
 })
 
-test('view earlier on demand pages earlierBeforeIndex, dedupes and shows windowLimited hint when exhausted', async () => {
+test('view earlier on demand pages earlierBeforeIndex, preserves duplicates and shows windowLimited hint when exhausted', async () => {
   const runtime = appRuntime()
   const { api } = runtime
   const detail = setup(runtime, { decision: decisionData([decisionItem()]) })
@@ -483,10 +501,10 @@ test('view earlier on demand pages earlierBeforeIndex, dedupes and shows windowL
   assert.match(secondEarlierUrl, /earlierLimit=10/)
   assert.deepEqual(
     detail.orchestratorBrief.earlierEntries.map((entry: any) => entry.index),
-    [3, 4, 5, 6],
+    [3, 4, 5, 5, 6],
   )
   html = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
-  assert.equal((html.match(/更早五/g) || []).length, 1, 'duplicate earlier entries are deduped')
+  assert.equal((html.match(/更早五/g) || []).length, 2, 'duplicate earlier entries are preserved')
   assert.match(html, /更早记录请去原对话查看 ↗/)
   assert.doesNotMatch(html, /data-action="load-earlier-orchestrator-brief"/)
 
@@ -782,7 +800,7 @@ test('#85 FIX1 P2-3 纯函数：anchor 路径、指纹去重与锚点生成', ()
       { role: 'assistant', index: 7, markdown: '同' },
     ],
   )
-  assert.deepEqual(merged.map((entry) => entry.index), [6, 7, 9])
+  assert.deepEqual(merged.map((entry) => entry.index), [6, 7, 8, 9])
   assert.match(api.orchestratorEarlierAnchor(merged) ?? '', /^6:[0-9a-f]{8}$/)
   assert.equal(
     api.orchestratorEntryAnchor({ role: 'assistant', index: 7, markdown: '同' }).split(':')[1],
@@ -921,4 +939,220 @@ test('#85 FIX1 P2-5 移动端回退 window resize 并在离开详情时移除监
   } finally {
     ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = prevRO
   }
+})
+
+
+test('#85 FIX2 P2-5 同溢出状态整页重绘后观察器改绑新节点', async () => {
+  const instances: Array<{ cb: () => void; target: unknown; disconnectCount: number }> = []
+  class FakeResizeObserver {
+    cb: () => void
+    target: unknown = null
+    disconnectCount = 0
+    constructor(cb: () => void) {
+      this.cb = cb
+      instances.push(this)
+    }
+    observe(target: unknown) {
+      this.target = target
+    }
+    disconnect() {
+      this.disconnectCount += 1
+    }
+  }
+  const prevRO = (globalThis as { ResizeObserver?: unknown }).ResizeObserver
+  ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = FakeResizeObserver
+  try {
+    const runtime = appRuntime()
+    const { api } = runtime
+    setup(runtime, { decision: decisionData([decisionItem()]) })
+    api.renderDetailMain({ preserveScroll: false })
+    const oldBody = runtime.document.getElementById('orchestrator-brief-body')
+    oldBody.scrollHeight = 520
+    oldBody.clientHeight = 210
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse(
+        briefPayload({ latestBurst: [{ role: 'assistant', markdown: '长文内容', index: 1 }] }),
+      ),
+    )
+    await api.loadOrchestratorBrief()
+    assert.equal(instances.length, 1)
+    assert.equal(instances[0]!.target, oldBody)
+
+    const newBody = runtime.makeElement('orchestrator-brief-body', {
+      scrollHeight: 520,
+      clientHeight: 210,
+    })
+    runtime.elements.set('orchestrator-brief-body', newBody)
+    api.renderApp()
+    assert.ok(instances[0]!.disconnectCount >= 1, 'old detached body is disconnected')
+    assert.ok(
+      instances.some((instance, index) => index > 0 && instance.target === newBody),
+      'new body is observed after same-overflow full render',
+    )
+  } finally {
+    ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = prevRO
+  }
+})
+
+test('#85 FIX2 P2-5 A→B 移除说明区后观察器立即断开', async () => {
+  const instances: Array<{ cb: () => void; target: unknown; disconnectCount: number }> = []
+  class FakeResizeObserver {
+    cb: () => void
+    target: unknown = null
+    disconnectCount = 0
+    constructor(cb: () => void) {
+      this.cb = cb
+      instances.push(this)
+    }
+    observe(target: unknown) {
+      this.target = target
+    }
+    disconnect() {
+      this.disconnectCount += 1
+    }
+  }
+  const prevRO = (globalThis as { ResizeObserver?: unknown }).ResizeObserver
+  ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = FakeResizeObserver
+  try {
+    const runtime = appRuntime()
+    const { api } = runtime
+    setup(runtime, { decision: decisionData([decisionItem()]) })
+    api.renderDetailMain({ preserveScroll: false })
+    const body = runtime.document.getElementById('orchestrator-brief-body')
+    body.scrollHeight = 520
+    body.clientHeight = 210
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse(
+        briefPayload({ latestBurst: [{ role: 'assistant', markdown: '长文内容', index: 1 }] }),
+      ),
+    )
+    await api.loadOrchestratorBrief()
+    assert.equal(instances.length, 1)
+    const originalGet = runtime.document.getElementById
+    runtime.document.getElementById = (id: string) =>
+      id === 'orchestrator-brief-body' ? null : originalGet(id)
+    api.renderApp()
+    assert.ok(instances[0]!.disconnectCount >= 1)
+  } finally {
+    ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = prevRO
+  }
+})
+
+test('#85 FIX2 P2-7 移动端首批查看更早 200 loadError 保留 hasMore 与历史并可重试', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = setup(runtime, { decision: decisionData([decisionItem()]) })
+  api.renderDetailMain({ preserveScroll: false })
+  runtime.fetchHandlers.push(runtime.jsonResponse(briefPayload({ hasMoreEarlier: true })))
+  await api.loadOrchestratorBrief()
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(
+      briefPayload({
+        loadError: '读取 <bad> 失败',
+        earlierEntries: [],
+        hasMoreEarlier: false,
+      }),
+    ),
+  )
+  clickAction(runtime, 'toggle-orchestrator-earlier')
+  await flush()
+  assert.deepEqual(detail.orchestratorBrief.earlierEntries, [])
+  assert.equal(detail.orchestratorBrief.hasMoreEarlier, true)
+  assert.equal(detail.orchestratorBrief.earlierError, '读取 <bad> 失败')
+  let html = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+  assert.match(html, /读取 &lt;bad&gt; 失败/)
+  assert.doesNotMatch(html, /读取 <bad> 失败/)
+  assert.match(html, /data-action="retry-orchestrator-earlier"/)
+
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(
+      briefPayload({
+        earlierEntries: [{ role: 'assistant', markdown: '首批恢复', index: 24 }],
+        earlierCursor: '24:aaaaaaaa:bbbbbbbb',
+        hasMoreEarlier: false,
+      }),
+    ),
+  )
+  clickAction(runtime, 'retry-orchestrator-earlier')
+  await flush()
+  assert.equal(detail.orchestratorBrief.earlierEntries?.length, 1)
+  const retryUrl = runtime.fetchCalls[runtime.fetchCalls.length - 1]?.url ?? ''
+  assert.doesNotMatch(retryUrl, /earlierBeforeAnchor=/)
+  html = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+  assert.match(html, /首批恢复/)
+  assert.doesNotMatch(html, /读取 &lt;bad&gt; 失败/)
+})
+
+test('#85 FIX2 P2-7 移动端第 2 页 200 loadError 保留第 1 页/游标/hasMore 并按原游标重试', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const detail = setup(runtime, { decision: decisionData([decisionItem()]) })
+  api.renderDetailMain({ preserveScroll: false })
+  runtime.fetchHandlers.push(runtime.jsonResponse(briefPayload({ hasMoreEarlier: true })))
+  await api.loadOrchestratorBrief()
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(
+      briefPayload({
+        earlierEntries: [
+          { role: 'assistant', markdown: '第一批-30', index: 30 },
+          { role: 'assistant', markdown: '第一批-31', index: 31 },
+        ],
+        earlierCursor: '30:11111111:22222222',
+        hasMoreEarlier: true,
+      }),
+    ),
+  )
+  clickAction(runtime, 'toggle-orchestrator-earlier')
+  await flush()
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(
+      briefPayload({
+        loadError: '读取第二页失败',
+        earlierEntries: [],
+        hasMoreEarlier: false,
+      }),
+    ),
+  )
+  clickAction(runtime, 'load-earlier-orchestrator-brief')
+  await flush()
+  assert.deepEqual(detail.orchestratorBrief.earlierEntries?.map((entry: any) => entry.index), [30, 31])
+  assert.equal(detail.orchestratorBrief.earlierCursor, '30:11111111:22222222')
+  assert.equal(detail.orchestratorBrief.hasMoreEarlier, true)
+  assert.match(
+    runtime.document.getElementById('orchestrator-brief-zone').innerHTML,
+    /读取第二页失败/,
+  )
+  assert.match(
+    runtime.document.getElementById('orchestrator-brief-zone').innerHTML,
+    /data-action="retry-orchestrator-earlier"/,
+  )
+
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(
+      briefPayload({
+        earlierEntries: [
+          { role: 'assistant', markdown: '第二批-28', index: 28 },
+          { role: 'assistant', markdown: '第二批-29', index: 29 },
+        ],
+        earlierCursor: '28:33333333:44444444',
+        hasMoreEarlier: false,
+      }),
+    ),
+  )
+  clickAction(runtime, 'retry-orchestrator-earlier')
+  await flush()
+  const contextCalls = runtime.fetchCalls.filter((call) => call.url.includes('needs-you-context'))
+  assert.match(
+    contextCalls[contextCalls.length - 2]?.url ?? '',
+    /earlierBeforeAnchor=30%3A11111111%3A22222222/,
+  )
+  assert.match(
+    contextCalls[contextCalls.length - 1]?.url ?? '',
+    /earlierBeforeAnchor=30%3A11111111%3A22222222/,
+  )
+  assert.deepEqual(
+    detail.orchestratorBrief.earlierEntries?.map((entry: any) => entry.index),
+    [28, 29, 30, 31],
+  )
+  assert.equal(detail.orchestratorBrief.hasMoreEarlier, false)
 })

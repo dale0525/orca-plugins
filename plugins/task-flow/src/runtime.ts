@@ -3242,25 +3242,68 @@ export function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
 
 const PROTOCOL_BLOCK_OPENER = /^(Payload|Agent\s*mail|Reply|tool|task-flow)(?=$|[\s:：\]])/i
 const MAIL_HEADER_LINE = /^[\s\u2500-\u257F─—=_-]{2,}\s*From\s*[:：]/u
+const INTERNAL_PROTOCOL_MARKER =
+  /^(?:Agent\s*mail|Payload|Reply|task-flow:(?!owner-(?:answer|message-check))[A-Za-z0-9_.:-]+)(?=$|[\s:：\]])/i
+const REFERENCE_DEFINITION_LABEL = /^\s{0,3}\[([^\]]+)\]:\s*\S+/
 
 function protocolBlockOpenerAt(text: string, bracketIndex: number): RegExpExecArray | null {
   if (text[bracketIndex] !== '[') return null
   return PROTOCOL_BLOCK_OPENER.exec(text.slice(bracketIndex + 1))
 }
 
-/** True when raw text carries an internal protocol marker such as `[Agent mail]`/`[Payload:`/`[Reply:`. */
-function hasProtocolEnvelopeMarker(raw: string): boolean {
-  return /\[(?:Payload|Agent\s*mail|Reply|tool|task-flow)(?=$|[\s:：\]])/i.test(String(raw ?? ''))
+/** Normalize a Markdown reference-definition label for case/whitespace-insensitive matching. */
+function normalizeReferenceLabel(label: string): string {
+  return label.trim().replace(/\s+/g, ' ').toLowerCase()
 }
 
-/** True when raw text carries an explicit mail header (`──── From:` / `From:`) or protocol marker. */
-function hasInternalEnvelope(raw: string): boolean {
-  const text = String(raw ?? '').replace(/\r\n?/g, '\n')
-  if (hasProtocolEnvelopeMarker(text)) return true
+function collectReferenceDefinitions(text: string): Set<string> {
+  const labels = new Set<string>()
   for (const line of text.split('\n')) {
-    if (FROM_HEADER.test(line) || MAIL_HEADER_LINE.test(line)) return true
+    const match = REFERENCE_DEFINITION_LABEL.exec(line)
+    if (!match) continue
+    const label = normalizeReferenceLabel(match[1]!)
+    if (label.length > 0) labels.add(label)
   }
-  return false
+  return labels
+}
+
+/**
+ * True only for explicit line-start internal envelopes such as `[Agent mail]`, `[Payload: …]`,
+ * `[task-flow:cleanup]`/report/decision/downgrade/watchdog/… . Owner-authored deterministic blocks
+ * (`owner-answer`, `owner-message-check`) and generic `[tool …]` pills are never internal mail.
+ * Markdown links/references `[label](url)` / `[label][ref]` and reference definitions never match.
+ */
+function lineIsInternalProtocolEnvelope(line: string): boolean {
+  const closed = /^\s*\[([^\]\n]*)\]/.exec(line)
+  if (closed) {
+    const inner = closed[1]!.trim()
+    if (!INTERNAL_PROTOCOL_MARKER.test(inner)) return false
+    const after = line.slice(closed[0].length)
+    if (after.startsWith('(') || after.startsWith(':')) return false
+    if (after.startsWith('[')) {
+      return /^\[(?:Payload|Agent\s*mail|Reply|task-flow)(?=$|[\s:：\]])/i.test(after)
+    }
+    return true
+  }
+  return /^\s*\[(?:Payload|Agent\s*mail|Reply|task-flow:(?!owner-(?:answer|message-check))[A-Za-z0-9_.:-]*)(?=$|[\s:：])/i.test(
+    line,
+  )
+}
+
+/**
+ * True when raw text starts (ignoring leading blank lines) with an explicit mail header, or carries
+ * an explicit line-start internal protocol envelope. Ordinary user prose, Markdown links and the
+ * plugin's owner-answer/owner-message-check blocks are never internal envelopes.
+ */
+function hasInternalEnvelope(raw: string): boolean {
+  const lines = String(raw ?? '').replace(/\r\n?/g, '\n').split('\n')
+  let first = 0
+  while (first < lines.length && lines[first]!.trim() === '') first += 1
+  if (first < lines.length) {
+    const head = lines[first]!
+    if (FROM_HEADER.test(head) || MAIL_HEADER_LINE.test(head)) return true
+  }
+  return lines.some((line) => lineIsInternalProtocolEnvelope(line))
 }
 
 /**
@@ -3274,10 +3317,28 @@ function hasInternalEnvelope(raw: string): boolean {
  * stripped.
  */
 function stripProtocolBracketBlocks(text: string): string {
+  const referenceLabels = collectReferenceDefinitions(text)
   let out = ''
   let index = 0
   while (index < text.length) {
     if (text[index] === '[') {
+      const slice = text.slice(index)
+      const referenceLink = /^\[([^\[\]]+)\]\s*\[([^\[\]]+)\]/.exec(slice)
+      if (referenceLink && referenceLabels.has(normalizeReferenceLabel(referenceLink[2]!))) {
+        out += referenceLink[0]
+        index += referenceLink[0].length
+        continue
+      }
+      const lineStart = text.lastIndexOf('\n', index - 1) + 1
+      const linePrefix = text.slice(lineStart, index)
+      if (/^\s{0,3}$/.test(linePrefix)) {
+        const definition = /^\[([^\]]+)\]:\s*\S+/.exec(slice)
+        if (definition && referenceLabels.has(normalizeReferenceLabel(definition[1]!))) {
+          out += '['
+          index += 1
+          continue
+        }
+      }
       const opener = protocolBlockOpenerAt(text, index)
       if (opener) {
         const keyword = opener[1]!.toLowerCase()
@@ -3334,6 +3395,18 @@ function stripProtocolBracketBlocks(text: string): string {
           index += 1
           continue
         }
+        if (keyword === 'tool' && !adjacentProtocolBlock) {
+          // A [tool …] pill is stripped only when it occupies a whole line by itself.
+          const lineStart = text.lastIndexOf('\n', index - 1) + 1
+          const lineEnd = text.indexOf('\n', result.cursor)
+          const before = text.slice(lineStart, index)
+          const after = text.slice(result.cursor, lineEnd === -1 ? text.length : lineEnd)
+          if (before.trim().length > 0 || after.trim().length > 0) {
+            out += '['
+            index += 1
+            continue
+          }
+        }
         const removed = text.slice(index, result.cursor)
         if (removed.includes('\n')) out += '\n'
         index = result.cursor
@@ -3353,8 +3426,32 @@ function stripProtocolBracketBlocks(text: string): string {
  * nested JSON/multiline ones. Normal prose lines beginning with `Subject:`/`From:` are preserved.
  * Pure: same input, same output.
  */
+function stripOwnerMessageCheckBlock(text: string): string {
+  return text.replace(/(?:^|\n\n)[ \t]*\[task-flow:owner-message-check\][\s\S]*$/, '')
+}
+
+function stripOwnerAnswerEnvelope(text: string): string {
+  const firstNonEmpty = text.split('\n').find((line) => line.trim().length > 0)?.trim() ?? ''
+  if (!firstNonEmpty.startsWith('[task-flow:owner-answer]')) return text
+  let body = text.replace(/(?:^|\n)[ \t]*\[task-flow:owner-answer-protocol:v\d+\][\s\S]*$/, '')
+  body = body.replace(/(?:^|\n)[ \t]*拍板数据（JSON）[:：]\s*\n```json[\s\S]*?```\s*/g, '\n')
+  return body
+    .split('\n')
+    .filter((line) => {
+      if (/^\[task-flow:owner-answer\]\s*$/.test(line)) return false
+      if (/^(?:itemNumber|itemVersion|batchCount|mode|decisionId|decisionIds|itemTitle|chatId)\s*:/.test(line)) return false
+      if (/^\[\d+\/\d+\]\s*$/.test(line)) return false
+      if (/^owner 拍板结果[:：]\s*$/.test(line)) return false
+      return true
+    })
+    .join('\n')
+}
+
 export function cleanExplanationMarkdown(raw: string): string {
-  const text = stripProtocolBracketBlocks(String(raw ?? '').replace(/\r\n?/g, '\n'))
+  let normalized = String(raw ?? '').replace(/\r\n?/g, '\n')
+  normalized = stripOwnerMessageCheckBlock(normalized)
+  normalized = stripOwnerAnswerEnvelope(normalized)
+  const text = stripProtocolBracketBlocks(normalized)
   const lines = text.split('\n')
   const kept: string[] = []
   let inMailHeader = false
@@ -3410,19 +3507,18 @@ function isRawSessionHandle(label: string): boolean {
 /** The readable `From:` label of a raw explanation, or null when it carries no header. */
 export function extractFromHeader(raw: string): string | null {
   const lines = String(raw ?? '').replace(/\r\n?/g, '\n').split('\n')
-  for (const line of lines) {
-    let rest: string
-    if (FROM_HEADER.test(line)) rest = line.replace(FROM_HEADER, '')
-    else if (MAIL_HEADER_LINE.test(line)) rest = line.replace(MAIL_HEADER_LINE, '')
-    else continue
-    // Drop a trailing box-drawing separator such as `────` after the label.
-    rest = rest.replace(/[─—]+\s*$/u, '')
-    const paren = rest.indexOf('(')
-    if (paren >= 0) rest = rest.slice(0, paren)
-    const label = rest.trim()
-    return label.length > 0 ? label : null
-  }
-  return null
+  const firstNonEmpty = lines.find((line) => line.trim().length > 0)
+  if (firstNonEmpty === undefined) return null
+  let rest: string
+  if (FROM_HEADER.test(firstNonEmpty)) rest = firstNonEmpty.replace(FROM_HEADER, '')
+  else if (MAIL_HEADER_LINE.test(firstNonEmpty)) rest = firstNonEmpty.replace(MAIL_HEADER_LINE, '')
+  else return null
+  // Drop a trailing box-drawing separator such as `────` after the label.
+  rest = rest.replace(/[─—]+\s*$/u, '')
+  const paren = rest.indexOf('(')
+  if (paren >= 0) rest = rest.slice(0, paren)
+  const label = rest.trim()
+  return label.length > 0 ? label : null
 }
 
 /**
@@ -3656,12 +3752,35 @@ function briefEntryAnchor(entry: { role?: string; markdown?: string; index?: num
   return `${Math.max(0, rawIndex)}:${briefAnchorHash(String(entry.role ?? ''), String(entry.markdown ?? ''))}`
 }
 
-function parseBriefAnchor(anchor: string): { index: number; hash: string } | null {
-  const match = /^(\d+):([0-9a-f]{8})$/i.exec(String(anchor ?? '').trim())
+function parseBriefAnchor(
+  anchor: string,
+): { index: number; hash: string; contextHash?: string } | null {
+  const match = /^(\d+):([0-9a-f]{8})(?::([0-9a-f]{8}))?$/i.exec(String(anchor ?? '').trim())
   if (!match) return null
   const index = Number(match[1])
   if (!Number.isSafeInteger(index) || index < 0) return null
-  return { index, hash: match[2]!.toLowerCase() }
+  return {
+    index,
+    hash: match[2]!.toLowerCase(),
+    ...(match[3] ? { contextHash: match[3].toLowerCase() } : {}),
+  }
+}
+
+/** Context-aware fingerprint for a boundary entry plus up to 2 neighbours on each side. */
+function briefContextHash(entries: readonly CleanedExplanation[], position: number): string {
+  const parts: string[] = []
+  const start = Math.max(0, position - 2)
+  const end = Math.min(entries.length - 1, position + 2)
+  for (let i = start; i <= end; i += 1) {
+    const entry = entries[i]!
+    parts.push(`${entry.role}\u0000${entry.markdown}`)
+  }
+  return briefAnchorHash('ctx', parts.join('\u001e'))
+}
+
+function briefContextAnchor(entries: readonly CleanedExplanation[], position: number): string {
+  const entry = entries[position]!
+  return `${entry.rawIndex}:${briefAnchorHash(entry.role, entry.markdown)}:${briefContextHash(entries, position)}`
 }
 
 /** A real-owner boundary: positively `owner`, clean `user` row with no mail header/protocol marker. */
@@ -3748,21 +3867,20 @@ export function extractOrchestratorBrief(
         windowShifted = true
         poolForPage = []
       } else {
-        let bestPosition = -1
-        let bestDistance = Number.POSITIVE_INFINITY
+        const matches: number[] = []
         earlierPool.forEach((entry, position) => {
           if (briefAnchorHash(entry.role, entry.markdown) !== anchor.hash) return
-          const distance = Math.abs(entry.rawIndex - anchor.index)
-          if (distance < bestDistance) {
-            bestDistance = distance
-            bestPosition = position
+          if (anchor.contextHash !== undefined && briefContextHash(earlierPool, position) !== anchor.contextHash) {
+            return
           }
+          matches.push(position)
         })
-        if (bestPosition < 0) {
+        if (matches.length !== 1) {
+          // 0 matches (dropped) or >=2 matches (ambiguous duplicate context): never guess.
           windowShifted = true
           poolForPage = []
         } else {
-          poolForPage = earlierPool.slice(0, bestPosition)
+          poolForPage = earlierPool.slice(0, matches[0]!)
         }
       }
     } else {
@@ -3773,7 +3891,14 @@ export function extractOrchestratorBrief(
     }
     earlierEntries = poolForPage.slice(-earlierLimit).map(toExplanationEntry)
     hasMoreEarlier = poolForPage.length > earlierEntries.length
-    earlierCursor = earlierEntries.length > 0 ? briefEntryAnchor(earlierEntries[0]!) : undefined
+    if (earlierEntries.length > 0) {
+      const firstRawIndex = earlierEntries[0]!.index
+      const poolPosition = earlierPool.findIndex((entry) => entry.rawIndex === firstRawIndex)
+      earlierCursor =
+        poolPosition >= 0
+          ? briefContextAnchor(earlierPool, poolPosition)
+          : briefEntryAnchor(earlierEntries[0]!)
+    }
   } else {
     hasMoreEarlier = earlierPool.length > 0
   }
@@ -12649,7 +12774,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         throw new MobileHttpError(400, 'invalid_before_anchor', '更早对话锚点无效')
       }
       const trimmedAnchor = rawEarlierBeforeAnchor.trim()
-      if (!/^\d+:[0-9a-f]{8}$/i.test(trimmedAnchor) || trimmedAnchor.length > 24) {
+      if (!/^\d+:[0-9a-f]{8}(?::[0-9a-f]{8})?$/i.test(trimmedAnchor) || trimmedAnchor.length > 40) {
         throw new MobileHttpError(400, 'invalid_before_anchor', '更早对话锚点无效')
       }
       earlierBeforeAnchor = trimmedAnchor
@@ -12926,7 +13051,32 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     let briefReadError: string | undefined
     // Scene A (open answerable forms) degrades the brief to an inline loadError instead of failing
     // the whole context call with 502; scene B (delivery summary) keeps the strict 502 semantics.
-    const graceBriefFailure = wantBrief && responseItems.length > 0
+    // Mirror the drawer/mobile card filter: open needs-you Items (or missing status, legacy) and
+    // standalone open stored decisions count; done/cancelled items with historical questions do not.
+    const normalizedAnswerStatus = (status: unknown): string =>
+      String(status ?? '').trim().toLowerCase().replace(/-/g, '_')
+    const hasOpenAnswerableForm =
+      responseItems.some((item) => {
+        const status = normalizedAnswerStatus(item.status)
+        return status.length === 0 || status === 'needs_you'
+      }) ||
+      decisionAssignment.unmatched.some((decision) => {
+        const status = normalizedAnswerStatus(decision.status)
+        if (status.length > 0 && status !== 'open') return false
+        const id = typeof decision.decisionId === 'string' ? decision.decisionId.trim() : ''
+        const ask = typeof decision.ask === 'string' ? decision.ask.trim() : ''
+        return id.length > 0 && ask.length > 0
+      }) ||
+      (responseItems.length === 0 &&
+        decisionAssignment.unmatched.length === 0 &&
+        ((typeof question?.text === 'string' && question.text.trim().length > 0) ||
+          (question?.decisions?.length ?? 0) > 0 ||
+          Boolean(
+            (normalizedTarget && normalizedTarget.number > 0) ||
+              decisionIdParam ||
+              targetDecision,
+          )))
+    const graceBriefFailure = wantBrief && hasOpenAnswerableForm
     if (!read?.ok) {
       const message = `读取会话消息失败：${read?.error ?? '未知错误'}`
       if (graceBriefFailure) briefReadError = message

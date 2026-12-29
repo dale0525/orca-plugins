@@ -897,26 +897,18 @@ function orchestratorEntryAnchor(entry) {
   return `${safeIndex}:${orchestratorAnchorHash(role, markdown)}`
 }
 
-function orchestratorBriefEntryKey(entry) {
-  const role = entry && typeof entry.role === 'string' ? entry.role : ''
-  const markdown = entry && typeof entry.markdown === 'string' ? entry.markdown : ''
-  return orchestratorAnchorHash(role, markdown)
-}
-
 function mergeOrchestratorEarlierEntries(existing, incoming) {
   const older = Array.isArray(incoming) ? incoming : []
   const current = Array.isArray(existing) ? existing : []
-  const seen = new Set()
+  // Never dedupe by role+markdown: repeated short messages are distinct turns. The server's
+  // context anchor guarantees each earlier page ends strictly before the previous boundary.
   const merged = []
-  const push = (entry) => {
-    if (!entry || typeof entry !== 'object') return
-    const key = orchestratorBriefEntryKey(entry)
-    if (seen.has(key)) return
-    seen.add(key)
-    merged.push(entry)
+  for (const entry of older) {
+    if (entry && typeof entry === 'object') merged.push(entry)
   }
-  for (const entry of older) push(entry)
-  for (const entry of current) push(entry)
+  for (const entry of current) {
+    if (entry && typeof entry === 'object') merged.push(entry)
+  }
   return merged
 }
 
@@ -2612,6 +2604,7 @@ function createDecisionSession(chatId) {
       earlierLoading: false,
       earlierError: null,
       earlierEntries: [],
+      earlierCursor: null,
       hasMoreEarlier: false,
       windowLimited: false,
       seq: 0,
@@ -3213,14 +3206,26 @@ function renderOrchestratorBrief() {
 function syncOrchestratorBriefOverflow() {
   const detail = state.detail
   const brief = detail && detail.orchestratorBrief
-  if (!brief || !brief.data || brief.expanded) return
+  if (!brief || !brief.data || brief.expanded) {
+    syncOrchestratorBriefResizeObserver()
+    return
+  }
   const body = document.getElementById('orchestrator-brief-body')
-  if (!body) return
+  if (!body) {
+    syncOrchestratorBriefResizeObserver()
+    return
+  }
   const overflowing = orchestratorBriefOverflows(body)
-  if (brief.overflowing === overflowing) return
+  if (brief.overflowing === overflowing) {
+    syncOrchestratorBriefResizeObserver()
+    return
+  }
   brief.overflowing = overflowing
   const zone = document.getElementById('orchestrator-brief-zone')
-  if (!zone) return
+  if (!zone) {
+    syncOrchestratorBriefResizeObserver()
+    return
+  }
   zone.innerHTML = orchestratorBriefHtml()
   syncOrchestratorBriefResizeObserver()
 }
@@ -3459,6 +3464,7 @@ function renderDetailMain({ preserveScroll = true } = {}) {
   }
   detail.autoScrollPending = false
   syncOrchestratorBriefOverflow()
+  syncOrchestratorBriefResizeObserver()
 }
 
 function renderFooter() {
@@ -4008,6 +4014,7 @@ function renderApp() {
   renderHeader()
   renderView()
   renderFooter()
+  syncOrchestratorBriefResizeObserver()
 }
 
 /* ------------------------------------------------------------------ routing */
@@ -4641,6 +4648,7 @@ async function loadOrchestratorBrief() {
   // A main-brief refresh invalidates in-flight earlier pages and resets their pages/cursor.
   brief.earlierSeq = (Number(brief.earlierSeq) || 0) + 1
   brief.earlierEntries = []
+  brief.earlierCursor = null
   brief.earlierOpen = false
   brief.earlierLoading = false
   brief.earlierError = null
@@ -4726,8 +4734,18 @@ async function loadOrchestratorEarlier({ beforeIndex = null, beforeAnchor = null
       renderOrchestratorBrief()
       return
     }
+    const paginationLoadError =
+      typeof payload.loadError === 'string' ? payload.loadError.trim() : ''
+    if (paginationLoadError.length > 0) {
+      // A degraded pagination response must preserve existing history, cursor and hasMore.
+      brief.earlierLoading = false
+      brief.earlierError = paginationLoadError
+      renderOrchestratorBrief()
+      return
+    }
     if (payload.windowShifted === true) {
       brief.earlierEntries = []
+      brief.earlierCursor = null
       brief.hasMoreEarlier = false
       brief.windowLimited = payload.windowLimited === true
       brief.earlierLoading = false
@@ -4739,6 +4757,10 @@ async function loadOrchestratorEarlier({ beforeIndex = null, beforeAnchor = null
     brief.earlierEntries = mergeOrchestratorEarlierEntries(brief.earlierEntries, incoming)
     brief.hasMoreEarlier = payload.hasMoreEarlier === true
     brief.windowLimited = payload.windowLimited === true
+    brief.earlierCursor =
+      typeof payload.earlierCursor === 'string' && payload.earlierCursor.trim().length > 0
+        ? payload.earlierCursor.trim()
+        : orchestratorEarlierAnchor(brief.earlierEntries)
     brief.earlierLoading = false
     brief.earlierError = null
     renderOrchestratorBrief()
@@ -6005,7 +6027,7 @@ function handleClick(event) {
       if (cursor === null) return
       void loadOrchestratorEarlier({
         beforeIndex: cursor,
-        beforeAnchor: orchestratorEarlierAnchor(brief.earlierEntries),
+        beforeAnchor: brief.earlierCursor || orchestratorEarlierAnchor(brief.earlierEntries),
       })
       return
     }
@@ -6015,7 +6037,7 @@ function handleClick(event) {
       if (brief.earlierLoading) return
       void loadOrchestratorEarlier({
         beforeIndex: orchestratorEarlierCursor(brief.earlierEntries),
-        beforeAnchor: orchestratorEarlierAnchor(brief.earlierEntries),
+        beforeAnchor: brief.earlierCursor || orchestratorEarlierAnchor(brief.earlierEntries),
       })
       return
     }

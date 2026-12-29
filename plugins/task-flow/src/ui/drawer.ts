@@ -2145,17 +2145,9 @@ function mergeEarlierEntries(
   page: readonly NeedsYouExplanationEntry[],
   prepend: boolean,
 ): NeedsYouExplanationEntry[] {
-  const combined = prepend ? [...page, ...existing] : [...page]
-  const seen = new Set<string>()
-  const result: NeedsYouExplanationEntry[] = []
-  for (const entry of combined) {
-    // Dedupe by boundary fingerprint so an index drift across windows never duplicates a message.
-    const key = briefAnchorHash(entry.role, entry.markdown)
-    if (seen.has(key)) continue
-    seen.add(key)
-    result.push(entry)
-  }
-  return result
+  // Never dedupe by role+markdown: repeated short messages are distinct turns. The server's
+  // context anchor already guarantees each earlier page ends strictly before the boundary.
+  return prepend ? [...page, ...existing] : [...page]
 }
 
 function needsYouCallerLabel(code?: string, message?: string): string {
@@ -2935,7 +2927,7 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
           <div class="tf-ny-alerts${alerts ? '' : ' tf-hidden'}">${alerts}</div>
           <footer class="tf-ny-foot">
             <span class="tf-ny-foot__hint">可仅提交已填项，其余保留待确认</span>
-            <label class="tf-ny-now"><input type="checkbox" data-ny-now="1"${submitNow ? ' checked' : ''}><span>立即插队<span class="tf-ny-now__hint">不等待当前回合结束，立刻插入发送</span></span></label>
+            <label class="tf-ny-now"><input type="checkbox" data-ny-now="1"${submitNow ? ' checked' : ''}${effectiveClosed ? ' disabled' : ''}><span>立即插队<span class="tf-ny-now__hint">不等待当前回合结束，立刻插入发送</span></span></label>
             <div class="tf-ny-foot__actions">
               <button class="tf-ny-later" type="button" data-ny="later">稍后处理</button>
               <button class="tf-ny-submit" type="button" data-ny="submit"${summary.disabled ? ' disabled' : ''}${submitting ? ' aria-busy="true"' : ''}>${summary.label}</button>
@@ -3138,13 +3130,15 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
         includeOrchestratorBrief: true,
       })
       if (!open || token !== briefRequestSeq || session !== sessionToken || requestChatId !== chatId) return
+      const prevClosed = closed || briefState.brief?.closed === true
       briefState.loading = false
       briefState.error = null
       applyBriefPayload(answer, false)
       const cards = buildNeedsYouCards(answer)
       const modeBefore = viewMode
       applyModeFromContext(answer, cards)
-      if (viewMode !== modeBefore) render()
+      const nextClosed = closed || briefState.brief?.closed === true
+      if (viewMode !== modeBefore || prevClosed !== nextClosed) render()
       else renderBriefSection()
     } catch (failure) {
       if (!open || token !== briefRequestSeq || session !== sessionToken || requestChatId !== chatId) return
@@ -3195,6 +3189,14 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
       briefState.earlierLoading = false
       briefState.earlierError = null
       if (brief) {
+        const earlierLoadError = typeof brief.loadError === 'string' ? brief.loadError.trim() : ''
+        if (earlierLoadError.length > 0) {
+          // A pagination request that degraded to loadError must never overwrite existing history,
+          // its cursor or hasMoreEarlier; keep them and surface the error with a retry CTA.
+          briefState.earlierError = earlierLoadError
+          renderBriefSection()
+          return
+        }
         if (brief.windowShifted === true) {
           briefState.earlierLoaded = false
           briefState.earlierEntries = []
@@ -3213,7 +3215,10 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
         )
         briefState.earlierEntries = merged
         briefState.earlierHasMore = brief.hasMoreEarlier === true
-        briefState.earlierCursor = earlierAnchorOf(merged) ?? brief.earlierCursor ?? anchor
+        briefState.earlierCursor =
+          typeof brief.earlierCursor === 'string' && brief.earlierCursor.trim().length > 0
+            ? brief.earlierCursor.trim()
+            : (earlierAnchorOf(merged) ?? anchor)
         briefState.earlierWindowLimited = brief.windowLimited === true
         renderBriefSection()
         return

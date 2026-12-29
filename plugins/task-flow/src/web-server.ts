@@ -630,7 +630,7 @@ function buildRoute(
           let earlierBeforeAnchor: string | undefined
           if (earlierBeforeAnchorRaw !== null && earlierBeforeAnchorRaw.trim() !== '') {
             const trimmedAnchor = earlierBeforeAnchorRaw.trim()
-            if (!/^\d+:[0-9a-f]{8}$/i.test(trimmedAnchor) || trimmedAnchor.length > 24) {
+            if (!/^\d+:[0-9a-f]{8}(?::[0-9a-f]{8})?$/i.test(trimmedAnchor) || trimmedAnchor.length > 40) {
               throw new MobileHttpError(400, 'invalid_before_anchor', '更早对话锚点无效')
             }
             earlierBeforeAnchor = trimmedAnchor
