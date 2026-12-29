@@ -213,10 +213,14 @@ function withRuntime(): {
 } {
   const prevDocument = (globalThis as { document?: unknown }).document
   const prevOrca = (globalThis as { orca?: unknown }).orca
+  const prevWindow = (globalThis as { window?: unknown }).window
+  const prevResizeObserver = (globalThis as { ResizeObserver?: unknown }).ResizeObserver
   return {
     restore() {
       ;(globalThis as { document?: unknown }).document = prevDocument
       ;(globalThis as { orca?: unknown }).orca = prevOrca
+      ;(globalThis as { window?: unknown }).window = prevWindow
+      ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = prevResizeObserver
     },
   }
 }
@@ -481,14 +485,13 @@ test('scene A earlier dialogue paginates with includeEarlier and windowLimited h
     await tick()
     html = harness.getHtml()
     const secondEarlier = calls.filter((call) => call.name === 'taskflow.getNeedsYouContext').slice(-1)[0]
-    assert.deepEqual(secondEarlier?.input, {
-      chatId: 'chat-tf85',
-      source: 'orchestrator',
-      includeOrchestratorBrief: true,
-      includeEarlier: true,
-      earlierBeforeIndex: 18,
-      earlierLimit: 10,
-    })
+    assert.equal(secondEarlier?.input.chatId, 'chat-tf85')
+    assert.equal(secondEarlier?.input.source, 'orchestrator')
+    assert.equal(secondEarlier?.input.includeOrchestratorBrief, true)
+    assert.equal(secondEarlier?.input.includeEarlier, true)
+    assert.equal(secondEarlier?.input.earlierBeforeIndex, 18)
+    assert.match(String(secondEarlier?.input.earlierBeforeAnchor), /^18:[0-9a-f]{8}$/)
+    assert.equal(secondEarlier?.input.earlierLimit, 10)
     assert.match(html, /更早记录-8/)
     assert.match(html, /更早记录-17/)
     assert.match(html, /更早记录-27/)
@@ -796,6 +799,538 @@ test('scene B finish refusal keeps the drawer open with inline reasons, and succ
     assert.equal(drawer.isOpen(), false)
     assert.equal(closedCalls, 1)
     assert.equal(harness.getHtml(), '')
+  } finally {
+    runtime.restore()
+  }
+})
+
+test('#85 FIX1 P1-3 翻页响应只更新历史区且主刷新作废在途 earlier 并重置游标', async () => {
+  const runtime = withRuntime()
+  const harness = makeFakeRoot()
+  let earlierResolve: ((value: unknown) => void) | null = null
+  let earlierMode: 'defer-rollback' | 'fresh-history-only' = 'defer-rollback'
+  let mainBrief = brief({
+    latestBurst: [{ role: 'assistant', markdown: '主区最新说明' }],
+    hasMoreEarlier: true,
+  })
+  const calls = installOrca({
+    onContext: (input) => {
+      if (input.includeEarlier === true) {
+        if (earlierMode === 'defer-rollback') {
+          return new Promise((resolve) => {
+            earlierResolve = resolve
+          })
+        }
+        return context({
+          closed: true,
+          orchestratorBrief: brief({
+            closed: true,
+            waitingForReply: false,
+            latestUserMarkdown: '不应回写',
+            latestBurst: [{ role: 'assistant', markdown: '不应回写主区' }],
+            earlierEntries: [entry(18, '更早记录-18')],
+            hasMoreEarlier: false,
+          }),
+        })
+      }
+      return context({ orchestratorBrief: mainBrief })
+    },
+  })
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {})
+    drawer.open({ chatId: 'chat-tf85' })
+    await tick()
+    assert.match(harness.getHtml(), /主区最新说明/)
+    harness.handlers.click!({ target: actionTarget({ ny: 'brief-earlier' }) })
+    await tick()
+    assert.ok(earlierResolve, 'earlier request is in flight')
+    const resolveStale = earlierResolve!
+    earlierResolve = null
+
+    mainBrief = brief({
+      waitingForReply: true,
+      latestUserMarkdown: '等待回复中的提问',
+      latestBurst: [{ role: 'assistant', markdown: '刷新后的主区说明' }],
+      hasMoreEarlier: false,
+    })
+    harness.handlers.click!({ target: actionTarget({ ny: 'brief-refresh' }) })
+    await tick()
+    let html = harness.getHtml()
+    assert.match(html, /刷新后的主区说明/)
+    assert.match(html, /等待 编排助手 回复/)
+
+    // Stale earlier page resolves after the main refresh: it must be discarded entirely.
+    resolveStale(
+      context({
+        orchestratorBrief: brief({
+          waitingForReply: false,
+          latestBurst: [{ role: 'assistant', markdown: '陈旧回滚说明' }],
+          earlierEntries: [entry(18, '陈旧更早记录')],
+          hasMoreEarlier: true,
+        }),
+      }),
+    )
+    await tick()
+    html = harness.getHtml()
+    assert.doesNotMatch(html, /陈旧回滚说明/)
+    assert.doesNotMatch(html, /陈旧更早记录/)
+    assert.match(html, /刷新后的主区说明/)
+    assert.match(html, /等待 编排助手 回复/)
+
+    // A fresh earlier response may update history fields only; main brief/closed stay authoritative.
+    earlierMode = 'fresh-history-only'
+    harness.handlers.click!({ target: actionTarget({ ny: 'brief-earlier' }) })
+    await tick()
+    html = harness.getHtml()
+    assert.match(html, /更早记录-18/)
+    assert.match(html, /刷新后的主区说明/)
+    assert.match(html, /等待 编排助手 回复/)
+    assert.match(html, /等待回复中的提问/)
+    assert.doesNotMatch(html, /不应回写主区/)
+    assert.doesNotMatch(html, /该会话已关闭/)
+    const lastEarlier = calls.filter((call) => call.input.includeEarlier === true).slice(-1)[0]
+    assert.equal(lastEarlier?.input.earlierBeforeAnchor, undefined, 'reset page starts without a cursor')
+    assert.equal(lastEarlier?.input.earlierBeforeIndex, undefined)
+  } finally {
+    runtime.restore()
+  }
+})
+
+test('#85 FIX1 P1-4 场景 A 简报 loadError 就地显示失败与重试，表单保持可答', async () => {
+  const runtime = withRuntime()
+  const harness = makeFakeRoot()
+  let retried = false
+  const calls = installOrca({
+    onContext: () => {
+      if (!retried) {
+        return context({
+          orchestratorBrief: brief({
+            loadError: '读取会话消息失败：boom',
+            latestBurst: [],
+          }),
+        })
+      }
+      return context({
+        orchestratorBrief: brief({
+          latestBurst: [{ role: 'assistant', markdown: '重试后的说明正文' }],
+        }),
+      })
+    },
+  })
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {})
+    drawer.open({ chatId: 'chat-tf85' })
+    await tick()
+    let html = harness.getHtml()
+    assert.match(html, /读取最新说明失败：读取会话消息失败：boom/)
+    assert.match(html, /data-ny="brief-retry"/)
+    assert.doesNotMatch(html, /暂未读取到 编排助手/)
+    assert.match(html, /data-card-key="item:501"/)
+    assert.doesNotMatch(html, /data-ny-answer="0"[^>]*disabled/)
+    assert.doesNotMatch(html, /tf-ny-closed-banner/)
+    retried = true
+    harness.handlers.click!({ target: actionTarget({ ny: 'brief-retry' }) })
+    await tick()
+    html = harness.getHtml()
+    assert.match(html, /重试后的说明正文/)
+    assert.doesNotMatch(html, /读取最新说明失败/)
+    assert.match(html, /data-card-key="item:501"/)
+    assert.equal(calls.filter((call) => call.name === 'taskflow.getNeedsYouContext').length, 2)
+  } finally {
+    runtime.restore()
+  }
+})
+
+test('#85 FIX1 P2-1 IME 组合输入期间 Cmd/Ctrl+Enter 不发送，普通 Cmd+Enter 仍发送', async () => {
+  const runtime = withRuntime()
+  const harness = makeFakeRoot()
+  let sendCount = 0
+  installOrca({
+    onContext: () =>
+      context({
+        items: [],
+        storedDecisions: [],
+        question: { text: '', gist: '交付总结', decisions: [], imageCount: 0 },
+        orchestratorBrief: brief({
+          latestBurst: [{ role: 'assistant', markdown: '交付总结正文。' }],
+        }),
+      }),
+    onSend: () => {
+      sendCount += 1
+      return { ok: true, requestId: 'req-ime' }
+    },
+  })
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {})
+    drawer.open({ chatId: 'chat-tf85', cardId: 'card-85', isDeliveredPendingClose: true })
+    await tick()
+    harness.handlers.input!({ target: replyInputTarget('请继续推进') })
+    let prevented = false
+    harness.handlers.keydown!({
+      target: replyInputTarget('请继续推进'),
+      metaKey: true,
+      key: 'Enter',
+      isComposing: true,
+      keyCode: 13,
+      preventDefault() {
+        prevented = true
+      },
+    })
+    await tick()
+    assert.equal(sendCount, 0)
+    assert.equal(prevented, false)
+    harness.handlers.keydown!({
+      target: replyInputTarget('请继续推进'),
+      ctrlKey: true,
+      key: 'Enter',
+      isComposing: false,
+      keyCode: 229,
+      preventDefault() {},
+    })
+    await tick()
+    assert.equal(sendCount, 0)
+    harness.handlers.keydown!({
+      target: replyInputTarget('请继续推进'),
+      metaKey: true,
+      key: 'Enter',
+      isComposing: false,
+      keyCode: 13,
+      preventDefault() {},
+    })
+    await tick()
+    assert.equal(sendCount, 1)
+  } finally {
+    runtime.restore()
+  }
+})
+
+test('#85 FIX1 P2-2 发送遇 409 chat_closed 保留草稿并锁定输入/复选框/发送为只读', async () => {
+  const runtime = withRuntime()
+  const harness = makeFakeRoot()
+  installOrca({
+    onContext: () =>
+      context({
+        items: [],
+        storedDecisions: [],
+        question: { text: '', gist: '交付总结', decisions: [], imageCount: 0 },
+        orchestratorBrief: brief({
+          latestBurst: [{ role: 'assistant', markdown: '已交付总结。' }],
+        }),
+      }),
+    onSend: () => {
+      throw Object.assign(new Error('该会话已关闭'), { code: 'chat_closed', status: 409 })
+    },
+  })
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {
+      onFinishCard: () => ({ ok: true }),
+    })
+    drawer.open({ chatId: 'chat-tf85', cardId: 'card-85', isDeliveredPendingClose: true })
+    await tick()
+    harness.handlers.input!({ target: replyInputTarget('请补充验收清单') })
+    harness.handlers.click!({ target: actionTarget({ ny: 'reply-send' }) })
+    await tick()
+    const html = harness.getHtml()
+    assert.match(html, /该会话已关闭，仅支持查看历史/)
+    assert.match(html, /data-ny-reply="1"[^>]*disabled/)
+    assert.match(html, /data-ny-reply="1"[^>]*>请补充验收清单<\/textarea>/)
+    assert.match(html, /data-ny-reply-now="1"[^>]*disabled/)
+    assert.match(html, /data-ny="reply-send"[^>]*disabled/)
+    assert.doesNotMatch(html, /data-ny="reply-retry"/)
+    assert.match(html, /data-ny="finish"(?![^>]*disabled)/)
+  } finally {
+    runtime.restore()
+  }
+})
+
+test('#85 FIX1 P2-3 翻页携带边界锚点且跨索引漂移按指纹去重', async () => {
+  const runtime = withRuntime()
+  const harness = makeFakeRoot()
+  const calls = installOrca({
+    onContext: (input) => {
+      if (input.includeEarlier === true) {
+        if (typeof input.earlierBeforeAnchor === 'string') {
+          return context({
+            orchestratorBrief: brief({
+              earlierEntries: [
+                { role: 'assistant', markdown: '更早一条', index: 6 },
+                { role: 'assistant', markdown: '漂移重复条目', index: 7 },
+              ],
+              hasMoreEarlier: false,
+            }),
+          })
+        }
+        return context({
+          orchestratorBrief: brief({
+            earlierEntries: [
+              { role: 'assistant', markdown: '漂移重复条目', index: 8 },
+              { role: 'assistant', markdown: '本页末尾', index: 9 },
+            ],
+            hasMoreEarlier: true,
+          }),
+        })
+      }
+      return context({ orchestratorBrief: brief({ hasMoreEarlier: true }) })
+    },
+  })
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {})
+    drawer.open({ chatId: 'chat-tf85' })
+    await tick()
+    harness.handlers.click!({ target: actionTarget({ ny: 'brief-earlier' }) })
+    await tick()
+    harness.handlers.click!({ target: actionTarget({ ny: 'brief-earlier-more' }) })
+    await tick()
+    const secondCall = calls.filter((call) => call.input.includeEarlier === true).slice(-1)[0]
+    assert.match(String(secondCall?.input.earlierBeforeAnchor), /^8:[0-9a-f]{8}$/)
+    assert.equal(secondCall?.input.earlierBeforeIndex, 8)
+    const html = harness.getHtml()
+    assert.equal((html.match(/漂移重复条目/g) ?? []).length, 1, 'fingerprint dedupe collapses drifted duplicate')
+    assert.match(html, /更早一条/)
+    assert.match(html, /本页末尾/)
+  } finally {
+    runtime.restore()
+  }
+})
+
+test('#85 FIX1 P2-5 ResizeObserver 防抖重测溢出并在折叠/关闭时断连', async () => {
+  const runtime = withRuntime()
+  const harness = makeFakeRoot({ scrollHeight: 100, clientHeight: 100 })
+  const instances: Array<{
+    callback: () => void
+    target: unknown
+    disconnectCount: number
+  }> = []
+  class FakeResizeObserver {
+    callback: () => void
+    target: unknown = null
+    disconnectCount = 0
+    constructor(callback: () => void) {
+      this.callback = callback
+      instances.push(this)
+    }
+    observe(target: unknown) {
+      this.target = target
+    }
+    disconnect() {
+      this.disconnectCount += 1
+    }
+  }
+  ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = FakeResizeObserver
+  installOrca({
+    onContext: () =>
+      context({
+        orchestratorBrief: brief({
+          latestBurst: [{ role: 'assistant', markdown: '长说明正文。'.repeat(60) }],
+        }),
+      }),
+  })
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {})
+    drawer.open({ chatId: 'chat-tf85' })
+    await tick()
+    assert.equal(instances.length, 1)
+    assert.equal(instances[0]!.target, harness.bodyMeasure)
+    assert.doesNotMatch(harness.getHtml(), /tf-ny-brief__fade/)
+
+    harness.bodyMeasure.scrollHeight = 400
+    harness.bodyMeasure.clientHeight = 250
+    instances[0]!.callback()
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    assert.match(harness.getHtml(), /tf-ny-brief__fade/)
+    assert.match(harness.getHtml(), /data-ny="brief-expand"/)
+
+    // Expanding disconnects the observer; collapsing re-attaches a fresh one.
+    harness.handlers.click!({ target: actionTarget({ ny: 'brief-expand' }) })
+    assert.ok(instances[0]!.disconnectCount >= 1)
+    assert.equal(instances.length, 1)
+    harness.handlers.click!({ target: actionTarget({ ny: 'brief-expand' }) })
+    assert.equal(instances.length, 2)
+    const attached = instances[1]!
+    harness.handlers.click!({ target: actionTarget({ ny: 'close' }) })
+    assert.ok(attached.disconnectCount >= 1)
+    assert.equal(harness.getHtml(), '')
+  } finally {
+    runtime.restore()
+  }
+})
+
+test('#85 FIX1 P2-5 ResizeObserver 不可用时回退 window resize 并在关闭时移除监听', async () => {
+  const runtime = withRuntime()
+  const harness = makeFakeRoot({ scrollHeight: 100, clientHeight: 100 })
+  ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = undefined
+  const listeners: Record<string, Array<(event: unknown) => void>> = { resize: [] }
+  const removed: string[] = []
+  ;(globalThis as { window?: unknown }).window = {
+    addEventListener(type: string, handler: (event: unknown) => void) {
+      listeners[type] = listeners[type] ?? []
+      listeners[type]!.push(handler)
+    },
+    removeEventListener(type: string, handler: (event: unknown) => void) {
+      removed.push(type)
+      const list = listeners[type] ?? []
+      const index = list.indexOf(handler)
+      if (index >= 0) list.splice(index, 1)
+    },
+  }
+  installOrca({
+    onContext: () =>
+      context({
+        orchestratorBrief: brief({
+          latestBurst: [{ role: 'assistant', markdown: '长说明正文。'.repeat(60) }],
+        }),
+      }),
+  })
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {})
+    drawer.open({ chatId: 'chat-tf85' })
+    await tick()
+    assert.equal(listeners.resize!.length, 1)
+    harness.bodyMeasure.scrollHeight = 400
+    harness.bodyMeasure.clientHeight = 250
+    listeners.resize![0]!({})
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    assert.match(harness.getHtml(), /data-ny="brief-expand"/)
+    drawer.close()
+    assert.equal(listeners.resize!.length, 0)
+    assert.ok(removed.includes('resize'))
+  } finally {
+    runtime.restore()
+  }
+})
+
+function makeLiveDomHarness() {
+  const handlers: Record<string, FakeHandler> = {}
+  let rootHtml = ''
+  let rootRenderCount = 0
+  let regionRenderCount = 0
+  let regionHtml = ''
+  const cardNode: any = {
+    dataset: { cardKey: 'item:501' },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  }
+  const bodyMeasure = { scrollHeight: 0, clientHeight: 0 }
+  const region: any = {
+    get innerHTML() {
+      return regionHtml
+    },
+    set innerHTML(value: string) {
+      regionHtml = value
+      regionRenderCount += 1
+    },
+  }
+  const root: any = {
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    addEventListener(type: string, handler: FakeHandler) {
+      handlers[type] = handler
+    },
+    get innerHTML() {
+      return rootHtml
+    },
+    set innerHTML(value: string) {
+      rootHtml = value
+      rootRenderCount += 1
+      // A full render replaces the form controls with fresh DOM nodes.
+      textarea = makeTextarea()
+    },
+    querySelector(selector: string) {
+      if (selector === '[data-ny-brief-region]') return region
+      if (selector === '[data-ny-brief-body]') return bodyMeasure
+      if (selector.includes('[data-ny-answer="0"]')) return textarea
+      return null
+    },
+    querySelectorAll(selector: string) {
+      if (selector === '[data-card-key]') return [cardNode]
+      return []
+    },
+    contains(node: unknown) {
+      return node === textarea || node === region
+    },
+  }
+  let textarea: any = null
+  function makeTextarea() {
+    return {
+      dataset: { nyAnswer: '0' },
+      value: '',
+      selectionStart: 0,
+      selectionEnd: 0,
+      closest(selector: string) {
+        return selector === '[data-card-key]' ? cardNode : null
+      },
+      focus() {
+        ;(globalThis as { document?: { activeElement?: unknown } }).document!.activeElement = textarea
+      },
+    }
+  }
+  const document = {
+    activeElement: null as unknown,
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  }
+  ;(globalThis as { document?: unknown }).document = document
+  return {
+    root,
+    handlers,
+    document,
+    getTextarea: () => textarea,
+    getRootRenderCount: () => rootRenderCount,
+    getRegionRenderCount: () => regionRenderCount,
+    getRegionHtml: () => regionHtml,
+    getRootHtml: () => rootHtml,
+  }
+}
+
+test('#85 FIX1 P2-6 翻页只更新简报区域，保留 textarea 实例、选区、焦点与草稿', async () => {
+  const runtime = withRuntime()
+  const harness = makeLiveDomHarness()
+  installOrca({
+    onContext: (input) => {
+      if (input.includeEarlier === true) {
+        return context({
+          orchestratorBrief: brief({
+            earlierEntries: [
+              { role: 'assistant', markdown: '更早记录三十', index: 30 },
+              { role: 'assistant', markdown: '更早记录三十一', index: 31 },
+            ],
+            hasMoreEarlier: false,
+          }),
+        })
+      }
+      return context({
+        orchestratorBrief: brief({
+          latestBurst: [{ role: 'assistant', markdown: '当前最新说明' }],
+          hasMoreEarlier: true,
+        }),
+      })
+    },
+  })
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {})
+    drawer.open({ chatId: 'chat-tf85' })
+    await tick()
+    const textarea = harness.getTextarea()
+    assert.ok(textarea, 'initial render created a textarea')
+    harness.handlers.input!({ target: Object.assign(textarea, { value: '未提交的草稿' }) })
+    textarea.selectionStart = 2
+    textarea.selectionEnd = 5
+    harness.document.activeElement = textarea
+    const rootRendersBefore = harness.getRootRenderCount()
+    const regionRendersBefore = harness.getRegionRenderCount()
+
+    harness.handlers.click!({ target: actionTarget({ ny: 'brief-earlier' }) })
+    await tick()
+    assert.equal(harness.getRootRenderCount(), rootRendersBefore, 'no full-page innerHTML render')
+    assert.ok(harness.getRegionRenderCount() > regionRendersBefore, 'brief region updated locally')
+    assert.equal(harness.getTextarea(), textarea, 'textarea node identity preserved')
+    assert.equal(textarea.value, '未提交的草稿', 'draft persisted')
+    assert.equal(textarea.selectionStart, 2)
+    assert.equal(textarea.selectionEnd, 5)
+    assert.equal(harness.document.activeElement, textarea, 'focus preserved')
+    assert.match(harness.getRegionHtml(), /更早记录三十/)
+    assert.match(harness.getRegionHtml(), /更早记录三十一/)
+    assert.match(harness.getRegionHtml(), /当前最新说明/)
   } finally {
     runtime.restore()
   }

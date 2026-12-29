@@ -851,6 +851,9 @@ function needsYouContextPath(chatId, opts) {
       params.set('earlierBeforeIndex', String(Math.trunc(beforeIndex)))
     }
   }
+  if (typeof options.earlierBeforeAnchor === 'string' && options.earlierBeforeAnchor.trim().length > 0) {
+    params.set('earlierBeforeAnchor', options.earlierBeforeAnchor.trim())
+  }
   if (options.earlierLimit !== undefined && options.earlierLimit !== null) {
     const earlierLimit = Number(options.earlierLimit)
     if (Number.isFinite(earlierLimit)) {
@@ -876,15 +879,28 @@ function orchestratorBriefLatestEntries(brief) {
   )
 }
 
-function orchestratorBriefEntryKey(entry) {
-  if (entry && entry.index !== undefined && entry.index !== null) {
-    const index = Number(entry.index)
-    if (Number.isFinite(index)) return `i:${index}`
+function orchestratorAnchorHash(role, markdown) {
+  const input = `${String(role || '')}\0${String(markdown || '')}`
+  let hash = 0x811c9dc5
+  for (let index = 0; index < input.length; index += 1) {
+    hash ^= input.charCodeAt(index)
+    hash = Math.imul(hash, 0x01000193) >>> 0
   }
-  const markdown = entry && typeof entry.markdown === 'string' ? entry.markdown : ''
-  const timestamp = entry && typeof entry.timestamp === 'string' ? entry.timestamp : ''
+  return hash.toString(16).padStart(8, '0')
+}
+
+function orchestratorEntryAnchor(entry) {
+  const index = entry && entry.index !== undefined && entry.index !== null ? Number(entry.index) : 0
+  const safeIndex = Number.isFinite(index) && index > 0 ? Math.trunc(index) : 0
   const role = entry && typeof entry.role === 'string' ? entry.role : ''
-  return `m:${role}:${timestamp}:${markdown}`
+  const markdown = entry && typeof entry.markdown === 'string' ? entry.markdown : ''
+  return `${safeIndex}:${orchestratorAnchorHash(role, markdown)}`
+}
+
+function orchestratorBriefEntryKey(entry) {
+  const role = entry && typeof entry.role === 'string' ? entry.role : ''
+  const markdown = entry && typeof entry.markdown === 'string' ? entry.markdown : ''
+  return orchestratorAnchorHash(role, markdown)
 }
 
 function mergeOrchestratorEarlierEntries(existing, incoming) {
@@ -902,6 +918,16 @@ function mergeOrchestratorEarlierEntries(existing, incoming) {
   for (const entry of older) push(entry)
   for (const entry of current) push(entry)
   return merged
+}
+
+function orchestratorEarlierAnchor(entries) {
+  const list = Array.isArray(entries) ? entries : []
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') continue
+    if (typeof entry.markdown !== 'string' || entry.markdown.trim().length === 0) continue
+    return orchestratorEntryAnchor(entry)
+  }
+  return null
 }
 
 function orchestratorEarlierCursor(entries) {
@@ -2643,6 +2669,7 @@ function clearDecisionTransientLoading(detail) {
   }
   const brief = detail.orchestratorBrief
   if (brief) {
+    disconnectOrchestratorBriefResizeObserver()
     brief.seq = (Number(brief.seq) || 0) + 1
     brief.earlierSeq = (Number(brief.earlierSeq) || 0) + 1
     brief.loading = false
@@ -2970,12 +2997,14 @@ function orchestratorBriefHtml() {
   const refreshLabel = brief.loading ? '刷新中…' : '刷新'
   const refreshDisabled = brief.loading ? ' disabled' : ''
   const entries = data ? orchestratorBriefLatestEntries(data) : []
+  const loadError = data && typeof data.loadError === 'string' ? data.loadError.trim() : ''
   const countHtml =
     data && entries.length > 0
       ? `<span class="orchestrator-brief__count">${entries.length} 条消息</span>`
       : ''
   const showEarlierToggle = Boolean(
     data &&
+      !loadError &&
       (data.hasMoreEarlier === true || brief.earlierOpen || brief.earlierEntries.length > 0),
   )
   const earlierButton = showEarlierToggle
@@ -3012,12 +3041,13 @@ function orchestratorBriefHtml() {
         <button class="orchestrator-brief__action" type="button" data-action="refresh-orchestrator-brief"${refreshDisabled}>${esc(refreshLabel)}</button>
       </div>`
     : ''
-  const errorHtml = brief.error
-    ? `<div class="orchestrator-brief__error" role="alert" data-role="orchestrator-brief-error">${icon('warning', 14)}<span>读取最新说明失败：${esc(brief.error)}</span><button class="orchestrator-brief__action" type="button" data-action="retry-orchestrator-brief">重试</button></div>`
+  const errorText = brief.error || loadError
+  const errorHtml = errorText
+    ? `<div class="orchestrator-brief__error" role="alert" data-role="orchestrator-brief-error">${icon('warning', 14)}<span>读取最新说明失败：${esc(errorText)}</span><button class="orchestrator-brief__action" type="button" data-action="retry-orchestrator-brief">重试</button></div>`
     : ''
 
   let contentHtml = ''
-  if (entries.length === 0) {
+  if (entries.length === 0 && !loadError) {
     contentHtml = `<div class="orchestrator-brief__empty" data-role="orchestrator-brief-empty">
         <p class="orchestrator-brief__empty-text">暂无可读的回复记录，可刷新重试或去原对话查看。</p>
         <div class="orchestrator-brief__state-actions">
@@ -3025,7 +3055,7 @@ function orchestratorBriefHtml() {
           <button class="orchestrator-brief__action" type="button" ${originAttrs}>去原对话 ↗</button>
         </div>
       </div>`
-  } else {
+  } else if (entries.length > 0) {
     const collapsed = !brief.expanded
     const entryHtml = entries
       .map(
@@ -3084,16 +3114,100 @@ function orchestratorBriefHtml() {
   </section>`
 }
 
+let orchestratorBriefResizeObserver = null
+let orchestratorBriefResizeTarget = null
+let orchestratorBriefResizeWindowHandler = null
+let orchestratorBriefResizeTimer = null
+
+function disconnectOrchestratorBriefResizeObserver() {
+  if (orchestratorBriefResizeObserver) {
+    try {
+      orchestratorBriefResizeObserver.disconnect()
+    } catch (error) {
+      // Ignore teardown errors from partially torn-down DOM.
+    }
+    orchestratorBriefResizeObserver = null
+  }
+  if (orchestratorBriefResizeWindowHandler) {
+    if (window && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('resize', orchestratorBriefResizeWindowHandler)
+    }
+    orchestratorBriefResizeWindowHandler = null
+  }
+  if (orchestratorBriefResizeTimer !== null) {
+    clearTimeout(orchestratorBriefResizeTimer)
+    orchestratorBriefResizeTimer = null
+  }
+  orchestratorBriefResizeTarget = null
+}
+
+function orchestratorBriefResizeDebounced() {
+  if (orchestratorBriefResizeTimer !== null) clearTimeout(orchestratorBriefResizeTimer)
+  orchestratorBriefResizeTimer = setTimeout(() => {
+    orchestratorBriefResizeTimer = null
+    if (state.view !== 'detail' || !state.detail) return
+    syncOrchestratorBriefOverflow()
+  }, 80)
+}
+
+function syncOrchestratorBriefResizeObserver() {
+  const detail = state.detail
+  const brief = detail && detail.orchestratorBrief
+  const shouldObserve = Boolean(
+    state.view === 'detail' &&
+      brief &&
+      brief.data &&
+      !brief.expanded &&
+      orchestratorBriefLatestEntries(brief.data).length > 0,
+  )
+  if (!shouldObserve) {
+    disconnectOrchestratorBriefResizeObserver()
+    return
+  }
+  const body = document.getElementById('orchestrator-brief-body')
+  if (!body) {
+    disconnectOrchestratorBriefResizeObserver()
+    return
+  }
+  if (
+    orchestratorBriefResizeTarget === body &&
+    (orchestratorBriefResizeObserver || orchestratorBriefResizeWindowHandler)
+  ) {
+    return
+  }
+  disconnectOrchestratorBriefResizeObserver()
+  orchestratorBriefResizeTarget = body
+  const ObserverCtor = typeof ResizeObserver !== 'undefined' ? ResizeObserver : null
+  if (ObserverCtor) {
+    try {
+      orchestratorBriefResizeObserver = new ObserverCtor(() => orchestratorBriefResizeDebounced())
+      orchestratorBriefResizeObserver.observe(body)
+      return
+    } catch (error) {
+      orchestratorBriefResizeObserver = null
+    }
+  }
+  if (window && typeof window.addEventListener === 'function') {
+    orchestratorBriefResizeWindowHandler = () => orchestratorBriefResizeDebounced()
+    window.addEventListener('resize', orchestratorBriefResizeWindowHandler)
+  }
+}
+
 function renderOrchestratorBrief() {
   const zone = document.getElementById('orchestrator-brief-zone')
-  if (!zone) return
+  if (!zone) {
+    disconnectOrchestratorBriefResizeObserver()
+    return
+  }
   const brief = state.detail && state.detail.orchestratorBrief
   if (!brief) {
+    disconnectOrchestratorBriefResizeObserver()
     zone.innerHTML = ''
     return
   }
   zone.innerHTML = orchestratorBriefHtml()
   syncOrchestratorBriefOverflow()
+  syncOrchestratorBriefResizeObserver()
 }
 
 function syncOrchestratorBriefOverflow() {
@@ -3108,6 +3222,7 @@ function syncOrchestratorBriefOverflow() {
   const zone = document.getElementById('orchestrator-brief-zone')
   if (!zone) return
   zone.innerHTML = orchestratorBriefHtml()
+  syncOrchestratorBriefResizeObserver()
 }
 
 function decisionZoneHtml(card) {
@@ -3924,6 +4039,7 @@ function updateUrl({ push = false } = {}) {
 
 function showBoard({ updateUrl: update = true } = {}) {
   stopDecisionPoll()
+  disconnectOrchestratorBriefResizeObserver()
   clearDecisionTransientLoading(state.detail)
   state.view = 'board'
   state.openCardId = null
@@ -3943,6 +4059,7 @@ function showDetail(cardId, { push = false, initial = false } = {}) {
     return
   }
   stopDecisionPoll()
+  disconnectOrchestratorBriefResizeObserver()
   clearDecisionTransientLoading(state.detail)
   state.view = 'detail'
   state.openCardId = cardId
@@ -3986,6 +4103,7 @@ function showBotChat(cardId, chatId, botName, botId, { push = false, from = null
   }
   const fromView = from || (state.view === 'detail' ? 'detail' : 'board')
   stopDecisionPoll()
+  disconnectOrchestratorBriefResizeObserver()
   clearDecisionTransientLoading(state.detail)
   state.view = 'chat'
   state.openCardId = cardId
@@ -4022,6 +4140,7 @@ function showWorker(dispatchId, { cardId, ownerChatId = '', ownerBotName = '', t
     showToast('找不到该 Worker')
     return
   }
+  disconnectOrchestratorBriefResizeObserver()
   state.view = 'worker'
   state.openCardId = cardId
   state.chat = null
@@ -4519,6 +4638,12 @@ async function loadOrchestratorBrief() {
   if (!isNeedsReviewState(card, detail.decision)) return
   const brief = detail.orchestratorBrief
   const seq = ++brief.seq
+  // A main-brief refresh invalidates in-flight earlier pages and resets their pages/cursor.
+  brief.earlierSeq = (Number(brief.earlierSeq) || 0) + 1
+  brief.earlierEntries = []
+  brief.earlierOpen = false
+  brief.earlierLoading = false
+  brief.earlierError = null
   brief.loading = true
   brief.error = null
   if (!detail.chatId) {
@@ -4567,7 +4692,7 @@ async function loadOrchestratorBrief() {
   }
 }
 
-async function loadOrchestratorEarlier({ beforeIndex = null } = {}) {
+async function loadOrchestratorEarlier({ beforeIndex = null, beforeAnchor = null } = {}) {
   if (state.view !== 'detail' || !state.detail) return
   const detail = state.detail
   const brief = detail.orchestratorBrief
@@ -4582,6 +4707,9 @@ async function loadOrchestratorEarlier({ beforeIndex = null } = {}) {
     includeEarlier: true,
     earlierLimit: 10,
   }
+  if (typeof beforeAnchor === 'string' && beforeAnchor.trim().length > 0) {
+    options.earlierBeforeAnchor = beforeAnchor.trim()
+  }
   if (beforeIndex !== null && beforeIndex !== undefined && Number.isFinite(Number(beforeIndex))) {
     options.earlierBeforeIndex = Math.max(0, Math.trunc(Number(beforeIndex)))
   }
@@ -4595,6 +4723,15 @@ async function loadOrchestratorEarlier({ beforeIndex = null } = {}) {
     if (!payload) {
       brief.earlierLoading = false
       brief.earlierError = '响应缺少更早对话'
+      renderOrchestratorBrief()
+      return
+    }
+    if (payload.windowShifted === true) {
+      brief.earlierEntries = []
+      brief.hasMoreEarlier = false
+      brief.windowLimited = payload.windowLimited === true
+      brief.earlierLoading = false
+      brief.earlierError = '历史窗口已变化，请刷新后重试'
       renderOrchestratorBrief()
       return
     }
@@ -5866,14 +6003,20 @@ function handleClick(event) {
       if (brief.earlierLoading) return
       const cursor = orchestratorEarlierCursor(brief.earlierEntries)
       if (cursor === null) return
-      void loadOrchestratorEarlier({ beforeIndex: cursor })
+      void loadOrchestratorEarlier({
+        beforeIndex: cursor,
+        beforeAnchor: orchestratorEarlierAnchor(brief.earlierEntries),
+      })
       return
     }
     case 'retry-orchestrator-earlier': {
       if (!state.detail || !state.detail.orchestratorBrief) return
       const brief = state.detail.orchestratorBrief
       if (brief.earlierLoading) return
-      void loadOrchestratorEarlier({ beforeIndex: orchestratorEarlierCursor(brief.earlierEntries) })
+      void loadOrchestratorEarlier({
+        beforeIndex: orchestratorEarlierCursor(brief.earlierEntries),
+        beforeAnchor: orchestratorEarlierAnchor(brief.earlierEntries),
+      })
       return
     }
     case 'view-source-quote':

@@ -74,6 +74,7 @@ export type MobileWebHandlers = {
     includeOrchestratorBrief?: boolean
     includeEarlier?: boolean
     earlierBeforeIndex?: number
+    earlierBeforeAnchor?: string
     earlierLimit?: number
   }): unknown
   getChatMessages?(input: { chatId: string; limit: number }): unknown
@@ -583,6 +584,7 @@ function buildRoute(
       const includeBriefRaw = searchParams.get('includeOrchestratorBrief')
       const includeEarlierRaw = searchParams.get('includeEarlier')
       const earlierBeforeIndexRaw = searchParams.get('earlierBeforeIndex')
+      const earlierBeforeAnchorRaw = searchParams.get('earlierBeforeAnchor')
       const earlierLimitRaw = searchParams.get('earlierLimit')
       return {
         label: 'GET /api/chat/:chatId/needs-you-context',
@@ -625,6 +627,14 @@ function buildRoute(
             }
             earlierBeforeIndex = parsed
           }
+          let earlierBeforeAnchor: string | undefined
+          if (earlierBeforeAnchorRaw !== null && earlierBeforeAnchorRaw.trim() !== '') {
+            const trimmedAnchor = earlierBeforeAnchorRaw.trim()
+            if (!/^\d+:[0-9a-f]{8}$/i.test(trimmedAnchor) || trimmedAnchor.length > 24) {
+              throw new MobileHttpError(400, 'invalid_before_anchor', '更早对话锚点无效')
+            }
+            earlierBeforeAnchor = trimmedAnchor
+          }
           let earlierLimit: number | undefined
           if (earlierLimitRaw !== null && earlierLimitRaw.trim() !== '') {
             const trimmed = earlierLimitRaw.trim()
@@ -643,6 +653,7 @@ function buildRoute(
             ...(includeOrchestratorBrief ? { includeOrchestratorBrief } : {}),
             ...(includeEarlier ? { includeEarlier } : {}),
             ...(earlierBeforeIndex !== undefined ? { earlierBeforeIndex } : {}),
+            ...(earlierBeforeAnchor !== undefined ? { earlierBeforeAnchor } : {}),
             ...(earlierLimit !== undefined ? { earlierLimit } : {}),
           })
         },

@@ -3240,20 +3240,45 @@ export function hardTrimSnapshot(snapshot: Snapshot): Snapshot {
   return bounded
 }
 
+const PROTOCOL_BLOCK_OPENER = /^(Payload|Agent\s*mail|Reply|tool|task-flow)(?=$|[\s:：\]])/i
+const MAIL_HEADER_LINE = /^[\s\u2500-\u257F─—=_-]{2,}\s*From\s*[:：]/u
+
+function protocolBlockOpenerAt(text: string, bracketIndex: number): RegExpExecArray | null {
+  if (text[bracketIndex] !== '[') return null
+  return PROTOCOL_BLOCK_OPENER.exec(text.slice(bracketIndex + 1))
+}
+
+/** True when raw text carries an internal protocol marker such as `[Agent mail]`/`[Payload:`/`[Reply:`. */
+function hasProtocolEnvelopeMarker(raw: string): boolean {
+  return /\[(?:Payload|Agent\s*mail|Reply|tool|task-flow)(?=$|[\s:：\]])/i.test(String(raw ?? ''))
+}
+
+/** True when raw text carries an explicit mail header (`──── From:` / `From:`) or protocol marker. */
+function hasInternalEnvelope(raw: string): boolean {
+  const text = String(raw ?? '').replace(/\r\n?/g, '\n')
+  if (hasProtocolEnvelopeMarker(text)) return true
+  for (const line of text.split('\n')) {
+    if (FROM_HEADER.test(line) || MAIL_HEADER_LINE.test(line)) return true
+  }
+  return false
+}
+
 /**
  * Remove bracketed protocol/system blocks that may contain nested `[]` and span multiple lines.
  * Only JSON `Payload` gets double-quote/escape-aware matching (and falls back to plain bracket
  * depth if its quote never closes); every other protocol block uses bracket depth alone so an
  * apostrophe inside prose (`[Reply: it's fine]`) cannot swallow the rest of the explanation.
  * A keyword must be followed by `:`, whitespace or the closing bracket, and a closing `]`
- * immediately followed by `(` is a Markdown link, not a protocol block.
+ * immediately followed by `(` (or by `[` that is not itself a protocol opener) is a Markdown
+ * link, not a protocol block. Adjacent protocol blocks like `[Agent mail][Payload: {}]` are both
+ * stripped.
  */
 function stripProtocolBracketBlocks(text: string): string {
   let out = ''
   let index = 0
   while (index < text.length) {
     if (text[index] === '[') {
-      const opener = /^(Payload|Agent\s*mail|Reply|tool|task-flow)(?=$|[\s:：\]])/i.exec(text.slice(index + 1))
+      const opener = protocolBlockOpenerAt(text, index)
       if (opener) {
         const keyword = opener[1]!.toLowerCase()
         const quoteAware = keyword === 'payload'
@@ -3300,7 +3325,10 @@ function stripProtocolBracketBlocks(text: string): string {
           index += 1
           continue
         }
-        if (text[result.cursor] === '(' || text[result.cursor] === '[') {
+        const nextChar = text[result.cursor]
+        const adjacentProtocolBlock =
+          nextChar === '[' && protocolBlockOpenerAt(text, result.cursor) !== null
+        if (nextChar === '(' || (nextChar === '[' && !adjacentProtocolBlock)) {
           // Inline Markdown link [tool docs](…) or reference link [tool docs][ref], not an envelope.
           out += '['
           index += 1
@@ -3330,7 +3358,7 @@ export function cleanExplanationMarkdown(raw: string): string {
   const lines = text.split('\n')
   const kept: string[] = []
   let inMailHeader = false
-  const headerSeparator = /^[\s\u2500-\u257F─—=_-]{2,}\s*From\s*[:：]/u
+  const headerSeparator = MAIL_HEADER_LINE
   const subjectLine = /^\s*(?:Subject|主题)\s*[:：]/iu
   const headerField = /^\s*(?:From|To|Cc|Bcc|Reply-To|Date|Sender|发件人|收件人)\s*[:：]/iu
   for (const original of lines) {
@@ -3383,8 +3411,10 @@ function isRawSessionHandle(label: string): boolean {
 export function extractFromHeader(raw: string): string | null {
   const lines = String(raw ?? '').replace(/\r\n?/g, '\n').split('\n')
   for (const line of lines) {
-    if (!FROM_HEADER.test(line)) continue
-    let rest = line.replace(FROM_HEADER, '')
+    let rest: string
+    if (FROM_HEADER.test(line)) rest = line.replace(FROM_HEADER, '')
+    else if (MAIL_HEADER_LINE.test(line)) rest = line.replace(MAIL_HEADER_LINE, '')
+    else continue
     // Drop a trailing box-drawing separator such as `────` after the label.
     rest = rest.replace(/[─—]+\s*$/u, '')
     const paren = rest.indexOf('(')
@@ -3419,7 +3449,11 @@ export function parseExplanationSpeaker(
     }
   }
   const label = extractFromHeader(raw)
-  if (label === null) return { speakerKind: 'owner', speakerName: '你' }
+  if (label === null) {
+    // Header/protocol-marked mail never counts as the owner, even when the bot mapping is missing.
+    if (hasInternalEnvelope(raw)) return { speakerKind: 'unknown' }
+    return { speakerKind: 'owner', speakerName: '你' }
+  }
   const low = label.toLowerCase()
   if (low.includes('plugin:')) {
     const name = label.replace(/^plugin:/i, '').trim() || 'plugin'
@@ -3483,6 +3517,8 @@ type CleanedExplanation = {
   speakerName?: string
   speakerBotId?: string
   rawIndex: number
+  /** Raw text carried a mail header or internal protocol marker, so it is never a real owner. */
+  internalEnvelope: boolean
 }
 
 /**
@@ -3520,6 +3556,7 @@ function collectCleanedExplanationEntries(
         .join('\n')
     }
     // Resolve the speaker from the raw text before cleaning strips the `From:` header.
+    const internalEnvelope = hasInternalEnvelope(text)
     const speaker = parseExplanationSpeaker(text, effectiveRole, speakerContext)
     const markdown = cleanExplanationMarkdown(text)
     if (markdown.length === 0) continue
@@ -3533,6 +3570,7 @@ function collectCleanedExplanationEntries(
       ...(speaker.speakerName !== undefined ? { speakerName: speaker.speakerName } : {}),
       ...(speaker.speakerBotId !== undefined ? { speakerBotId: speaker.speakerBotId } : {}),
       rawIndex: index,
+      internalEnvelope,
     })
   }
   return cleaned
@@ -3595,19 +3633,40 @@ export function needsYouExplanationEntries(
 export type OrchestratorBriefOptions = {
   includeEarlier?: boolean
   earlierBeforeIndex?: number
+  earlierBeforeAnchor?: string
   earlierLimit?: number
   botName?: string
   closed?: boolean
   windowLimited?: boolean
 }
 
-/** A real-owner boundary: a `user` row that is NOT an internal bot / plugin / worker / run mail. */
+/** Deterministic FNV-1a 32-bit fingerprint of `role + \0 + markdown` (hex, 8 chars). */
+function briefAnchorHash(role: string, markdown: string): string {
+  const input = `${String(role ?? '')}\0${String(markdown ?? '')}`
+  let hash = 0x811c9dc5
+  for (let index = 0; index < input.length; index += 1) {
+    hash ^= input.charCodeAt(index)
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return hash.toString(16).padStart(8, '0')
+}
+
+function briefEntryAnchor(entry: { role?: string; markdown?: string; index?: number }): string {
+  const rawIndex = typeof entry.index === 'number' && Number.isFinite(entry.index) ? Math.trunc(entry.index) : 0
+  return `${Math.max(0, rawIndex)}:${briefAnchorHash(String(entry.role ?? ''), String(entry.markdown ?? ''))}`
+}
+
+function parseBriefAnchor(anchor: string): { index: number; hash: string } | null {
+  const match = /^(\d+):([0-9a-f]{8})$/i.exec(String(anchor ?? '').trim())
+  if (!match) return null
+  const index = Number(match[1])
+  if (!Number.isSafeInteger(index) || index < 0) return null
+  return { index, hash: match[2]!.toLowerCase() }
+}
+
+/** A real-owner boundary: positively `owner`, clean `user` row with no mail header/protocol marker. */
 const isRealOwnerEntry = (entry: CleanedExplanation): boolean =>
-  entry.role === 'user' &&
-  entry.speakerKind !== 'bot' &&
-  entry.speakerKind !== 'plugin' &&
-  entry.speakerKind !== 'worker' &&
-  entry.speakerKind !== 'run'
+  entry.role === 'user' && entry.speakerKind === 'owner' && !entry.internalEnvelope
 
 /**
  * Extract the structured "orchestrator brief" from one `agent read` window: the latest assistant
@@ -3639,12 +3698,10 @@ export function extractOrchestratorBrief(
   if (cleaned.length === 0) {
     emptyReason = 'no_readable_messages'
   } else if (lastOwnerIdx === -1) {
-    // No real owner in the window: keep the trailing consecutive assistant run and push the rest to
-    // the earlier pool. If the tail is all internal non-owner mail, the burst is empty.
-    let start = cleaned.length
-    while (start > 0 && cleaned[start - 1]!.role === 'assistant') start -= 1
-    latestBurst = assistantIn(cleaned.slice(start))
-    earlierPool = cleaned.slice(0, start)
+    // No real owner in the window: keep every effective assistant reply (正序) across any
+    // interspersed internal non-owner mail; only non-assistant rows stay in the earlier pool.
+    latestBurst = assistantIn(cleaned)
+    earlierPool = cleaned.filter((entry) => entry.role !== 'assistant')
     if (latestBurst.length === 0) emptyReason = 'no_readable_messages'
   } else if (lastOwnerIdx === cleaned.length - 1) {
     // Waiting: the last message is the real owner's; show the previous round's assistant reply so
@@ -3670,21 +3727,53 @@ export function extractOrchestratorBrief(
     }
   }
 
-  const wantEarlier = options.includeEarlier === true || options.earlierBeforeIndex !== undefined
+  const wantEarlier =
+    options.includeEarlier === true ||
+    options.earlierBeforeIndex !== undefined ||
+    options.earlierBeforeAnchor !== undefined
   const rawLimit = options.earlierLimit
   const earlierLimit =
     typeof rawLimit === 'number' && Number.isFinite(rawLimit)
       ? Math.min(50, Math.max(1, Math.trunc(rawLimit)))
       : 10
   let earlierEntries: NeedsYouExplanationEntry[] | undefined
+  let earlierCursor: string | undefined
+  let windowShifted = false
   let hasMoreEarlier: boolean
   if (wantEarlier) {
-    const poolForPage =
-      options.earlierBeforeIndex !== undefined
-        ? earlierPool.filter((entry) => entry.rawIndex < options.earlierBeforeIndex!)
-        : earlierPool
+    let poolForPage: CleanedExplanation[]
+    if (options.earlierBeforeAnchor !== undefined) {
+      const anchor = parseBriefAnchor(options.earlierBeforeAnchor)
+      if (!anchor) {
+        windowShifted = true
+        poolForPage = []
+      } else {
+        let bestPosition = -1
+        let bestDistance = Number.POSITIVE_INFINITY
+        earlierPool.forEach((entry, position) => {
+          if (briefAnchorHash(entry.role, entry.markdown) !== anchor.hash) return
+          const distance = Math.abs(entry.rawIndex - anchor.index)
+          if (distance < bestDistance) {
+            bestDistance = distance
+            bestPosition = position
+          }
+        })
+        if (bestPosition < 0) {
+          windowShifted = true
+          poolForPage = []
+        } else {
+          poolForPage = earlierPool.slice(0, bestPosition)
+        }
+      }
+    } else {
+      poolForPage =
+        options.earlierBeforeIndex !== undefined
+          ? earlierPool.filter((entry) => entry.rawIndex < options.earlierBeforeIndex!)
+          : earlierPool
+    }
     earlierEntries = poolForPage.slice(-earlierLimit).map(toExplanationEntry)
     hasMoreEarlier = poolForPage.length > earlierEntries.length
+    earlierCursor = earlierEntries.length > 0 ? briefEntryAnchor(earlierEntries[0]!) : undefined
   } else {
     hasMoreEarlier = earlierPool.length > 0
   }
@@ -3696,6 +3785,8 @@ export function extractOrchestratorBrief(
     ...(latestUserMarkdown !== undefined ? { latestUserMarkdown } : {}),
     hasMoreEarlier,
     ...(earlierEntries !== undefined ? { earlierEntries } : {}),
+    ...(earlierCursor !== undefined ? { earlierCursor } : {}),
+    ...(windowShifted ? { windowShifted: true } : {}),
     windowLimited: options.windowLimited === true,
     closed: options.closed === true,
     ...(emptyReason ? { emptyReason } : {}),
@@ -12551,6 +12642,18 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       }
       earlierBeforeIndex = rawEarlierBeforeIndex
     }
+    const rawEarlierBeforeAnchor = (params as { earlierBeforeAnchor?: unknown }).earlierBeforeAnchor
+    let earlierBeforeAnchor: string | undefined
+    if (rawEarlierBeforeAnchor !== undefined && rawEarlierBeforeAnchor !== null) {
+      if (typeof rawEarlierBeforeAnchor !== 'string') {
+        throw new MobileHttpError(400, 'invalid_before_anchor', '更早对话锚点无效')
+      }
+      const trimmedAnchor = rawEarlierBeforeAnchor.trim()
+      if (!/^\d+:[0-9a-f]{8}$/i.test(trimmedAnchor) || trimmedAnchor.length > 24) {
+        throw new MobileHttpError(400, 'invalid_before_anchor', '更早对话锚点无效')
+      }
+      earlierBeforeAnchor = trimmedAnchor
+    }
     const rawEarlierLimit = (params as { earlierLimit?: unknown }).earlierLimit
     let earlierLimit: number | undefined
     if (rawEarlierLimit !== undefined && rawEarlierLimit !== null) {
@@ -12797,52 +12900,88 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // with ONE agentRead window: first read 60, then (if the CLI truncates and we still lack a real
     // owner boundary / reply burst) widen once to the 100 cap. Never a second parallel read.
     const wantBrief = source === 'orchestrator' && includeOrchestratorBrief
+    const resolveBotName = botNameForId(botIdForChat(rootChatId))
+    let readLimited = false
     const briefOf = (entries: unknown[]): OrchestratorBrief =>
       extractOrchestratorBrief(entries, speakerContext, {
         includeEarlier,
         ...(earlierBeforeIndex !== undefined ? { earlierBeforeIndex } : {}),
+        ...(earlierBeforeAnchor !== undefined ? { earlierBeforeAnchor } : {}),
         ...(earlierLimit !== undefined ? { earlierLimit } : {}),
-        ...(botNameForId(botIdForChat(rootChatId)) ? { botName: botNameForId(botIdForChat(rootChatId)) } : {}),
+        ...(resolveBotName ? { botName: resolveBotName } : {}),
         closed: info.closed === true,
-        windowLimited: read.limited === true,
+        windowLimited: readLimited,
       })
+    const briefLoadFailure = (message: string): OrchestratorBrief => ({
+      ...(resolveBotName ? { botName: resolveBotName } : {}),
+      latestBurst: [],
+      waitingForReply: false,
+      hasMoreEarlier: false,
+      windowLimited: false,
+      closed: info.closed === true,
+      loadError: message,
+    })
     let fetchLimit = wantBrief ? 60 : Math.min(100, Math.max(limit * 4, 40))
     let read = await client.agentRead(sourceChatId, fetchLimit)
+    let briefReadError: string | undefined
+    // Scene A (open answerable forms) degrades the brief to an inline loadError instead of failing
+    // the whole context call with 502; scene B (delivery summary) keeps the strict 502 semantics.
+    const graceBriefFailure = wantBrief && responseItems.length > 0
     if (!read?.ok) {
-      throw new MobileHttpError(502, 'agent_read_failed', `读取会话消息失败：${read?.error ?? '未知错误'}`)
+      const message = `读取会话消息失败：${read?.error ?? '未知错误'}`
+      if (graceBriefFailure) briefReadError = message
+      else throw new MobileHttpError(502, 'agent_read_failed', message)
     }
-    let normalized = normalizedExplanation(read.entries)
-    let brief = wantBrief ? briefOf(read.entries) : undefined
+    readLimited = briefReadError === undefined && read?.limited === true
+    let normalized = normalizedExplanation(briefReadError ? [] : read!.entries)
+    let brief: OrchestratorBrief | undefined = wantBrief
+      ? briefReadError
+        ? briefLoadFailure(briefReadError)
+        : briefOf(read!.entries)
+      : undefined
     // Tool/system rows can eat most of the fetched page; if we still lack explanation entries (or a
     // readable brief) and the CLI reports more history, widen the read once to the CLI maximum.
     const briefNeedsWiden =
-      wantBrief && (!hasRealOwnerBoundary(read.entries, speakerContext) || brief!.latestBurst.length === 0)
+      wantBrief &&
+      briefReadError === undefined &&
+      (!hasRealOwnerBoundary(read!.entries, speakerContext) || brief!.latestBurst.length === 0)
     if (
-      read.limited === true &&
+      briefReadError === undefined &&
+      readLimited &&
       fetchLimit < 100 &&
       (normalized.entries.length < limit || briefNeedsWiden)
     ) {
       fetchLimit = 100
-      read = await client.agentRead(sourceChatId, fetchLimit)
-      if (!read?.ok) {
-        throw new MobileHttpError(502, 'agent_read_failed', `读取会话消息失败：${read?.error ?? '未知错误'}`)
+      const widened = await client.agentRead(sourceChatId, fetchLimit)
+      if (!widened?.ok) {
+        const message = `读取会话消息失败：${widened?.error ?? '未知错误'}`
+        if (graceBriefFailure) {
+          briefReadError = message
+          if (brief) brief = { ...brief, loadError: message }
+        } else {
+          throw new MobileHttpError(502, 'agent_read_failed', message)
+        }
+      } else {
+        read = widened
+        readLimited = read.limited === true
+        normalized = normalizedExplanation(read.entries)
+        if (wantBrief) brief = briefOf(read.entries)
       }
-      normalized = normalizedExplanation(read.entries)
-      if (wantBrief) brief = briefOf(read.entries)
     }
     const entries = normalized.entries
     // `hasMore` is truthful only up to the CLI's real readable ceiling: below 100 there can be earlier
     // dialogue; once the caller asks for the full ceiling, no accessible page remains.
-    const hasMore = atLimitCap ? false : normalized.hasMore || read.limited === true
+    const hasMore = atLimitCap ? false : normalized.hasMore || readLimited
     const fallbackParts: string[] = []
     if (targetDecision?.context?.trim()) fallbackParts.push(targetDecision.context.trim())
+    if (briefReadError) fallbackParts.push('读取会话消息失败，无法展示最新说明')
     if (normalized.anchorEmpty) {
       fallbackParts.push('该提问之前的可读解释为空')
     }
     if (normalized.anchorAmbiguous) {
       fallbackParts.push('同名提问存在歧义，无法确定解释范围')
     }
-    if (read.limited === true && fetchLimit >= 100 && entries.length < limit) {
+    if (readLimited && fetchLimit >= 100 && entries.length < limit) {
       fallbackParts.push('更早的对话已达读取上限，无法继续展开')
     }
     const fallbackContext = fallbackParts.length > 0 ? fallbackParts.join('；') : undefined

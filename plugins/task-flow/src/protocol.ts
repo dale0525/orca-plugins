@@ -1417,6 +1417,8 @@ export type NeedsYouContextRequest = {
   includeEarlier?: boolean
   /** Positional cursor: only earlier entries whose raw `index` is strictly below this are paged in. */
   earlierBeforeIndex?: number
+  /** Anchor cursor `<index>:<fingerprint>` for window-drift-safe pagination; preferred over `earlierBeforeIndex`. */
+  earlierBeforeAnchor?: string
   /** Page size for `earlierEntries`; clamped to `1..50` server-side. */
   earlierLimit?: number
 }
@@ -1465,12 +1467,18 @@ export interface OrchestratorBrief {
   hasMoreEarlier: boolean
   /** Paginated earlier dialogue, returned only when `includeEarlier`/`earlierBeforeIndex` is set. */
   earlierEntries?: NeedsYouExplanationEntry[]
+  /** Opaque `<index>:<fingerprint>` anchor of the oldest `earlierEntries` item for the next page. */
+  earlierCursor?: string
+  /** True when the anchored history window drifted and the anchor could no longer be located. */
+  windowShifted?: boolean
   /** True when the CLI reported the read window was truncated (`read.limited === true`). */
   windowLimited: boolean
   /** Whether the addressed chat is already closed (read-only history). */
   closed: boolean
   /** Set to `no_readable_messages` when the window had no readable owner/assistant exchange. */
   emptyReason?: 'no_readable_messages'
+  /** When agentRead failed for a scene-A review with open forms, the brief degrades to this message. */
+  loadError?: string
 }
 
 export type NeedsYouContextResponse = {

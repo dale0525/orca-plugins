@@ -4,6 +4,7 @@ import { request as httpRequest } from 'node:http'
 import { createServer as createNetServer } from 'node:net'
 import {
   LEGACY_STORAGE_KEY,
+  cleanExplanationMarkdown,
   extractFromHeader,
   extractOrchestratorBrief,
   isNoReplyMarkdown,
@@ -1161,6 +1162,150 @@ test('#85 T1 「查看更早对话」按需分页：默认不返回 earlierEntri
   assert.equal(edge.hasMoreEarlier, false, '无更早条目时 hasMoreEarlier=false')
 })
 
+test('#85 FIX1 P1-1 未解析邮件头/协议标记的 user 消息不算真实 owner', () => {
+  const unresolvedHeader = '──── From: 外部助手 (orca_session_id:missing-bot) ────\nSubject: 例行\n\n内部进展'
+  const raw = [
+    briefMsg('user', '老板提问'),
+    briefMsg('assistant', 'A0'),
+    briefMsg('user', unresolvedHeader),
+    briefMsg('assistant', 'A1'),
+  ]
+  const brief = extractOrchestratorBrief(raw, speakerContext)
+  assert.equal(brief.waitingForReply, false)
+  assert.deepEqual(brief.latestBurst.map((entry) => entry.markdown), ['A0', 'A1'])
+  assert.equal(brief.latestUserMarkdown, undefined)
+
+  const plainHeader = extractOrchestratorBrief(
+    [
+      briefMsg('user', '老板提问'),
+      briefMsg('assistant', 'A0'),
+      { kind: 'message', role: 'user', text: 'From: 未知机器人\n\n内部正文' },
+      briefMsg('assistant', 'A1'),
+    ],
+    speakerContext,
+  )
+  assert.equal(plainHeader.waitingForReply, false)
+  assert.deepEqual(plainHeader.latestBurst.map((entry) => entry.markdown), ['A0', 'A1'])
+
+  const markerOnly = extractOrchestratorBrief(
+    [
+      briefMsg('user', '老板提问'),
+      briefMsg('assistant', 'A0'),
+      { kind: 'message', role: 'user', text: '[Agent mail] 无发件人头的内部来信' },
+      briefMsg('assistant', 'A1'),
+    ],
+    speakerContext,
+  )
+  assert.equal(markerOnly.waitingForReply, false)
+  assert.deepEqual(markerOnly.latestBurst.map((entry) => entry.markdown), ['A0', 'A1'])
+
+  const trailingUnknown = extractOrchestratorBrief(
+    [briefMsg('user', '老板提问'), briefMsg('assistant', 'A0'), briefMsg('user', unresolvedHeader)],
+    speakerContext,
+  )
+  assert.equal(trailingUnknown.waitingForReply, false, '末尾未解析邮件头不触发等待态')
+  assert.equal(trailingUnknown.latestUserMarkdown, undefined)
+  assert.deepEqual(trailingUnknown.latestBurst.map((entry) => entry.markdown), ['A0'])
+})
+
+test('#85 FIX1 P1-2 无 owner 窗口跨过内部非 owner 邮件保留全部 assistant 回复', () => {
+  const brief = extractOrchestratorBrief(
+    [
+      briefMsg('assistant', '报告A'),
+      internalMail('plugin:task-flow', '中间来信'),
+      briefMsg('assistant', '补充B'),
+      { kind: 'message', role: 'user', text: '[Agent mail] 无映射内部信' },
+      briefMsg('assistant', '补充C'),
+    ],
+    speakerContext,
+  )
+  assert.deepEqual(brief.latestBurst.map((entry) => entry.markdown), ['报告A', '补充B', '补充C'])
+  assert.equal(brief.emptyReason, undefined)
+  assert.equal(brief.waitingForReply, false)
+
+  const trailingMail = extractOrchestratorBrief(
+    [briefMsg('assistant', '报告A'), internalMail('plugin:task-flow', '尾部催办')],
+    speakerContext,
+  )
+  assert.deepEqual(trailingMail.latestBurst.map((entry) => entry.markdown), ['报告A'])
+  assert.equal(trailingMail.emptyReason, undefined)
+})
+
+test('#85 FIX1 P2-4 相邻协议块全部剔除且真实引用链接保留', () => {
+  assert.equal(cleanExplanationMarkdown('[Agent mail][Payload: {"a":1}] 正文'), '正文')
+  assert.equal(cleanExplanationMarkdown('[tool call][Payload: {"b":2}]\n续行'), '续行')
+  assert.equal(
+    cleanExplanationMarkdown('参考 [tool docs][ref] 与 [说明][1]'),
+    '参考 [tool docs][ref] 与 [说明][1]',
+  )
+})
+
+const windowMessage = (markdown: string, role: 'user' | 'assistant' = 'assistant') =>
+  briefMsg(role, markdown)
+
+const oldWindowWithOwner = (): Record<string, unknown>[] => {
+  const raw: Record<string, unknown>[] = []
+  for (let i = 0; i < 60; i += 1) {
+    if (i === 58) raw.push(windowMessage('owner-q', 'user'))
+    else raw.push(windowMessage(`m-${i}`))
+  }
+  return raw
+}
+
+test('#85 FIX1 P2-3 窗口漂移与 60→100 扩窗按锚点翻页均零重复', () => {
+  const oldWindow = oldWindowWithOwner()
+  const first = extractOrchestratorBrief(oldWindow, speakerContext, { includeEarlier: true, earlierLimit: 10 })
+  const firstMarks = (first.earlierEntries ?? []).map((entry) => entry.markdown)
+  assert.equal(firstMarks[0], 'm-49')
+  assert.match(first.earlierCursor ?? '', /^49:[0-9a-f]{8}$/)
+
+  // Append #60 and reread the last 60 entries: every old index drifts by -1.
+  const driftedWindow = [
+    ...oldWindow.slice(1),
+    windowMessage('m-60'),
+  ]
+  const second = extractOrchestratorBrief(driftedWindow, speakerContext, {
+    includeEarlier: true,
+    earlierBeforeAnchor: first.earlierCursor,
+    earlierLimit: 10,
+  })
+  const secondMarks = (second.earlierEntries ?? []).map((entry) => entry.markdown)
+  assert.equal(secondMarks[secondMarks.length - 1], 'm-48', 'relocated boundary ends strictly before m-49')
+  assert.equal(secondMarks.some((mark) => firstMarks.includes(mark)), false, 'zero duplicates across drift')
+
+  // 60 → 100 expansion adds 40 older entries, shifting existing raw indices by +40.
+  const expandedWindow: Record<string, unknown>[] = []
+  for (let i = 0; i < 40; i += 1) expandedWindow.push(windowMessage(`older-${i}`))
+  for (let i = 0; i < 60; i += 1) {
+    if (i === 58) expandedWindow.push(windowMessage('owner-q', 'user'))
+    else expandedWindow.push(windowMessage(`m-${i}`))
+  }
+  const expanded = extractOrchestratorBrief(expandedWindow, speakerContext, {
+    includeEarlier: true,
+    earlierBeforeAnchor: first.earlierCursor,
+    earlierLimit: 10,
+  })
+  const expandedMarks = (expanded.earlierEntries ?? []).map((entry) => entry.markdown)
+  assert.equal(expandedMarks[expandedMarks.length - 1], 'm-48')
+  assert.equal(expandedMarks.some((mark) => firstMarks.includes(mark)), false, 'zero duplicates after expansion')
+  assert.equal(expanded.windowShifted, undefined)
+
+  // An anchor whose message fell out of the window reports windowShifted instead of guessing.
+  const oldestPage = extractOrchestratorBrief(oldWindow, speakerContext, {
+    includeEarlier: true,
+    earlierBeforeIndex: 1,
+    earlierLimit: 10,
+  })
+  assert.match(oldestPage.earlierCursor ?? '', /^0:[0-9a-f]{8}$/)
+  const shifted = extractOrchestratorBrief(driftedWindow, speakerContext, {
+    includeEarlier: true,
+    earlierBeforeAnchor: oldestPage.earlierCursor,
+    earlierLimit: 10,
+  })
+  assert.equal(shifted.windowShifted, true)
+  assert.deepEqual(shifted.earlierEntries, [])
+})
+
 // --- #85 T1: service integration --------------------------------------------------------
 type BriefResult = {
   chatId: string
@@ -1172,9 +1317,12 @@ type BriefResult = {
     latestUserMarkdown?: string
     hasMoreEarlier: boolean
     earlierEntries?: { markdown: string; index?: number }[]
+    earlierCursor?: string
+    windowShifted?: boolean
     windowLimited: boolean
     closed: boolean
     emptyReason?: string
+    loadError?: string
   }
   explanation: { sourceChatId: string; entries: { markdown: string }[] }
 }
@@ -1440,6 +1588,115 @@ test('#85 T1 手机 sendChatMessage 仍允许 2001–8000 UTF-16 字符，桌面
     assert.ok(desktopReject)
     assert.equal(desktopReject!.code, 'invalid_text')
     assert.ok(target.agentSends.length >= 2)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('#85 FIX1 P1-4 场景 A agentRead 失败返回 200 loadError 并保留可答表单；场景 B 仍 502', async () => {
+  const decision: StoredDecision = {
+    decisionId: 'dec-ctx-fix1',
+    sessionId: 'chat-root',
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    ask: '确认发布',
+    options: [{ label: '是' }, { label: '否' }],
+    status: 'open',
+    createdAt: 1,
+    updatedAt: 2,
+  }
+  const { worker, target } = await mountContextWorker([decision])
+  try {
+    target.itemsByBot['bot-orch']!.push({
+      uid: 'item-fix1',
+      number: 5,
+      title: '确认发布',
+      status: 'needs_you',
+      version: 2,
+      chat: { id: 'chat-root' },
+      question: {
+        text: '确认发布',
+        decisions: [{ question: '继续？', options: [{ label: '是' }, { label: '否' }] }],
+      },
+    })
+    target.agentReadHook = () => ({ ok: false, error: 'boom', entries: [] })
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const result = (await worker.request('taskflow.getNeedsYouContext', {
+      chatId: 'chat-root',
+      itemNumber: 5,
+      includeOrchestratorBrief: true,
+    })) as BriefResult & {
+      items?: { itemNumber?: number; question?: { decisions?: unknown[] } }[]
+      question?: { decisions?: unknown[] }
+    }
+    assert.ok(result.orchestratorBrief, '场景 A 失败仍返回 orchestratorBrief')
+    assert.match(result.orchestratorBrief!.loadError ?? '', /boom/)
+    assert.deepEqual(result.orchestratorBrief!.latestBurst, [])
+    assert.deepEqual(result.explanation.entries, [])
+    assert.equal(result.items?.length, 1, '可答表单项仍完整返回')
+    assert.equal(result.items?.[0]?.itemNumber, 5)
+    assert.equal(result.question?.decisions?.length, 1)
+  } finally {
+    await worker.deactivate()
+  }
+
+  const sceneB = await mountContextWorker([])
+  try {
+    sceneB.target.agentReadHook = () => ({ ok: false, error: 'boom', entries: [] })
+    await sceneB.worker.request('taskflow.getSnapshot', { refresh: true })
+    const failed = await rpcError(
+      sceneB.worker.request('taskflow.getNeedsYouContext', {
+        chatId: 'chat-root',
+        includeOrchestratorBrief: true,
+      }),
+    )
+    assert.ok(failed, '场景 B 仍拒绝')
+    assert.equal(failed!.code, 'agent_read_failed')
+    assert.equal(failed!.status, 502)
+  } finally {
+    await sceneB.worker.deactivate()
+  }
+})
+
+test('#85 FIX1 P2-3 web-server 透传 earlierBeforeAnchor 并校验非法锚点', async () => {
+  const { worker, target, port } = await mountContextWorker([], { enableMobileWeb: true })
+  try {
+    assert.ok(port)
+    target.agentReadEntries = oldWindowWithOwner()
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const first = await ctxRequest(
+      port!,
+      '/api/chat/chat-root/needs-you-context?includeOrchestratorBrief=1&includeEarlier=true&earlierLimit=10',
+    )
+    assert.equal(first.status, 200)
+    const firstBody = first.json() as BriefResult
+    const anchor = firstBody.orchestratorBrief?.earlierCursor
+    assert.match(anchor ?? '', /^49:[0-9a-f]{8}$/)
+    const next = await ctxRequest(
+      port!,
+      `/api/chat/chat-root/needs-you-context?includeOrchestratorBrief=1&includeEarlier=true&earlierLimit=10&earlierBeforeAnchor=${encodeURIComponent(anchor!)}`,
+    )
+    assert.equal(next.status, 200)
+    const nextBody = next.json() as BriefResult
+    assert.deepEqual(
+      nextBody.orchestratorBrief?.earlierEntries?.map((entry) => entry.markdown),
+      ['m-39', 'm-40', 'm-41', 'm-42', 'm-43', 'm-44', 'm-45', 'm-46', 'm-47', 'm-48'],
+    )
+    const bad = await ctxRequest(
+      port!,
+      '/api/chat/chat-root/needs-you-context?includeEarlier=true&earlierBeforeAnchor=bad',
+    )
+    assert.equal(bad.status, 400)
+    assert.equal((bad.json() as { error: string }).error, 'invalid_before_anchor')
+    const badRpc = await rpcError(
+      worker.request('taskflow.getNeedsYouContext', {
+        chatId: 'chat-root',
+        includeEarlier: true,
+        earlierBeforeAnchor: 'bad',
+      }),
+    )
+    assert.equal(badRpc?.code, 'invalid_before_anchor')
+    assert.equal(badRpc?.status, 400)
   } finally {
     await worker.deactivate()
   }
