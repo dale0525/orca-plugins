@@ -13,6 +13,7 @@ import {
   MAX_CLOSED_STORED_DECISIONS,
   MAX_STORED_BINDINGS,
   MAX_STORED_BINDINGS_BYTES,
+  SOFT_STORED_BINDINGS_BYTES,
   MAX_STORED_DECISIONS_BYTES,
   STORAGE_SHARD_KEYS,
   createWorkerRuntime,
@@ -1824,27 +1825,130 @@ function fullBindingsWithLastRequestId(): Record<string, unknown>[] {
   }))
 }
 
-test('sanitizeBindings and trimBindings enforce the 256 KiB UTF-8 budget by stripping oldest lastRequestId first', () => {
+test('sanitizeBindings and trimBindings enforce the two-tier budget by stripping oldest lastRequestId to <=240 KiB first', () => {
   const raw = fullBindingsWithLastRequestId()
-  assert.ok(Buffer.byteLength(JSON.stringify(raw), 'utf8') > MAX_STORED_BINDINGS_BYTES)
+  assert.ok(bindingsShardBytes(raw) > MAX_STORED_BINDINGS_BYTES)
   const sanitized = sanitizeBindings(raw)
   assert.equal(sanitized.length, MAX_STORED_BINDINGS, 'core binding rows are never dropped')
-  assert.ok(Buffer.byteLength(JSON.stringify(sanitized), 'utf8') <= MAX_STORED_BINDINGS_BYTES)
+  assert.ok(bindingsShardBytes(sanitized) <= SOFT_STORED_BINDINGS_BYTES, 'soft pass brings wrapped shard to <=240 KiB')
   assert.ok(bindingsShardBytes(sanitized) < BINDINGS_SHARD_MAX_BYTES, 'wrapped bindings shard stays under 256 KiB')
   assert.ok(BINDINGS_SHARD_MAX_BYTES - bindingsShardBytes(sanitized) >= 1024, 'shard wrapper leaves >=1 KiB margin')
   const newest = sanitized.find((binding) => binding.updatedAt === MAX_STORED_BINDINGS)
   const oldest = sanitized.find((binding) => binding.updatedAt === 1)
   assert.equal(newest?.lastRequestId, `req-${MAX_STORED_BINDINGS - 1}`.padEnd(128, 'x'))
   assert.equal('lastRequestId' in (oldest as object), false, 'oldest optional lastRequestId is stripped first')
-  assert.ok(sanitized.some((binding) => binding.lastRequestId), 'newest rows keep lastRequestId within budget')
+  assert.ok(sanitized.some((binding) => binding.lastRequestId), 'newest rows keep lastRequestId within soft budget')
 
   const trimmed = trimBindings(raw as unknown as StoredBinding[])
   assert.equal(trimmed.length, MAX_STORED_BINDINGS)
-  assert.ok(Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= MAX_STORED_BINDINGS_BYTES)
+  assert.ok(bindingsShardBytes(trimmed) <= SOFT_STORED_BINDINGS_BYTES, 'trimmed shard returns to <=240 KiB')
   assert.ok(bindingsShardBytes(trimmed) < BINDINGS_SHARD_MAX_BYTES, 'trimmed wrapped shard stays under 256 KiB')
   assert.ok(BINDINGS_SHARD_MAX_BYTES - bindingsShardBytes(trimmed) >= 1024, 'trimmed shard leaves >=1 KiB margin')
   assert.equal(trimmed[0]?.updatedAt, MAX_STORED_BINDINGS)
   assert.equal(trimmed[0]?.lastRequestId, `req-${MAX_STORED_BINDINGS - 1}`.padEnd(128, 'x'))
+})
+
+function legacyBindingsWithoutLastRequestId(): Record<string, unknown>[] {
+  return Array.from({ length: MAX_STORED_BINDINGS }, (_, index) => ({
+    sessionId: `s${index}`,
+    targetChatId: 'c',
+    targetBot: 'B',
+    status: 'active',
+    roleTopic: '角'.repeat(170),
+    currentAction: '动'.repeat(200),
+    updatedAt: index + 1,
+  }))
+}
+
+test('legacy 200-row bindings between 240 and 256 KiB survive sanitize, trim and v2 persist+reload with zero row loss', async () => {
+  const legacy = legacyBindingsWithoutLastRequestId()
+  const legacyBytes = bindingsShardBytes(legacy)
+  assert.ok(legacyBytes > SOFT_STORED_BINDINGS_BYTES, `legacy wrapper ${legacyBytes} > 240 KiB`)
+  assert.ok(legacyBytes < MAX_STORED_BINDINGS_BYTES, `legacy wrapper ${legacyBytes} < 256 KiB`)
+  const sanitized = sanitizeBindings(legacy)
+  assert.equal(sanitized.length, MAX_STORED_BINDINGS, 'sanitizeBindings keeps every legacy core row')
+  assert.equal(new Set(sanitized.map((binding) => binding.sessionId)).size, MAX_STORED_BINDINGS)
+  assert.ok(bindingsShardBytes(sanitized) < MAX_STORED_BINDINGS_BYTES)
+  const trimmed = trimBindings(legacy as unknown as StoredBinding[])
+  assert.equal(trimmed.length, MAX_STORED_BINDINGS, 'trimBindings keeps every legacy core row')
+  assert.equal(new Set(trimmed.map((binding) => binding.sessionId)).size, MAX_STORED_BINDINGS)
+
+  const seededRows = legacy.map((row, index) =>
+    index === 0 ? { ...row, sessionId: 'chat-root', targetChatId: 'chat-pm', targetBot: 'PM' } : row,
+  )
+  const seeded: Record<string, unknown> = {
+    [STORAGE_SHARD_KEYS.meta]: { schemaVersion: 2, onboardingOpened: true },
+    [STORAGE_SHARD_KEYS.cards]: { cards: {}, todos: [] },
+    [STORAGE_SHARD_KEYS.bindings]: seededRows,
+    [STORAGE_SHARD_KEYS.edges]: [],
+    [STORAGE_SHARD_KEYS.watchdog]: {},
+    [STORAGE_SHARD_KEYS.decisions]: [],
+  }
+  const first = await mountRuntime({ storage: seeded, cli: roundtripCli(), deps: { mcpPort: 0 } })
+  let persisted: Record<string, unknown>
+  try {
+    await settle(first.worker)
+    const url = await waitForRuntimeMcpUrl(first.runtime)
+    assert.equal(
+      (
+        await mcpCall(url, 'taskflow_report', {
+          sessionId: 'chat-root',
+          chatId: 'chat-pm',
+          body: 'legacy row budget report 1',
+        })
+      ).result.ok,
+      true,
+    )
+    persisted = JSON.parse(JSON.stringify(first.host.data().storage)) as Record<string, unknown>
+  } finally {
+    await first.worker.deactivate()
+  }
+  const persistedRows = persisted[STORAGE_SHARD_KEYS.bindings] as StoredBinding[]
+  assert.equal(persistedRows.length, MAX_STORED_BINDINGS, 'persist keeps all 200 legacy rows')
+  assert.equal(new Set(persistedRows.map((row) => row.sessionId)).size, MAX_STORED_BINDINGS)
+  assert.ok(persistedRows.some((row) => row.sessionId === 's199'))
+  assert.ok(bindingsShardBytes(persistedRows) < MAX_STORED_BINDINGS_BYTES)
+
+  const second = await mountRuntime({ storage: persisted, cli: roundtripCli(), deps: { mcpPort: 0 } })
+  try {
+    await settle(second.worker)
+    const url = await waitForRuntimeMcpUrl(second.runtime)
+    assert.equal(
+      (
+        await mcpCall(url, 'taskflow_report', {
+          sessionId: 'chat-root',
+          chatId: 'chat-pm',
+          body: 'legacy row budget report 2',
+        })
+      ).result.ok,
+      true,
+    )
+    const reloaded = second.host.data().storage as Record<string, unknown>
+    const reloadedRows = reloaded[STORAGE_SHARD_KEYS.bindings] as StoredBinding[]
+    assert.equal(reloadedRows.length, MAX_STORED_BINDINGS, 'reload keeps all 200 legacy rows')
+    assert.equal(new Set(reloadedRows.map((row) => row.sessionId)).size, MAX_STORED_BINDINGS)
+    assert.ok(reloadedRows.some((row) => row.sessionId === 's199'))
+    assert.ok(bindingsShardBytes(reloadedRows) < MAX_STORED_BINDINGS_BYTES)
+  } finally {
+    await second.worker.deactivate()
+  }
+})
+
+test('bindings over the 256 KiB wrapped hard cap drop oldest core rows only as a last resort', () => {
+  const rows = legacyBindingsWithoutLastRequestId().map((row) => ({
+    ...row,
+    dispatchKey: 'D'.repeat(512),
+  }))
+  assert.ok(bindingsShardBytes(rows) > MAX_STORED_BINDINGS_BYTES)
+  const sanitized = sanitizeBindings(rows)
+  assert.ok(sanitized.length > 0 && sanitized.length < MAX_STORED_BINDINGS, 'hard cap trims some oldest rows')
+  assert.ok(bindingsShardBytes(sanitized) <= MAX_STORED_BINDINGS_BYTES)
+  assert.equal(sanitized.some((row) => row.sessionId === 's199'), true, 'newest row is kept')
+  assert.equal(sanitized.some((row) => row.sessionId === 's0'), false, 'oldest row is dropped first')
+  const trimmed = trimBindings(rows as unknown as StoredBinding[])
+  assert.ok(trimmed.length > 0 && trimmed.length < MAX_STORED_BINDINGS)
+  assert.ok(bindingsShardBytes(trimmed) <= MAX_STORED_BINDINGS_BYTES)
+  assert.equal(trimmed.some((row) => row.sessionId === 's199'), true)
 })
 
 function roundtripCli(): OrcaCli {
@@ -2064,6 +2168,7 @@ test('v2 storage roundtrip enforces the bindings byte budget for 200 full lastRe
   const persistedRows = persisted[STORAGE_SHARD_KEYS.bindings] as StoredBinding[]
   assert.equal(persistedRows.length, MAX_STORED_BINDINGS)
   assert.ok(Buffer.byteLength(JSON.stringify(persistedRows), 'utf8') <= MAX_STORED_BINDINGS_BYTES)
+  assert.ok(bindingsShardBytes(persistedRows) <= SOFT_STORED_BINDINGS_BYTES)
   assert.ok(bindingsShardBytes(persistedRows) < BINDINGS_SHARD_MAX_BYTES)
   assert.ok(BINDINGS_SHARD_MAX_BYTES - bindingsShardBytes(persistedRows) >= 1024)
   assert.equal(persistedRows.find((row) => row.updatedAt === MAX_STORED_BINDINGS)?.lastRequestId, `req-${MAX_STORED_BINDINGS - 1}`.padEnd(128, 'x'))
@@ -2086,6 +2191,7 @@ test('v2 storage roundtrip enforces the bindings byte budget for 200 full lastRe
     const reloadedRows = reloaded[STORAGE_SHARD_KEYS.bindings] as StoredBinding[]
     assert.equal(reloadedRows.length, MAX_STORED_BINDINGS)
     assert.ok(Buffer.byteLength(JSON.stringify(reloadedRows), 'utf8') <= MAX_STORED_BINDINGS_BYTES)
+    assert.ok(bindingsShardBytes(reloadedRows) <= SOFT_STORED_BINDINGS_BYTES)
     assert.ok(bindingsShardBytes(reloadedRows) < BINDINGS_SHARD_MAX_BYTES)
     assert.ok(BINDINGS_SHARD_MAX_BYTES - bindingsShardBytes(reloadedRows) >= 1024)
     assert.equal(

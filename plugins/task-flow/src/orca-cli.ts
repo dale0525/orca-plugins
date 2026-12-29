@@ -931,19 +931,81 @@ function sanitizeCliFailureText(text: string): string {
   return redactSensitiveText(text.trim()).slice(0, 300)
 }
 
+const CLI_ERROR_DATA_MAX_DEPTH = 6
+const CLI_ERROR_DATA_MAX_ITEMS = 50
+const CLI_ERROR_DATA_MAX_NODES = 500
+const CLI_ERROR_DATA_SENSITIVE_KEY =
+  /token|secret|password|passwd|authorization|auth|apikey|cookie|credential|privatekey|bearer|密钥|令牌|密码|口令|凭据|凭证|授权|私钥/
+
+function isSensitiveCliErrorKey(key: string): boolean {
+  const normalized = key.toLowerCase().replace(/[-_\s]/g, '')
+  return (
+    CLI_ERROR_DATA_SENSITIVE_KEY.test(normalized) ||
+    normalized === 'key' ||
+    normalized === 'path' ||
+    normalized === 'pass'
+  )
+}
+
+type CliErrorDataState = { seen: WeakSet<object>; nodes: number }
+
+/** Recursively redacts structured `error.data` with depth/item/node limits and cycle protection. */
+function sanitizeCliErrorData(
+  value: unknown,
+  depth = 0,
+  state: CliErrorDataState = { seen: new WeakSet<object>(), nodes: 0 },
+): unknown {
+  state.nodes += 1
+  if (state.nodes > CLI_ERROR_DATA_MAX_NODES) return '[Truncated]'
+  if (typeof value === 'string') return sanitizeCliFailureText(value)
+  if (value === null || typeof value === 'number' || typeof value === 'boolean') return value
+  if (typeof value !== 'object') return undefined
+  if (depth >= CLI_ERROR_DATA_MAX_DEPTH) return '[Truncated]'
+  if (state.seen.has(value)) return '[Circular]'
+  state.seen.add(value)
+  try {
+    if (Array.isArray(value)) {
+      return value
+        .slice(0, CLI_ERROR_DATA_MAX_ITEMS)
+        .map((entry) => sanitizeCliErrorData(entry, depth + 1, state))
+    }
+    const out: Record<string, unknown> = {}
+    const entries = Object.entries(value as Record<string, unknown>).slice(0, CLI_ERROR_DATA_MAX_ITEMS)
+    for (const [key, entry] of entries) {
+      const sanitized = isSensitiveCliErrorKey(key) ? '[REDACTED]' : sanitizeCliErrorData(entry, depth + 1, state)
+      if (sanitized === undefined) continue
+      Object.defineProperty(out, key, {
+        value: sanitized,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      })
+    }
+    return out
+  } finally {
+    state.seen.delete(value)
+  }
+}
+
 /** Turns a failed CLI result into the compatible error text plus its structured envelope. */
 function structuredFailureOf(
   result: ExecFileResult,
   fallbackMessage?: string,
 ): { error: string; errorCode?: string; errorObject?: CliErrorEnvelope } {
   const rawStructured = parseCliErrorEnvelope(result.stdout)
+  const structuredCode =
+    rawStructured?.code !== undefined ? sanitizeCliFailureText(rawStructured.code) : undefined
   const structuredMessage =
     rawStructured?.message !== undefined ? sanitizeCliFailureText(rawStructured.message) : undefined
+  const structuredData =
+    rawStructured?.data !== undefined ? sanitizeCliErrorData(rawStructured.data) : undefined
   const structured: CliErrorEnvelope | null =
     rawStructured !== null
       ? {
           ...rawStructured,
+          ...(structuredCode !== undefined ? { code: structuredCode } : {}),
           ...(structuredMessage !== undefined ? { message: structuredMessage } : {}),
+          ...(structuredData !== undefined ? { data: structuredData } : {}),
         }
       : null
   const stderrText = sanitizeCliFailureText(result.stderr)

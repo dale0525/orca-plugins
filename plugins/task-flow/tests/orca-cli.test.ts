@@ -416,6 +416,82 @@ test('structured error messages and sendHandoff warnings redact credentials and 
   assert.equal((read.errorObject?.message ?? '').includes(bearer), false)
 })
 
+test('structured error.data is recursively redacted without losing non-sensitive fields', async () => {
+  const sentinel = ['SECRET', 'SENTINEL', '123'].join('_')
+  const apiSentinel = ['api', 'key', 'sentinel', '456'].join('-')
+  const bearerSentinel = ['Bearer', 'abcdefghijklmnop'].join(' ')
+  const payload = {
+    ok: false,
+    error: {
+      code: 'foo',
+      message: 'request failed',
+      data: {
+        token: sentinel,
+        nested: { apiKey: apiSentinel, note: bearerSentinel },
+        code: 'foo',
+        count: 3,
+        flags: { retry: true, absent: null },
+      },
+    },
+  }
+  const { execFile } = fakeExec(() => ({ stdout: JSON.stringify(payload), stderr: '', code: 1 }))
+  const warnings: string[] = []
+  const cli = createOrcaCli({ execFile, onWarning: (message) => warnings.push(message) })
+  const sent = await cli.sendHandoff({ bot: 'PM', subject: 's', body: 'b' })
+  assert.equal(sent.ok, false)
+  assert.equal(sent.errorCode, 'foo')
+  assert.equal(sent.errorObject?.code, 'foo')
+  const data = sent.errorObject?.data as {
+    token: string
+    nested: { apiKey: string; note: string }
+    code: string
+    count: number
+    flags: { retry: boolean; absent: null }
+  }
+  assert.equal(data.token, '[REDACTED]')
+  assert.equal(data.nested.apiKey, '[REDACTED]')
+  assert.equal(data.nested.note.includes('abcdefghijklmnop'), false)
+  assert.equal(data.code, 'foo')
+  assert.equal(data.count, 3)
+  assert.deepEqual(data.flags, { retry: true, absent: null })
+  const serialized = JSON.stringify({ sent, warnings })
+  for (const secret of [sentinel, apiSentinel, 'abcdefghijklmnop']) {
+    assert.equal(serialized.includes(secret), false, `complete failure result must not leak ${secret}`)
+  }
+  assert.equal((sent.error ?? '').includes(sentinel), false)
+
+  const deepToken = ['deep', 'root', 'sentinel'].join('-')
+  const deep: Record<string, unknown> = { token: deepToken }
+  let cursor = deep
+  for (let depth = 0; depth < 10; depth += 1) {
+    const next: Record<string, unknown> = { token: `deep-token-sentinel-${depth}` }
+    cursor.child = next
+    cursor = next
+  }
+  const bigArray = Array.from({ length: 100 }, (_, index) => `item-${index}`)
+  bigArray[80] = 'array-secret-sentinel-999'
+  const bigObject: Record<string, string> = {}
+  for (let index = 0; index < 100; index += 1) bigObject[`key${index}`] = `value-${index}`
+  const bigObjectToken = ['big', 'object', 'token', 'sentinel'].join('-')
+  bigObject.token = bigObjectToken
+  const { execFile: deepExec } = fakeExec(() => ({
+    stdout: JSON.stringify({
+      ok: false,
+      error: { code: 'deep_error', message: 'too deep', data: { deep, bigArray, bigObject } },
+    }),
+    stderr: '',
+    code: 1,
+  }))
+  const deepCli = createOrcaCli({ execFile: deepExec })
+  const deepFailure = await deepCli.agentRead('chat-1234')
+  assert.equal(deepFailure.ok, false)
+  assert.equal(deepFailure.errorCode, 'deep_error')
+  const deepSerialized = JSON.stringify(deepFailure)
+  assert.equal(deepSerialized.includes('deep-token-sentinel'), false)
+  assert.equal(deepSerialized.includes('array-secret-sentinel'), false)
+  assert.equal(deepSerialized.includes(bigObjectToken), false)
+})
+
 test('agentWait clamps timeout to the CLI bounds and matches the subprocess timeout', async () => {
   const { execFile, calls } = fakeExec(() =>
     ok(JSON.stringify({ ok: true, result: { requestId: 'req-x', status: 'done', outcome: 'succeeded' } })),

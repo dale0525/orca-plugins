@@ -306,9 +306,10 @@ const MAX_ORCHESTRATOR_OWN_TERMINALS = 256
 const ROOT_CLOSE_SETTLE_MS = 10_000
 /** Capacity / expiry bounds for plugin-owned structured bindings and decisions. */
 export const MAX_STORED_BINDINGS = 200
-/** Hard UTF-8 byte budget for the bindings shard (matches Orca's 256 KiB shard cap). */
-/** Hard UTF-8 budget for the bindings shard payload, reserving 16 KiB for shard-key wrapper + margin. */
-export const MAX_STORED_BINDINGS_BYTES = 256 * 1024 - 16 * 1024
+/** Soft UTF-8 budget for the wrapped bindings shard: only strips optional `lastRequestId`, never core rows. */
+export const SOFT_STORED_BINDINGS_BYTES = 240 * 1024
+/** Hard UTF-8 cap for the wrapped bindings shard (matches Orca's 256 KiB shard cap); drops oldest rows only past this. */
+export const MAX_STORED_BINDINGS_BYTES = 256 * 1024
 /** Retained for API compatibility; open decisions are no longer capped, only closed rows are. */
 export const MAX_STORED_DECISIONS = 200
 /** Closed (resolved/dismissed) decisions kept by updatedAt desc before the 180KB byte budget pass. */
@@ -767,31 +768,38 @@ export function sanitizeDecisions(raw: unknown): StoredDecision[] {
   return out
 }
 
-function bindingsJsonBytes(bindings: readonly StoredBinding[]): number {
-  return Buffer.byteLength(JSON.stringify(bindings), 'utf8')
+/** Byte size of the wrapped `{ [bindings shard key]: rows }` storage value, not the bare array. */
+function bindingsShardBytes(bindings: readonly StoredBinding[]): number {
+  return Buffer.byteLength(JSON.stringify({ [STORAGE_SHARD_KEYS.bindings]: bindings }), 'utf8')
 }
 
 /**
- * Keeps the bindings shard within its UTF-8 byte budget by stripping optional `lastRequestId` from
- * the oldest rows first; core binding rows stay intact. Only a pathological core payload that still
- * exceeds the budget falls back to dropping the oldest rows.
+ * Two-tier bindings shard budget, measured on the wrapped storage value:
+ * 1. Over {@link SOFT_STORED_BINDINGS_BYTES} (240 KiB), strip optional `lastRequestId` oldest-first;
+ *    core binding rows are never touched by the soft pass.
+ * 2. Only after every optional field is gone and the wrapped shard still exceeds the hard
+ *    {@link MAX_STORED_BINDINGS_BYTES} (256 KiB) cap, drop the oldest core rows as a last resort.
  */
 function enforceBindingsByteBudget(bindings: StoredBinding[]): StoredBinding[] {
-  if (bindingsJsonBytes(bindings) <= MAX_STORED_BINDINGS_BYTES) return bindings
-  const out = bindings.map((binding) => ({ ...binding }))
-  const oldestFirst = out
-    .map((binding, index) => ({
-      index,
-      updatedAt: Number.isFinite(binding.updatedAt) ? binding.updatedAt : 0,
-    }))
-    .sort((left, right) => left.updatedAt - right.updatedAt || left.index - right.index)
-  for (const { index } of oldestFirst) {
-    const binding = out[index]
-    if (!binding || binding.lastRequestId === undefined) continue
-    delete binding.lastRequestId
-    if (bindingsJsonBytes(out) <= MAX_STORED_BINDINGS_BYTES) return out
+  let out = bindings
+  if (bindingsShardBytes(out) > SOFT_STORED_BINDINGS_BYTES) {
+    out = out.map((binding) => ({ ...binding }))
+    const oldestFirst = out
+      .map((binding, index) => ({
+        index,
+        updatedAt: Number.isFinite(binding.updatedAt) ? binding.updatedAt : 0,
+      }))
+      .sort((left, right) => left.updatedAt - right.updatedAt || left.index - right.index)
+    for (const { index } of oldestFirst) {
+      const binding = out[index]
+      if (!binding || binding.lastRequestId === undefined) continue
+      delete binding.lastRequestId
+      if (bindingsShardBytes(out) <= SOFT_STORED_BINDINGS_BYTES) break
+    }
   }
-  while (out.length > 0 && bindingsJsonBytes(out) > MAX_STORED_BINDINGS_BYTES) {
+  if (bindingsShardBytes(out) <= MAX_STORED_BINDINGS_BYTES) return out
+  if (out === bindings) out = out.map((binding) => ({ ...binding }))
+  while (out.length > 0 && bindingsShardBytes(out) > MAX_STORED_BINDINGS_BYTES) {
     let oldestIndex = 0
     for (let index = 1; index < out.length; index += 1) {
       if ((out[index]?.updatedAt ?? 0) < (out[oldestIndex]?.updatedAt ?? 0)) oldestIndex = index
