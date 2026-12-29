@@ -307,7 +307,8 @@ const ROOT_CLOSE_SETTLE_MS = 10_000
 /** Capacity / expiry bounds for plugin-owned structured bindings and decisions. */
 export const MAX_STORED_BINDINGS = 200
 /** Hard UTF-8 byte budget for the bindings shard (matches Orca's 256 KiB shard cap). */
-export const MAX_STORED_BINDINGS_BYTES = 256 * 1024
+/** Hard UTF-8 budget for the bindings shard payload, reserving 16 KiB for shard-key wrapper + margin. */
+export const MAX_STORED_BINDINGS_BYTES = 256 * 1024 - 16 * 1024
 /** Retained for API compatibility; open decisions are no longer capped, only closed rows are. */
 export const MAX_STORED_DECISIONS = 200
 /** Closed (resolved/dismissed) decisions kept by updatedAt desc before the 180KB byte budget pass. */
@@ -9017,7 +9018,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           options: decision.options.map((option) => ({ ...option })),
           ...(decision.recommended !== undefined ? { recommended: decision.recommended } : {}),
           ...(decision.multi === true ? { multi: true } : {}),
-          ...(decision.context ? { context: decision.context.slice(0, 400) } : {}),
+          ...(decision.context ? { context: truncateByCodePoints(decision.context, 400) } : {}),
           sourceBot: decision.targetBot,
           sourceChatId: decision.targetChatId,
           createdAt: decision.createdAt,

@@ -388,6 +388,34 @@ test('structuredFailureOf falls back to redacted non-empty stdout when stderr is
   assert.equal(plainRead.error, 'plain backend failure', 'stdout text beats bare exit code')
 })
 
+test('structured error messages and sendHandoff warnings redact credentials and paths', async () => {
+  const bearer = 'sk-bearer-1234567890'
+  const plainToken = 'plain-value'
+  const apiToken = 'api-value'
+  const raw = `auth failed Bearer ${bearer} token=${plainToken} API key: ${apiToken} /Users/alice/private`
+  const { execFile } = fakeExec(() => ({
+    stdout: JSON.stringify({ ok: false, error: { code: 'invalid_argument', message: raw } }),
+    stderr: '',
+    code: 1,
+  }))
+  const warnings: string[] = []
+  const cli = createOrcaCli({ execFile, onWarning: (message) => warnings.push(message) })
+  const sent = await cli.sendHandoff({ bot: 'PM', subject: 's', body: 'b' })
+  assert.equal(sent.ok, false)
+  for (const secret of [bearer, plainToken, apiToken, '/Users/alice']) {
+    assert.equal(sent.message.includes(secret), false, `sendHandoff message must redact ${secret}`)
+    assert.equal((sent.errorObject?.message ?? '').includes(secret), false, `errorObject.message must redact ${secret}`)
+    assert.equal(warnings.some((line) => line.includes(secret)), false, `warn callback must redact ${secret}`)
+  }
+  assert.ok(warnings.some((line) => line.includes('orchestration send 失败')))
+  assert.ok(warnings.some((line) => line.includes('[已脱敏]')))
+
+  const read = await cli.agentRead('chat-1234')
+  assert.equal(read.ok, false)
+  assert.equal((read.error ?? '').includes(bearer), false)
+  assert.equal((read.errorObject?.message ?? '').includes(bearer), false)
+})
+
 test('agentWait clamps timeout to the CLI bounds and matches the subprocess timeout', async () => {
   const { execFile, calls } = fakeExec(() =>
     ok(JSON.stringify({ ok: true, result: { requestId: 'req-x', status: 'done', outcome: 'succeeded' } })),
@@ -401,32 +429,70 @@ test('agentWait clamps timeout to the CLI bounds and matches the subprocess time
   assert.equal(calls[1]?.options.timeoutMs, 16_000)
 })
 
-test('orchestrationDeny rejects empty or confirmation-less receipts instead of reporting success', async () => {
+test('orchestrationDeny requires an explicit affirmative result and rejects weak receipts', async () => {
+  const responses: Record<string, string> = {
+    ctx_ok: JSON.stringify({ ok: true, result: { denied: true, approvalId: 'apr_1' } }),
+    ctx_status_denied: JSON.stringify({ ok: true, result: { status: 'denied' } }),
+    ctx_result_ok: JSON.stringify({ ok: true, result: { ok: true } }),
+    ctx_decision_deny: JSON.stringify({
+      ok: true,
+      result: {
+        approvalId: 'apr_1',
+        dispatchId: 'ctx_x',
+        decision: 'deny',
+        option: 'Deny',
+        reasonMessageId: 'msg_1',
+      },
+    }),
+    ctx_empty: '',
+    ctx_no_result: JSON.stringify({ ok: true }),
+    ctx_empty_result: JSON.stringify({ ok: true, result: {} }),
+    ctx_null_result: JSON.stringify({ ok: true, result: null }),
+    ctx_id_meta: JSON.stringify({ id: 'req_1', ok: true, _meta: { at: 1 } }),
+    ctx_top_level: JSON.stringify({ ok: true, denied: true, approvalId: 'apr_2' }),
+    ctx_denied_false: JSON.stringify({ ok: true, result: { denied: false } }),
+    ctx_foo: JSON.stringify({ ok: true, result: { foo: 1 } }),
+    ctx_negative_ok: JSON.stringify({ ok: true, result: { ok: true, denied: false } }),
+    ctx_status_failed: JSON.stringify({ ok: true, result: { status: 'failed' } }),
+  }
   const { execFile, calls } = fakeExec((_file, args) => {
-    const dispatch = args[args.indexOf('--dispatch') + 1]
-    if (dispatch === 'ctx_ok') {
-      return ok(JSON.stringify({ ok: true, result: { denied: true, approvalId: 'apr_1' } }))
-    }
-    if (dispatch === 'ctx_empty') return ok('')
-    if (dispatch === 'ctx_no_result') return ok(JSON.stringify({ ok: true }))
-    if (dispatch === 'ctx_empty_result') return ok(JSON.stringify({ ok: true, result: {} }))
-    if (dispatch === 'ctx_null_result') return ok(JSON.stringify({ ok: true, result: null }))
-    if (dispatch === 'ctx_top_level') return ok(JSON.stringify({ ok: true, denied: true, approvalId: 'apr_2' }))
-    return ok(JSON.stringify({ ok: true }))
+    const dispatch = args[args.indexOf('--dispatch') + 1] ?? ''
+    return ok(responses[dispatch] ?? JSON.stringify({ ok: true }))
   })
   const cli = createOrcaCli({ execFile })
   const accepted = await cli.orchestrationDeny({ dispatchId: 'ctx_ok', promptId: 'apr_1', reason: '改用别的方案' })
   assert.equal(accepted.ok, true)
   assert.deepEqual(accepted.result, { denied: true, approvalId: 'apr_1' })
-  const topLevel = await cli.orchestrationDeny({ dispatchId: 'ctx_top_level', promptId: 'apr_1', reason: '改用别的方案' })
-  assert.equal(topLevel.ok, true)
-  assert.deepEqual(topLevel.result, { ok: true, denied: true, approvalId: 'apr_2' })
-  for (const dispatchId of ['ctx_empty', 'ctx_no_result', 'ctx_empty_result', 'ctx_null_result']) {
+  assert.equal(
+    (await cli.orchestrationDeny({ dispatchId: 'ctx_status_denied', promptId: 'apr_1', reason: '改用别的方案' })).ok,
+    true,
+  )
+  assert.equal(
+    (await cli.orchestrationDeny({ dispatchId: 'ctx_result_ok', promptId: 'apr_1', reason: '改用别的方案' })).ok,
+    true,
+  )
+  assert.equal(
+    (await cli.orchestrationDeny({ dispatchId: 'ctx_decision_deny', promptId: 'apr_1', reason: '改用别的方案' })).ok,
+    true,
+    'real Orca 1.4.326 approvalAnswer receipt carries result.decision = deny',
+  )
+  for (const dispatchId of [
+    'ctx_empty',
+    'ctx_no_result',
+    'ctx_empty_result',
+    'ctx_null_result',
+    'ctx_id_meta',
+    'ctx_top_level',
+    'ctx_denied_false',
+    'ctx_foo',
+    'ctx_negative_ok',
+    'ctx_status_failed',
+  ]) {
     const denied = await cli.orchestrationDeny({ dispatchId, promptId: 'apr_1', reason: '改用别的方案' })
     assert.equal(denied.ok, false, `${dispatchId} must not look successful`)
     assert.ok(denied.error)
   }
-  assert.equal(calls.length, 6)
+  assert.equal(calls.length, 14)
 })
 
 test('agentRead and agentSend reject malformed chat ids without invoking the CLI', async () => {

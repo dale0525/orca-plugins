@@ -1803,6 +1803,11 @@ test('sanitizeDecisions caps context and answer at 2000 code points while keepin
   assert.equal(out[3]?.context?.length, 4000)
 })
 
+const BINDINGS_SHARD_MAX_BYTES = 256 * 1024
+function bindingsShardBytes(bindings: unknown): number {
+  return Buffer.byteLength(JSON.stringify({ [STORAGE_SHARD_KEYS.bindings]: bindings }), 'utf8')
+}
+
 function fullBindingsWithLastRequestId(): Record<string, unknown>[] {
   return Array.from({ length: MAX_STORED_BINDINGS }, (_, index) => ({
     sessionId: `s${String(index).padStart(3, '0')}`.padEnd(128, 'a'),
@@ -1825,6 +1830,8 @@ test('sanitizeBindings and trimBindings enforce the 256 KiB UTF-8 budget by stri
   const sanitized = sanitizeBindings(raw)
   assert.equal(sanitized.length, MAX_STORED_BINDINGS, 'core binding rows are never dropped')
   assert.ok(Buffer.byteLength(JSON.stringify(sanitized), 'utf8') <= MAX_STORED_BINDINGS_BYTES)
+  assert.ok(bindingsShardBytes(sanitized) < BINDINGS_SHARD_MAX_BYTES, 'wrapped bindings shard stays under 256 KiB')
+  assert.ok(BINDINGS_SHARD_MAX_BYTES - bindingsShardBytes(sanitized) >= 1024, 'shard wrapper leaves >=1 KiB margin')
   const newest = sanitized.find((binding) => binding.updatedAt === MAX_STORED_BINDINGS)
   const oldest = sanitized.find((binding) => binding.updatedAt === 1)
   assert.equal(newest?.lastRequestId, `req-${MAX_STORED_BINDINGS - 1}`.padEnd(128, 'x'))
@@ -1834,6 +1841,8 @@ test('sanitizeBindings and trimBindings enforce the 256 KiB UTF-8 budget by stri
   const trimmed = trimBindings(raw as unknown as StoredBinding[])
   assert.equal(trimmed.length, MAX_STORED_BINDINGS)
   assert.ok(Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= MAX_STORED_BINDINGS_BYTES)
+  assert.ok(bindingsShardBytes(trimmed) < BINDINGS_SHARD_MAX_BYTES, 'trimmed wrapped shard stays under 256 KiB')
+  assert.ok(BINDINGS_SHARD_MAX_BYTES - bindingsShardBytes(trimmed) >= 1024, 'trimmed shard leaves >=1 KiB margin')
   assert.equal(trimmed[0]?.updatedAt, MAX_STORED_BINDINGS)
   assert.equal(trimmed[0]?.lastRequestId, `req-${MAX_STORED_BINDINGS - 1}`.padEnd(128, 'x'))
 })
@@ -1917,6 +1926,18 @@ test('v2 storage roundtrip persists lastRequestId, 2000-code-point decisions, le
         updatedAt: at + 1,
         resolvedAt: at + 1,
       },
+      {
+        decisionId: 'dec-list-emoji',
+        sessionId: 'chat-root',
+        targetChatId: 'chat-pm',
+        targetBot: 'PM',
+        ask: '列表摘要 emoji',
+        options: [{ label: 'A' }],
+        context: '😀'.repeat(401),
+        status: 'open',
+        createdAt: at + 2,
+        updatedAt: at + 2,
+      },
     ],
   }
 
@@ -1925,6 +1946,11 @@ test('v2 storage roundtrip persists lastRequestId, 2000-code-point decisions, le
   try {
     await settle(first.worker)
     const url = await waitForRuntimeMcpUrl(first.runtime)
+    const listed = await mcpCall(url, 'taskflow_list_decisions', { sessionId: 'chat-root' })
+    const listedDecisions = (listed.result as { decisions?: { decisionId: string; context?: string }[] }).decisions ?? []
+    const emojiSummary = listedDecisions.find((decision) => decision.decisionId === 'dec-list-emoji')
+    assert.equal(emojiSummary?.context, '😀'.repeat(400), '400-code-point summary truncation never splits surrogates')
+    assert.equal(emojiSummary?.context?.length, 800)
     const reported = await mcpCall(url, 'taskflow_report', {
       sessionId: 'chat-root',
       chatId: 'chat-pm',
@@ -2038,6 +2064,8 @@ test('v2 storage roundtrip enforces the bindings byte budget for 200 full lastRe
   const persistedRows = persisted[STORAGE_SHARD_KEYS.bindings] as StoredBinding[]
   assert.equal(persistedRows.length, MAX_STORED_BINDINGS)
   assert.ok(Buffer.byteLength(JSON.stringify(persistedRows), 'utf8') <= MAX_STORED_BINDINGS_BYTES)
+  assert.ok(bindingsShardBytes(persistedRows) < BINDINGS_SHARD_MAX_BYTES)
+  assert.ok(BINDINGS_SHARD_MAX_BYTES - bindingsShardBytes(persistedRows) >= 1024)
   assert.equal(persistedRows.find((row) => row.updatedAt === MAX_STORED_BINDINGS)?.lastRequestId, `req-${MAX_STORED_BINDINGS - 1}`.padEnd(128, 'x'))
 
   const second = await mountRuntime({ storage: persisted, cli: roundtripCli(), deps: { mcpPort: 0 } })
@@ -2058,6 +2086,8 @@ test('v2 storage roundtrip enforces the bindings byte budget for 200 full lastRe
     const reloadedRows = reloaded[STORAGE_SHARD_KEYS.bindings] as StoredBinding[]
     assert.equal(reloadedRows.length, MAX_STORED_BINDINGS)
     assert.ok(Buffer.byteLength(JSON.stringify(reloadedRows), 'utf8') <= MAX_STORED_BINDINGS_BYTES)
+    assert.ok(bindingsShardBytes(reloadedRows) < BINDINGS_SHARD_MAX_BYTES)
+    assert.ok(BINDINGS_SHARD_MAX_BYTES - bindingsShardBytes(reloadedRows) >= 1024)
     assert.equal(
       reloadedRows.find((row) => row.updatedAt === MAX_STORED_BINDINGS)?.lastRequestId,
       `req-${MAX_STORED_BINDINGS - 1}`.padEnd(128, 'x'),

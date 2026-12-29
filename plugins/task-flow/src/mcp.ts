@@ -279,7 +279,7 @@ const MULTILINE_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]
 function textField(
   record: Record<string, unknown>,
   key: string,
-  options: { required?: boolean; max: number; multiline?: boolean },
+  options: { required?: boolean; max: number; multiline?: boolean; countCodePoints?: boolean },
 ): ValidationResult<string | undefined> {
   const raw = record[key]
   if (raw === undefined || raw === null) {
@@ -289,7 +289,8 @@ function textField(
   if (typeof raw !== 'string') return { ok: false, error: `${key} 必须是字符串` }
   const value = raw.trim()
   if (options.required && value.length === 0) return { ok: false, error: `${key} 不能为空` }
-  if (codePointLength(value) > options.max) return { ok: false, error: `${key} 超过长度上限 ${options.max}` }
+  const length = options.countCodePoints === true ? codePointLength(value) : value.length
+  if (length > options.max) return { ok: false, error: `${key} 超过长度上限 ${options.max}` }
   const control = options.multiline ? MULTILINE_CONTROL : SINGLE_LINE_CONTROL
   if (control.test(value)) return { ok: false, error: `${key} 含非法控制字符` }
   return { ok: true, value }
@@ -395,7 +396,11 @@ export function validateRequestDecisionInput(raw: unknown): ValidationResult<Req
   if (!chatId.ok) return chatId
   const ask = textField(raw, 'ask', { required: true, max: 140 })
   if (!ask.ok) return ask
-  const context = textField(raw, 'context', { max: DECISION_TEXT_MAX_LENGTH, multiline: true })
+  const context = textField(raw, 'context', {
+    max: DECISION_TEXT_MAX_LENGTH,
+    multiline: true,
+    countCodePoints: true,
+  })
   if (!context.ok) return context
   const sourceBot = textField(raw, 'sourceBot', { max: 128 })
   if (!sourceBot.ok) return sourceBot
@@ -446,7 +451,12 @@ export function validateAnswerDecisionInput(raw: unknown): ValidationResult<Answ
   if (unknown) return { ok: false, error: unknown }
   const decisionId = textField(raw, 'decisionId', { required: true, max: 128 })
   if (!decisionId.ok) return decisionId
-  const answer = textField(raw, 'answer', { required: true, max: DECISION_TEXT_MAX_LENGTH, multiline: true })
+  const answer = textField(raw, 'answer', {
+    required: true,
+    max: DECISION_TEXT_MAX_LENGTH,
+    multiline: true,
+    countCodePoints: true,
+  })
   if (!answer.ok) return answer
   return {
     ok: true,
@@ -549,18 +559,17 @@ export function parseQuestionForDecision(
   fallbackTitle: string,
 ): { ask: string; options: DecisionOption[]; recommended?: string; multi?: boolean; context?: string } {
   const first = Array.isArray(question?.decisions) ? question.decisions[0] : undefined
-  const ask = truncateByCodePoints(
-    (first?.question ?? first?.prompt ?? question?.gist ?? question?.text ?? fallbackTitle ?? '').trim(),
-    140,
-  )
+  const ask = (first?.question ?? first?.prompt ?? question?.gist ?? question?.text ?? fallbackTitle ?? '')
+    .trim()
+    .slice(0, 140)
   const options: DecisionOption[] = []
   let recommended: string | undefined
   const replies = first?.replies ?? first?.options ?? []
   for (const reply of replies) {
-    const label = truncateByCodePoints((reply?.label ?? '').trim(), 80)
+    const label = (reply?.label ?? '').trim().slice(0, 80)
     if (!label) continue
     if (options.some((option) => option.label === label)) continue
-    const detail = truncateByCodePoints((reply?.detail ?? '').trim(), 200)
+    const detail = (reply?.detail ?? '').trim().slice(0, 200)
     options.push({ label, ...(detail ? { detail } : {}) })
     if (reply?.recommended === true && recommended === undefined) recommended = label
   }

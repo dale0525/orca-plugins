@@ -926,23 +926,36 @@ export function parseCliErrorEnvelope(stdout: string): CliErrorEnvelope | null {
   }
 }
 
+/** Redacts credentials/paths and bounds CLI failure text before it reaches callers or warnings. */
+function sanitizeCliFailureText(text: string): string {
+  return redactSensitiveText(text.trim()).slice(0, 300)
+}
+
 /** Turns a failed CLI result into the compatible error text plus its structured envelope. */
 function structuredFailureOf(
   result: ExecFileResult,
   fallbackMessage?: string,
 ): { error: string; errorCode?: string; errorObject?: CliErrorEnvelope } {
-  const structured = parseCliErrorEnvelope(result.stdout)
-  const rawSnippet = (text: string): string =>
-    redactSensitiveText(text.trim()).slice(0, 300)
-  const stderrText = rawSnippet(result.stderr)
-  const stdoutText = rawSnippet(result.stdout)
+  const rawStructured = parseCliErrorEnvelope(result.stdout)
+  const structuredMessage =
+    rawStructured?.message !== undefined ? sanitizeCliFailureText(rawStructured.message) : undefined
+  const structured: CliErrorEnvelope | null =
+    rawStructured !== null
+      ? {
+          ...rawStructured,
+          ...(structuredMessage !== undefined ? { message: structuredMessage } : {}),
+        }
+      : null
+  const stderrText = sanitizeCliFailureText(result.stderr)
+  const stdoutText = sanitizeCliFailureText(result.stdout)
   const message =
-    structured?.message ??
-    (stderrText.length > 0
-      ? stderrText
-      : stdoutText.length > 0
-        ? stdoutText
-        : fallbackMessage ?? `退出码 ${result.code}`)
+    structuredMessage !== undefined && structuredMessage.length > 0
+      ? structuredMessage
+      : stderrText.length > 0
+        ? stderrText
+        : stdoutText.length > 0
+          ? stdoutText
+          : fallbackMessage ?? `退出码 ${result.code}`
   const code = structured?.code
   const error =
     code !== undefined && !message.toLowerCase().includes(code.toLowerCase())
@@ -1913,11 +1926,34 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       if (!envelope) {
         return { ok: false, error: 'orca orchestration deny 没有返回可解析的确认回执' }
       }
-      const payload =
-        envelope.result === undefined ? recordOf(envelope) : recordOf(envelope.result)
-      const hasConfirmation = payload !== null && Object.keys(payload).some((key) => key !== 'ok')
-      if (!hasConfirmation) {
+      const payload = recordOf(envelope.result)
+      if (payload === null || Object.keys(payload).length === 0) {
         return { ok: false, error: 'orca orchestration deny 没有返回确认信息，拒绝按成功处理' }
+      }
+      const denied = payload.denied
+      const status = typeof payload.status === 'string' ? payload.status.trim().toLowerCase() : ''
+      const decision = typeof payload.decision === 'string' ? payload.decision.trim().toLowerCase() : ''
+      const hasNegative =
+        denied === false ||
+        payload.ok === false ||
+        payload.accepted === false ||
+        decision === 'allow' ||
+        decision === 'allowed' ||
+        status === 'failed' ||
+        status === 'rejected' ||
+        status === 'error' ||
+        status === 'allowed'
+      const hasAffirmative =
+        denied === true ||
+        payload.ok === true ||
+        payload.accepted === true ||
+        decision === 'deny' ||
+        decision === 'denied' ||
+        status === 'denied' ||
+        status === 'accepted' ||
+        status === 'ok'
+      if (hasNegative || !hasAffirmative) {
+        return { ok: false, error: 'orca orchestration deny 没有明确肯定确认，拒绝按成功处理' }
       }
       return { ok: true, result: payload }
     },
@@ -2380,7 +2416,7 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
         const result = await run(args, timeoutMs, 'interactive')
         if (result.code !== 0) {
           const failure = structuredFailureOf(result)
-          warn(`orchestration send 失败：${failure.error}`)
+          warn(`orchestration send 失败：${sanitizeCliFailureText(failure.error)}`)
           return {
             ok: false,
             message: failure.error,
@@ -2395,7 +2431,7 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
           ...(messageIdOf(value) ? { messageId: messageIdOf(value) } : {}),
         }
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
+        const message = sanitizeCliFailureText(error instanceof Error ? error.message : String(error))
         warn(`orchestration send 失败：${message}`)
         return { ok: false, message }
       } finally {

@@ -124,6 +124,12 @@ test('request_decision validation enforces ask <= 140, option limits, unique lab
   }
   assert.equal(validateRequestDecisionInput(base).ok, true)
   assert.equal(validateRequestDecisionInput({ ...base, ask: 'x'.repeat(141) }).ok, false)
+  assert.equal(
+    validateRequestDecisionInput({ ...base, ask: 'a' + '😀'.repeat(70) }).ok,
+    false,
+    'ask keeps the UTF-16 cap shared with runtime.sanitizeDecisions (no lone surrogate on reload)',
+  )
+  assert.equal(validateRequestDecisionInput({ ...base, ask: 'a' + '😀'.repeat(69) }).ok, true)
   assert.equal(validateRequestDecisionInput({ ...base, options: [] }).ok, false)
   assert.equal(
     validateRequestDecisionInput({ ...base, options: Array.from({ length: 9 }, (_, i) => ({ label: `o${i}` })) }).ok,
