@@ -2138,3 +2138,19 @@ test('a retained release of a plain settled worker is not abandoned: narrowing t
     'a retained release of a plain settled worker only warns',
   )
 })
+
+test('#85 UX R1 活跃 Worker 阻断原因在详情为空时只显示 agent 名，不出现 codex()', () => {
+  const pieces = tree({
+    root: {
+      workers: [
+        worker('', { agent: 'codex' }),
+        worker('ctx-real', { agent: 'codex' }),
+      ],
+    },
+  })
+  const inspection = inspectCleanup({ cardId: 'chat-root', tree: pieces, gitProbes: {} })
+  const reason = inspection.reasons.find((entry) => entry.startsWith('仍有 2 个活跃 Worker：'))
+  assert.ok(reason)
+  assert.match(reason!, /codex，codex\(ctx-real\)/)
+  assert.doesNotMatch(reason!, /codex\(\)/)
+})

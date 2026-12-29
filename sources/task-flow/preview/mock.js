@@ -2576,6 +2576,14 @@
       }
     }
     if (scenario === 'tf85-a-error') {
+      if (tf85ContextAttempts <= 1) {
+        return {
+          ...base,
+          latestBurst: [],
+          hasMoreEarlier: false,
+          loadError: '读取会话记录失败，请稍后重试（预览模拟）',
+        }
+      }
       return base
     }
     if (scenario === 'tf85-b-delivered') {
@@ -2854,12 +2862,7 @@
       case 'taskflow.getNeedsYouContext':
         // On-demand only; never part of the 15s snapshot.
         if (scenario === 'needs-you-error') throw new Error('预览模拟的 agentRead 拉取失败')
-        if (scenario === 'tf85-a-error') {
-          tf85ContextAttempts += 1
-          if (tf85ContextAttempts === 1) {
-            throw new Error('读取会话记录失败，请稍后重试（预览模拟）')
-          }
-        }
+        if (scenario === 'tf85-a-error') tf85ContextAttempts += 1
         return needsYouContextSample(input)
       case 'taskflow.sendChatMessage': {
         const text = typeof input?.text === 'string' ? input.text : ''
@@ -2880,7 +2883,7 @@
         }
         if (scenario === 'tf85-b-send-fail' && tf85SendAttempts === 0) {
           tf85SendAttempts += 1
-          const error = new Error('发送失败，请稍后重试（预览模拟）')
+          const error = new Error('请稍后重试（预览模拟）')
           error.status = 502
           error.code = 'send_failed'
           throw error

@@ -1542,3 +1542,128 @@ test('#85 FIX2 P2-7 分页 200 loadError 保留第 1 页/游标/hasMore 并按�
     runtime.restore()
   }
 })
+
+test('#85 UX R1 场景 A loadError 重试仅刷新说明并保留拍板草稿', async () => {
+  const runtime = withRuntime()
+  const harness = makeLiveDomHarness()
+  let attempt = 0
+  installOrca({
+    onContext: () => {
+      attempt += 1
+      if (attempt === 1) {
+        return context({
+          orchestratorBrief: brief({
+            loadError: '读取会话消息失败：boom',
+            latestBurst: [],
+          }),
+        })
+      }
+      return context({
+        orchestratorBrief: brief({
+          latestBurst: [{ role: 'assistant', markdown: '重试恢复的最新说明' }],
+        }),
+      })
+    },
+  })
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {})
+    drawer.open({ chatId: 'chat-tf85' })
+    await tick()
+    const textarea = harness.getTextarea()
+    assert.ok(textarea, 'answer textarea is rendered')
+    harness.handlers.input!({ target: Object.assign(textarea, { value: '保留这份拍板草稿' }) })
+    const rootRendersBefore = harness.getRootRenderCount()
+    assert.match(harness.getRootHtml(), /读取最新说明失败：读取会话消息失败：boom/)
+
+    harness.handlers.click!({ target: actionTarget({ ny: 'brief-retry' }) })
+    await tick()
+    assert.equal(harness.getRootRenderCount(), rootRendersBefore, 'retry only refreshes the brief region')
+    assert.equal(harness.getTextarea(), textarea, 'form node identity is preserved')
+    assert.equal(textarea.value, '保留这份拍板草稿', 'answer draft is preserved')
+    assert.match(harness.getRegionHtml(), /重试恢复的最新说明/)
+    assert.doesNotMatch(harness.getRegionHtml(), /读取最新说明失败/)
+  } finally {
+    runtime.restore()
+  }
+})
+
+test('#85 UX R1 抽屉内收尾阻断只显示内联原因，不再调用宿主 Toast', async () => {
+  const runtime = withRuntime()
+  const harness = makeFakeRoot()
+  const toasts: string[] = []
+  installOrca({
+    onContext: () =>
+      context({
+        items: [],
+        storedDecisions: [],
+        question: { text: '', gist: '交付总结', decisions: [], imageCount: 0 },
+        orchestratorBrief: brief({
+          latestBurst: [{ role: 'assistant', markdown: '交付总结正文。' }],
+        }),
+      }),
+  })
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {
+      onFinishCard: () => ({
+        ok: false,
+        requiresInspection: true,
+        reasons: ['仍有 1 个活跃 Worker：codex(ctx-demo)'],
+      }),
+      onToast: (message) => toasts.push(message),
+    })
+    drawer.open({
+      chatId: 'chat-tf85',
+      cardId: 'card-85',
+      title: '交付总结卡片',
+      subStatus: '已交付·待收尾',
+      isDeliveredPendingClose: true,
+    })
+    await tick()
+    harness.handlers.click!({ target: actionTarget({ ny: 'finish' }) })
+    await tick()
+    assert.match(harness.getHtml(), /当前无法收尾：仍有 1 个活跃 Worker：codex\(ctx-demo\)/)
+    assert.deepEqual(toasts, [], 'inline warning replaces any duplicate toast')
+    assert.equal(drawer.isOpen(), true)
+  } finally {
+    runtime.restore()
+  }
+})
+
+test('#85 UX R1 send-fail 错误已含发送失败前缀时不重复拼接', async () => {
+  const runtime = withRuntime()
+  const harness = makeFakeRoot()
+  installOrca({
+    onContext: () =>
+      context({
+        items: [],
+        storedDecisions: [],
+        question: { text: '', gist: '交付总结', decisions: [], imageCount: 0 },
+        orchestratorBrief: brief({
+          latestBurst: [{ role: 'assistant', markdown: '交付总结正文。' }],
+        }),
+      }),
+    onSend: () => {
+      throw Object.assign(new Error('发送失败，请稍后重试'), { code: 'send_failed', status: 502 })
+    },
+  })
+  try {
+    const drawer = mountNeedsYouDrawer(harness.root as HTMLElement, {})
+    drawer.open({
+      chatId: 'chat-tf85',
+      cardId: 'card-85',
+      title: '交付总结卡片',
+      subStatus: '已交付·待收尾',
+      isDeliveredPendingClose: true,
+    })
+    await tick()
+    harness.handlers.input!({ target: replyInputTarget('追问内容') })
+    harness.handlers.click!({ target: actionTarget({ ny: 'reply-send' }) })
+    await tick()
+    const html = harness.getHtml()
+    assert.match(html, /发送失败，请稍后重试/)
+    assert.doesNotMatch(html, /发送失败：发送失败/)
+    assert.match(html, /data-ny="reply-retry"/)
+  } finally {
+    runtime.restore()
+  }
+})

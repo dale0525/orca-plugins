@@ -263,3 +263,25 @@ test('#41 桌面端等待中为静态柔和徽标且使用高对比度 token；B
   assert.match(editor, /dedupeActiveWorkers\(participant\.directActiveWorkers\)/, 'branch rows read strict-direct workers')
   assert.match(editor, /worker\.ownerBotName && worker\.ownerBotName !== participantBotName/, 'own workers never repeat the owner tag')
 })
+
+test('#85 UX R1 抽屉收尾阻断不重复 Toast，卡片角完成收尾仍保留提示', () => {
+  const editor = readFileSync(new URL('../src/editor/editor.ts', import.meta.url), 'utf8')
+  assert.match(
+    editor,
+    /onFinishCard: \(cardId\) => moveToDone\(cardId, \{ suppressBlockedToast: true \}\)/,
+    'the drawer adapter suppresses the global blocked toast',
+  )
+  assert.match(editor, /type MoveToDoneOptions = \{[^}]*suppressBlockedToast\?: boolean/)
+  assert.match(editor, /async function moveToDone\(cardId: string, options: MoveToDoneOptions = \{\}\)/)
+  assert.equal(
+    (editor.match(/if \(!options\.suppressBlockedToast\)/g) ?? []).length,
+    2,
+    'both refusal branches honour the suppression option',
+  )
+  assert.match(
+    editor,
+    /if \(action === 'finish-card'\) \{\s*const cardId = actionElement\?\.dataset\.cardId\s*if \(cardId\) void moveToDone\(cardId\)/,
+    'the card-corner finish action keeps the default toast',
+  )
+  assert.match(editor, /showToast\('已开始收尾'\)/, 'success still shows its normal toast')
+})

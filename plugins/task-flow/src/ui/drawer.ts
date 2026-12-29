@@ -3309,7 +3309,11 @@ export function mountNeedsYouDrawer(root: HTMLElement, host: NeedsYouDrawerHost)
         return
       }
       // Keep replyDraft and the exact clientRequestId so retrying is idempotent.
-      replyError = `发送失败：${info.message || '请稍后重试'}`
+      const replyMessage = (info.message || '').trim()
+      replyError =
+        replyMessage.startsWith('发送失败')
+          ? replyMessage
+          : `发送失败：${replyMessage || '请稍后重试'}`
       render()
     }
   }

@@ -251,7 +251,11 @@ export function inspectCleanup(input: InspectInput): CloseoutInspection {
   if (activeWorkers.length > 0) {
     reasons.push(
       `仍有 ${activeWorkers.length} 个活跃 Worker：${activeWorkers
-        .map((worker) => `${worker.agent}(${worker.dispatchId})`)
+        .map((worker) => {
+          const agent = String(worker.agent ?? '').trim() || 'Worker'
+          const dispatchId = String(worker.dispatchId ?? '').trim()
+          return dispatchId.length > 0 ? `${agent}(${dispatchId})` : agent
+        })
         .join('，')}`,
     )
   }

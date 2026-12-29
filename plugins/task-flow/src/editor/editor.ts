@@ -985,7 +985,7 @@ const needsYouDrawer = mountNeedsYouDrawer(needsYouRoot, {
   onLockChange: handleOverlayLockChange,
   onToast: (message) => showToast(message),
   onSubmitted: () => void load(true),
-  onFinishCard: (cardId) => moveToDone(cardId),
+  onFinishCard: (cardId) => moveToDone(cardId, { suppressBlockedToast: true }),
   onSentFollowUp: () => {
     void load(true)
   },
@@ -2539,7 +2539,12 @@ type MoveToDoneResult = {
   error?: string
 }
 
-async function moveToDone(cardId: string): Promise<MoveToDoneResult> {
+type MoveToDoneOptions = {
+  /** The review drawer renders refusals inline, so its finish action must not add a second toast. */
+  suppressBlockedToast?: boolean
+}
+
+async function moveToDone(cardId: string, options: MoveToDoneOptions = {}): Promise<MoveToDoneResult> {
   // Re-entrancy guard: a double click on「完成收尾」or a fast drag-drop must not fire two requests.
   if (movingCardIds.has(cardId)) return { ok: false, error: '该卡片正在收尾中，请稍候' }
   movingCardIds.add(cardId)
@@ -2554,7 +2559,9 @@ async function moveToDone(cardId: string): Promise<MoveToDoneResult> {
       const reasons = rawReasons
         .map((reason) => sanitizeCleanupReasonText(String(reason ?? '')))
         .filter((reason) => reason.length > 0)
-      showToast(reasons.length > 0 ? reasons.join('；') : '当前无法收尾，请稍后重试', 4000)
+      if (!options.suppressBlockedToast) {
+        showToast(reasons.length > 0 ? reasons.join('；') : '当前无法收尾，请稍后重试', 4000)
+      }
       return {
         ok: false,
         requiresInspection: true,
@@ -2563,7 +2570,7 @@ async function moveToDone(cardId: string): Promise<MoveToDoneResult> {
     }
     if (answer && answer.ok === false) {
       const message = typeof answer.message === 'string' && answer.message.trim() ? answer.message.trim() : '当前无法收尾，请稍后重试'
-      showToast(message, 4000)
+      if (!options.suppressBlockedToast) showToast(message, 4000)
       return { ok: false, error: message }
     }
     showToast('已开始收尾')
