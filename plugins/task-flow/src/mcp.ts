@@ -27,6 +27,8 @@ export const MCP_TOOL_NAMES = [
   'taskflow_request_decision',
   'taskflow_answer_decision',
   'taskflow_close_downstream',
+  'taskflow_list_decisions',
+  'taskflow_dismiss_decision',
   'taskflow_resolve_worker_route',
   'taskflow_list_worker_routes',
 ] as const
@@ -72,6 +74,17 @@ export type CloseDownstreamInput = {
   bot?: string
 }
 
+export type ListDecisionsInput = {
+  sessionId: string
+}
+
+export type DismissDecisionInput = {
+  decisionId: string
+  reason: string
+  sessionId?: string
+  notifyDownstream?: boolean
+}
+
 export type ToolResult = { ok: boolean } & Record<string, unknown>
 
 export type TaskFlowMcpTools = {
@@ -80,6 +93,8 @@ export type TaskFlowMcpTools = {
   requestDecision(input: RequestDecisionInput): Promise<ToolResult>
   answerDecision(input: AnswerDecisionInput): Promise<ToolResult>
   closeDownstream(input: CloseDownstreamInput): Promise<ToolResult>
+  listDecisions?(input: ListDecisionsInput): Promise<ToolResult>
+  dismissDecision?(input: DismissDecisionInput): Promise<ToolResult>
   // 两只只读路由工具：查表本身绝不触发派发 / 写盘，未接线时明确报错而不是隐式成功。
   resolveWorkerRoute?(input: WorkerRouteResolveInput): Promise<ToolResult>
   listWorkerRoutes?(): Promise<ToolResult>
@@ -188,6 +203,35 @@ const TOOL_DEFINITIONS = [
         chatId: { type: 'string', minLength: 1, maxLength: 128 },
         sessionId: { type: 'string', maxLength: 128, description: '可选：编排会话 chatId，用于定位绑定' },
         bot: { type: 'string', maxLength: 128, description: '可选：目标 Bot 名称或 id' },
+      },
+    },
+  },
+  {
+    name: 'taskflow_list_decisions',
+    description:
+      '只读列出指定编排会话当前所有 open 决策（含 decisionId、问题、选项、可选推荐/多选、截断上下文摘要、来源 Bot 与会话、创建时间）；不写盘、不触发任何下游消息。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['sessionId'],
+      properties: {
+        sessionId: { type: 'string', minLength: 1, maxLength: 128, description: '编排会话 chatId' },
+      },
+    },
+  },
+  {
+    name: 'taskflow_dismiss_decision',
+    description:
+      '作废一条 open 决策（例如 owner 已通过新消息直接回答/替代它）：默认先向原下游会话发送 [task-flow:decision] 决策已作废/由 owner 新消息替代 handoff，通知成功后再把决策标记为 dismissed 并落盘；通知失败则保持 open。resolved 决策不可作废；重复作废幂等。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['decisionId', 'reason'],
+      properties: {
+        decisionId: { type: 'string', minLength: 1, maxLength: 128 },
+        reason: { type: 'string', minLength: 1, maxLength: 500, description: '作废原因，将脱敏截断后记录' },
+        sessionId: { type: 'string', maxLength: 128, description: '可选：编排会话 chatId，用于校验决策归属' },
+        notifyDownstream: { type: 'boolean', description: '可选：是否先通知下游，默认 true' },
       },
     },
   },
@@ -427,6 +471,39 @@ export function validateCloseDownstreamInput(raw: unknown): ValidationResult<Clo
   }
 }
 
+export function validateListDecisionsInput(raw: unknown): ValidationResult<ListDecisionsInput> {
+  if (!isRecord(raw)) return { ok: false, error: '入参必须是 JSON 对象' }
+  const unknown = rejectUnknownKeys(raw, ['sessionId'])
+  if (unknown) return { ok: false, error: unknown }
+  const sessionId = textField(raw, 'sessionId', { required: true, max: 128 })
+  if (!sessionId.ok) return sessionId
+  return { ok: true, value: { sessionId: sessionId.value as string } }
+}
+
+export function validateDismissDecisionInput(raw: unknown): ValidationResult<DismissDecisionInput> {
+  if (!isRecord(raw)) return { ok: false, error: '入参必须是 JSON 对象' }
+  const unknown = rejectUnknownKeys(raw, ['decisionId', 'reason', 'sessionId', 'notifyDownstream'])
+  if (unknown) return { ok: false, error: unknown }
+  const decisionId = textField(raw, 'decisionId', { required: true, max: 128 })
+  if (!decisionId.ok) return decisionId
+  const reason = textField(raw, 'reason', { required: true, max: 500, multiline: true })
+  if (!reason.ok) return reason
+  const sessionId = textField(raw, 'sessionId', { max: 128 })
+  if (!sessionId.ok) return sessionId
+  if (raw.notifyDownstream !== undefined && typeof raw.notifyDownstream !== 'boolean') {
+    return { ok: false, error: 'notifyDownstream 必须是布尔值' }
+  }
+  return {
+    ok: true,
+    value: {
+      decisionId: decisionId.value as string,
+      reason: reason.value as string,
+      ...(sessionId.value ? { sessionId: sessionId.value } : {}),
+      ...(raw.notifyDownstream === false ? { notifyDownstream: false } : {}),
+    },
+  }
+}
+
 /** profile 名问题码 → 封闭中文错误（不回显入参值，也不放行首尾空白）。 */
 const PROFILE_NAME_ERRORS: Record<WorkerRouteProfileNameProblem, string> = {
   empty: 'profile 不能为空',
@@ -601,6 +678,16 @@ export function createMcpMessageHandler(input: {
           } else if (name === 'taskflow_close_downstream') {
             const valid = validateCloseDownstreamInput(args)
             result = valid.ok ? await tools.closeDownstream(valid.value) : { ok: false, error: valid.error }
+          } else if (name === 'taskflow_list_decisions') {
+            const valid = validateListDecisionsInput(args)
+            if (!valid.ok) result = { ok: false, error: valid.error }
+            else if (!tools.listDecisions) result = { ok: false, error: '决策查询服务未接线' }
+            else result = await tools.listDecisions(valid.value)
+          } else if (name === 'taskflow_dismiss_decision') {
+            const valid = validateDismissDecisionInput(args)
+            if (!valid.ok) result = { ok: false, error: valid.error }
+            else if (!tools.dismissDecision) result = { ok: false, error: '决策作废服务未接线' }
+            else result = await tools.dismissDecision(valid.value)
           } else if (name === 'taskflow_resolve_worker_route') {
             const valid = validateWorkerRouteResolveInput(args)
             if (!valid.ok) result = { ok: false, error: valid.error }

@@ -578,11 +578,25 @@ export type AgentInstalledProbeResult =
 
 export type OrcaCli = {
   botList(): Promise<RawBot[]>
+  /**
+   * Strict `orca bot list --json` probe for cold-start chat ownership: requires a bots array whose
+   * every row is an object with a non-empty string id and a string name. Malformed envelopes fail
+   * closed instead of turning into a successful empty list.
+   */
+  botListChecked?(): Promise<{ ok: true; bots: RawBot[] } | { ok: false; error: string }>
   /** `orca repo list --json`: Git projects registered in Orca (the fallback for the todo project picker).
    *  Returns `null` on a failed / unparsable probe (distinct from a real empty list), so a caller can
    *  keep its last good project cache instead of locking an empty list. */
   repoList(): Promise<RawRepo[] | null>
   botChats(botId: string, options?: { all?: boolean }): Promise<RawChat[]>
+  /**
+   * Same `orca bot chats --json` probe, but keeps the distinction between a real empty answer and a
+   * query/CLI failure (decision routing must never mistake a failed probe for a closed session).
+   */
+  botChatsChecked?(
+    botId: string,
+    options?: { all?: boolean },
+  ): Promise<{ ok: true; chats: RawChat[] } | { ok: false; error: string }>
   /**
    * `orca bot chats close <ids...> --bot <botId> --json`: closes up to 100 chats per call and
    * returns each chat's outcome. An older CLI that does not know the subcommand degrades gracefully:
@@ -836,14 +850,114 @@ export function isUnsupportedCloseChatsAnswer(input: {
   return false
 }
 
+const SENSITIVE_KEY_NAMES =
+  'api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|secret|password|passwd|pass|token|credential(?:s)?|authorization|proxy-authorization|bearer|key|path|路径|密钥|令牌|密码|口令|凭据|凭证|授权|私钥'
+/** Complete authorization headers first, so a generic key:value rule never leaves the token behind. */
+const AUTHORIZATION_HEADER_PATTERN =
+  /\b((?:Proxy-)?Authorization)\s*[:：]\s*(?!(?:\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]|(?:Bearer|Basic|Token)\s+\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]))(?:(?:Bearer|Basic|Token)\s+)?(?:"[^"\\\r\n]*"|'[^'\\\r\n]*'|[^\s,;，；)）\]}"']+)/i
+const AUTHORIZATION_HEADER_GLOBAL =
+  /\b((?:Proxy-)?Authorization)\s*[:：]\s*(?!(?:\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]|(?:Bearer|Basic|Token)\s+\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]))(?:(?:Bearer|Basic|Token)\s+)?(?:"[^"\\\r\n]*"|'[^'\\\r\n]*'|[^\s,;，；)）\]}"']+)/gi
+const PLACEHOLDER_GUARD_SOURCE = `(?!\\[(?:已脱敏|路径已脱敏|凭据已脱敏)\\])`
+const SENSITIVE_JSON_KEY_VALUE_SOURCE = `(["'](?:${SENSITIVE_KEY_NAMES})["']\\s*[:：]\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、)）\\]}]+)`
+const SENSITIVE_JSON_KEY_VALUE_PATTERN = new RegExp(SENSITIVE_JSON_KEY_VALUE_SOURCE, 'i')
+const SENSITIVE_JSON_KEY_VALUE_GLOBAL = new RegExp(SENSITIVE_JSON_KEY_VALUE_SOURCE, 'gi')
+const SENSITIVE_KEY_VALUE_SOURCE = `(^|[\\s,;，；、|"'\`(\\[（{:=：\\u4e00-\\u9fff])((?:${SENSITIVE_KEY_NAMES})\\s*(?:=|:|：)\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、)）\\]}"']+)`
+const SENSITIVE_KEY_VALUE_PATTERN = new RegExp(SENSITIVE_KEY_VALUE_SOURCE, 'i')
+const SENSITIVE_KEY_VALUE_GLOBAL = new RegExp(SENSITIVE_KEY_VALUE_SOURCE, 'gi')
+const CREDENTIAL_TOKEN_PATTERN = /\b(?:sk|ghp|gho|ghs|ghu|glpat|xox[baprs])[-_][A-Za-z0-9_-]{8,}\b/i
+const CREDENTIAL_TOKEN_GLOBAL = /\b(?:sk|ghp|gho|ghs|ghu|glpat|xox[baprs])[-_][A-Za-z0-9_-]{8,}\b/gi
+const BEARER_TOKEN_PATTERN = /\bBearer\s+[A-Za-z0-9._~+\/=-]{4,}/i
+const BEARER_TOKEN_GLOBAL = /\bBearer\s+[A-Za-z0-9._~+\/=-]{4,}/gi
+const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/i
+const JWT_GLOBAL = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/gi
+/** Paired quotes around a path (ASCII or Chinese curly quotes), handled before unquoted paths. */
+const QUOTED_PATH_PATTERN =
+  /(?:"((?:\/|~\/|[A-Za-z]:[\\/])[^"\r\n]*)"|'((?:\/|~\/|[A-Za-z]:[\\/])[^'\r\n]*)'|“((?:\/|~\/|[A-Za-z]:[\\/])[^”\r\n]*)”|‘((?:\/|~\/|[A-Za-z]:[\\/])[^’\r\n]*)’)/i
+const QUOTED_PATH_GLOBAL =
+  /(?:"((?:\/|~\/|[A-Za-z]:[\\/])[^"\r\n]*)"|'((?:\/|~\/|[A-Za-z]:[\\/])[^'\r\n]*)'|“((?:\/|~\/|[A-Za-z]:[\\/])[^”\r\n]*)”|‘((?:\/|~\/|[A-Za-z]:[\\/])[^’\r\n]*)’)/gi
+/** An unquoted path ending in a common extension immediately followed by Chinese instruction text. */
+const AMBIGUOUS_UNQUOTED_PATH_PATTERN =
+  /(^|[\s"'`(\[=:,，;；、|（{：。？！【】「」]|(?:路径|文件|目录|文件夹|位置)(?:为|是|\s*[:：=\s]))((?:\/|~\/|[A-Za-z]:[\\/])(?:[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+\/)*[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]*\.[A-Za-z0-9]{1,10})[\u4e00-\u9fff]/
+
+/**
+ * Absolute paths at an explicit boundary or after a Chinese path label. Segments accept full
+ * Unicode names and stop at whitespace, quotes and Chinese/English punctuation. A bare slash between
+ * Chinese words such as `开发/测试/上线` is prose, never a path.
+ */
+const SENSITIVE_PATH_PATTERN =
+  /(^|[\s"'`(\[=:,，;；、|（{：。？！【】「」]|(?:路径|文件|目录|文件夹|位置)(?:为|是|\s*[:：=]\s*))(\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+(?:\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+)+|~\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+(?:\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+)*|[A-Za-z]:[\\/][^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+(?:[\\/][^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+)*)/i
+const SENSITIVE_PATH_GLOBAL =
+  /(^|[\s"'`(\[=:,，;；、|（{：。？！【】「」]|(?:路径|文件|目录|文件夹|位置)(?:为|是|\s*[:：=]\s*))(\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+(?:\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+)+|~\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+(?:\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+)*|[A-Za-z]:[\\/][^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+(?:[\\/][^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+)*)/gi
+
+/** True when a string carries a credential field, token, or local path — never shown raw to a person. */
+export function containsSensitiveText(text: string): boolean {
+  if (leaksInternalPathOrCommand(text)) return true
+  if (AUTHORIZATION_HEADER_PATTERN.test(text)) return true
+  if (SENSITIVE_JSON_KEY_VALUE_PATTERN.test(text)) return true
+  if (SENSITIVE_KEY_VALUE_PATTERN.test(text)) return true
+  if (CREDENTIAL_TOKEN_PATTERN.test(text)) return true
+  if (BEARER_TOKEN_PATTERN.test(text)) return true
+  if (JWT_PATTERN.test(text)) return true
+  return false
+}
+
+/**
+ * Replaces credential fields / tokens / local paths with fixed markers while keeping the surrounding
+ * prose readable. Use this for notification subjects, bodies and audit reasons.
+ */
+export function redactSensitiveText(text: string): string {
+  let out = String(text ?? '')
+  if (!out) return out
+  out = out.replace(AUTHORIZATION_HEADER_GLOBAL, (_match, header: string) => `${header}: [已脱敏]`)
+  out = out.replace(BEARER_TOKEN_GLOBAL, 'Bearer [已脱敏]')
+  out = out.replace(SENSITIVE_JSON_KEY_VALUE_GLOBAL, (_match, prefix: string, value: string) => {
+    const quote = value.startsWith('"') ? '"' : value.startsWith("'") ? "'" : ''
+    return `${prefix}${quote}[已脱敏]${quote}`
+  })
+  out = out.replace(SENSITIVE_KEY_VALUE_GLOBAL, (_match, prefix: string, label: string) => `${prefix}${label}[已脱敏]`)
+  out = out.replace(CREDENTIAL_TOKEN_GLOBAL, '[凭据已脱敏]')
+  out = out.replace(JWT_GLOBAL, '[凭据已脱敏]')
+  out = out.replace(
+    QUOTED_PATH_GLOBAL,
+    (
+      _match: string,
+      doubleQuoted: string | undefined,
+      singleQuoted: string | undefined,
+      curlyDouble: string | undefined,
+      curlySingle: string | undefined,
+    ) => {
+      if (doubleQuoted !== undefined) return '"[路径已脱敏]"'
+      if (singleQuoted !== undefined) return "'[路径已脱敏]'"
+      if (curlyDouble !== undefined) return '“[路径已脱敏]”'
+      void curlySingle
+      return '‘[路径已脱敏]’'
+    },
+  )
+  out = out.replace(SENSITIVE_PATH_GLOBAL, (_match, prefix: string) => `${prefix}[路径已脱敏]`)
+  return out
+}
+
 /** True when a string leaks an absolute path or a raw command line — never shown to a person. */
 export function leaksInternalPathOrCommand(text: string): boolean {
   if (/Command failed|command failed/i.test(text)) return true
   if (/\/Applications\b/i.test(text)) return true
-  // Any absolute POSIX path (two or more slashes) or a Windows drive path.
-  if (/(?:^|[\s"'`(])\/[^\s"'`)]*\/[^\s"'`)]*/.test(text)) return true
-  if (/[A-Za-z]:\\/.test(text)) return true
+  if (QUOTED_PATH_PATTERN.test(text)) return true
+  if (SENSITIVE_PATH_PATTERN.test(text)) return true
+  if (SENSITIVE_JSON_KEY_VALUE_PATTERN.test(text)) return true
+  if (SENSITIVE_KEY_VALUE_PATTERN.test(text)) return true
   return false
+}
+
+/**
+ * True when a free-text answer has an unquoted path ending in a common extension immediately joined
+ * to Chinese instruction text (e.g. `/tmp/a.db不要删除`). Redaction cannot safely tell where the path
+ * ends without dropping words, so callers must reject and ask for quotes or a boundary separator.
+ */
+export function hasAmbiguousUnquotedPathBoundary(text: string): boolean {
+  const source = String(text ?? '')
+  if (!source) return false
+  const unquoted = source.replace(QUOTED_PATH_GLOBAL, ' ')
+  return AMBIGUOUS_UNQUOTED_PATH_PATTERN.test(unquoted)
 }
 
 /**
@@ -1213,15 +1327,27 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       }
     })
 
-  const runJson = async (args: string[], label: string, priority: CliPriority = 'background'): Promise<unknown> => {
+  type JsonRunResult = { ok: true; value: unknown } | { ok: false }
+  const runJsonChecked = async (
+    args: string[],
+    label: string,
+    priority: CliPriority = 'background',
+  ): Promise<JsonRunResult> => {
     const result = await run(args, timeoutMs, priority)
     if (result.code !== 0) {
       warn(`${label} 失败：${result.stderr.trim().slice(0, 300) || `退出码 ${result.code}`}`)
-      return null
+      return { ok: false }
     }
     const value = unwrap(result.stdout)
-    if (value === null) warn(`${label} 没有返回可解析的 JSON`)
-    return value
+    if (value === null) {
+      warn(`${label} 没有返回可解析的 JSON`)
+      return { ok: false }
+    }
+    return { ok: true, value }
+  }
+  const runJson = async (args: string[], label: string, priority: CliPriority = 'background'): Promise<unknown> => {
+    const result = await runJsonChecked(args, label, priority)
+    return result.ok ? result.value : null
   }
 
   /**
@@ -1267,6 +1393,32 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
     return { ok: false, items, unknown: true }
   }
 
+  const fetchBotChatsChecked = async (
+    botId: string,
+    options?: { all?: boolean },
+  ): Promise<{ ok: true; chats: RawChat[] } | { ok: false; error: string }> => {
+    const all = options?.all ?? true
+    const result = await runJsonChecked(
+      ['bot', 'chats', '--bot', botId, ...(all ? ['--all'] : []), '--json'],
+      'orca bot chats',
+    )
+    if (!result.ok) return { ok: false, error: 'query_failed' }
+    const record = recordOf(result.value)
+    const rows = record?.chats
+    if (!record || !Array.isArray(rows)) {
+      warn('orca bot chats 没有返回可解析的 chats 数组')
+      return { ok: false, error: 'query_failed' }
+    }
+    for (const row of rows) {
+      const candidate = recordOf(row)
+      if (!candidate || typeof candidate.id !== 'string' || candidate.id.trim().length === 0) {
+        warn('orca bot chats 返回了缺少 id 的会话行')
+        return { ok: false, error: 'query_failed' }
+      }
+    }
+    return { ok: true, chats: rows as RawChat[] }
+  }
+
   return {
     binaryPath() {
       return binary
@@ -1285,6 +1437,35 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
         botList: lastError !== null,
         botItemsBots: [...botItemsFailed],
       }
+    },
+    async botListChecked() {
+      const result = await run(['bot', 'list', '--json'])
+      if (result.code !== 0) {
+        lastError = describeCliFailure(binary, result)
+        warn(`orca bot list 失败：${result.stderr.trim().slice(0, 300) || `退出码 ${result.code}`}`)
+        return { ok: false as const, error: 'bot_list_failed' }
+      }
+      const value = unwrap(result.stdout)
+      const record = recordOf(value)
+      const rows = record ? record.bots : undefined
+      const validRows =
+        Array.isArray(rows) &&
+        rows.every((row) => {
+          const candidate = recordOf(row)
+          return (
+            candidate !== null &&
+            typeof candidate.id === 'string' &&
+            candidate.id.trim().length > 0 &&
+            typeof candidate.name === 'string'
+          )
+        })
+      if (!validRows) {
+        lastError = 'orca bot list 返回了无法识别的 Bot 清单格式'
+        warn('orca bot list 没有返回有效的 bots 数组')
+        return { ok: false as const, error: 'bot_list_malformed' }
+      }
+      lastError = null
+      return { ok: true as const, bots: rows as RawBot[] }
     },
     async botList() {
       const result = await run(['bot', 'list', '--json'])
@@ -1309,15 +1490,12 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       if (!Array.isArray(rows)) return null
       return rows.filter((row) => row && typeof row === 'object') as RawRepo[]
     },
+    async botChatsChecked(botId, options) {
+      return fetchBotChatsChecked(botId, options)
+    },
     async botChats(botId, options) {
-      const all = options?.all ?? true
-      return listOf<RawChat>(
-        await runJson(
-          ['bot', 'chats', '--bot', botId, ...(all ? ['--all'] : []), '--json'],
-          'orca bot chats',
-        ),
-        'chats',
-      )
+      const result = await fetchBotChatsChecked(botId, options)
+      return result.ok ? result.chats : []
     },
     closeChatsSupported() {
       return closeChatsSupported

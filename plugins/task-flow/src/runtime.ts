@@ -3,6 +3,7 @@
 // worker API, so the whole runtime can be mounted in a test with a fake CLI.
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { IncomingMessage } from 'node:http'
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import {
   hostname as osHostname,
@@ -53,7 +54,9 @@ import {
   startTaskFlowMcpHttpServer,
   type AnswerDecisionInput,
   type CloseDownstreamInput,
+  type DismissDecisionInput,
   type DispatchInput,
+  type ListDecisionsInput,
   type McpHttpServer,
   type ReportInput,
   type RequestDecisionInput,
@@ -90,11 +93,13 @@ import {
   type InterfacesMap,
 } from './mobile-network.ts'
 import {
+  appendOwnerMessageCheckBlock,
   buildOwnerAnswerMessage,
   isNeedsYouStatus,
   normalizeAgentReadEntries,
   normalizeDecisionItem,
   normalizeStoredDecision,
+  type OwnerMessagePendingItem,
 } from './mobile-chat.ts'
 import {
   MobileHttpError,
@@ -103,10 +108,13 @@ import {
   type MobileWebServer,
 } from './web-server.ts'
 import {
+  containsSensitiveText,
   createExecFile,
   createOrcaCli,
+  hasAmbiguousUnquotedPathBoundary,
   leaksInternalPathOrCommand,
   pathPresenceOf,
+  redactSensitiveText,
   type ActiveTerminalIdentity,
   type DispatchShowResult,
   type ExecFileFn,
@@ -216,7 +224,25 @@ import type {
 } from './protocol.ts'
 
 const STATUS_BAR_ID = 'task-flow-status'
-const STORAGE_KEY = 'taskflow.state.v1'
+/** Legacy single-key storage from <= v0.14.0; read once during lossless migration and then deleted. */
+export const LEGACY_STORAGE_KEY = 'taskflow.state.v1'
+/** v0.15.0 multi-key shard layout (meta commit key + five bounded data shards). */
+export const STORAGE_SHARD_KEYS = {
+  meta: 'taskflow.meta.v1',
+  cards: 'taskflow.cards.v1',
+  bindings: 'taskflow.bindings.v1',
+  edges: 'taskflow.edges.v1',
+  watchdog: 'taskflow.watchdog.v1',
+  decisions: 'taskflow.decisions.v1',
+} as const
+export type StorageShard = keyof typeof STORAGE_SHARD_KEYS
+const DATA_SHARDS: readonly StorageShard[] = ['cards', 'bindings', 'edges', 'watchdog', 'decisions']
+const ALL_SHARDS: readonly StorageShard[] = ['cards', 'bindings', 'edges', 'watchdog', 'decisions', 'meta']
+/** dispose() waits this long for any in-flight shard write before returning. */
+export const DISPOSE_PERSIST_TIMEOUT_MS = 2_000
+/** Automatic retry cadence for a failed storage read attempt. */
+const LOAD_RETRY_MS = 100
+const PERSIST_WARNING_PREFIX = '部分状态暂未写入本地存储（已保留内存状态，正在自动重试）'
 /** Beyond this a snapshot post is trimmed before it risks the 256 KiB host cap. */
 const SNAPSHOT_SAFE_BYTES = 200 * 1024
 const BOARD_ACTIVE_MS = 90_000
@@ -271,7 +297,12 @@ const MAX_ORCHESTRATOR_OWN_TERMINALS = 256
 const ROOT_CLOSE_SETTLE_MS = 10_000
 /** Capacity / expiry bounds for plugin-owned structured bindings and decisions. */
 export const MAX_STORED_BINDINGS = 200
+/** Retained for API compatibility; open decisions are no longer capped, only closed rows are. */
 export const MAX_STORED_DECISIONS = 200
+/** Closed (resolved/dismissed) decisions kept by updatedAt desc before the 180KB byte budget pass. */
+export const MAX_CLOSED_STORED_DECISIONS = 60
+/** Hard UTF-8 byte budget for the decisions shard; closed rows are trimmed until it is met. */
+export const MAX_STORED_DECISIONS_BYTES = 180 * 1024
 export const STORED_DECISION_TTL_MS = 30 * 24 * 60 * 60_000
 /** Capacity / expiry bounds for the persisted multilevel downstream delegation edges. */
 export const MAX_STORED_EDGES = 300
@@ -280,6 +311,16 @@ export const STORED_EDGE_TTL_MS = 30 * 24 * 60 * 60_000
 export const DEEP_LIMIT = 500
 /** Consecutive full scans an edge may point at missing chats before the dirty-edge reaper drops it. */
 export const DIRTY_EDGE_MISS_LIMIT = 3
+/** Bounded wait for storage before rejecting a write/read instead of hanging forever. */
+const DEFAULT_STORAGE_WAIT_TIMEOUT_MS = 3_000
+/** Read endpoints wait at most this long for startup loading before reporting retryable unavailability. */
+const READ_STORAGE_WAIT_TIMEOUT_MS = 1_000
+/** Total budget for cold-start mobile ownership probes across all bots (client times out at 20s). */
+const DEFAULT_MOBILE_READ_ONLY_DEADLINE_MS = 8_000
+/** Thrown by an in-flight scan whose storage epoch was superseded; callers discard it silently. */
+class StorageEpochChangedError extends Error {}
+/** Legacy residual-key cleanup backoff after a failed v2-startup probe/delete. */
+const DEFAULT_LEGACY_CLEANUP_BACKOFF_MS = [5_000, 30_000, 60_000] as const
 /** One stable gentle warning shown whenever the running Orca CLI lacks `bot chats close`. */
 export const CLOSE_UNSUPPORTED_WARNING =
   '当前 Orca 版本不支持自动关闭会话（bot chats close），已降级为既有回收流程'
@@ -340,6 +381,12 @@ export type RuntimeDeps = {
   profileStateDbPath?: string | null
   /** Overridable so a unit test can shorten the event debounce instead of waiting 1.5s per case. */
   eventDebounceMs?: number
+  /** Overridable so a unit test can prove a waiting write times out instead of hanging forever. */
+  storageWaitTimeoutMs?: number
+  /** Overridable legacy residual cleanup backoff (production 5s → 30s → 60s). */
+  legacyCleanupBackoffMs?: readonly number[]
+  /** Overridable total deadline for cold-start mobile chat ownership probes. */
+  mobileReadOnlyDeadlineMs?: number
   /** Overridable so a unit test never waits the production 5s minimum refresh gap. */
   minRefreshGapMs?: number
   /** Injected so a test can count how many times a graph is built in one refresh. */
@@ -398,7 +445,7 @@ export type WorkerRuntime = {
   refresh(fresh?: boolean, options?: { bypassGap?: boolean; watchdogScan?: boolean }): Promise<Snapshot | null>
   /** The live loopback MCP endpoint when enabled, else null. */
   readonly mcpUrl?: string | null
-  dispose(): void
+  dispose(): Promise<void>
 }
 
 /**
@@ -646,8 +693,17 @@ export function sanitizeDecisions(raw: unknown): StoredDecision[] {
     const context = typeof record.context === 'string' ? record.context.trim().slice(0, 1000) : ''
     const answer = typeof record.answer === 'string' ? record.answer.trim().slice(0, 1000) : ''
     const routedToChatId = typeof record.routedToChatId === 'string' ? record.routedToChatId.trim().slice(0, 128) : ''
-    const status = record.status === 'resolved' ? 'resolved' : 'open'
+    const requestFingerprint =
+      typeof record.requestFingerprint === 'string' && /^[0-9a-f]{64}$/i.test(record.requestFingerprint)
+        ? record.requestFingerprint.toLowerCase()
+        : ''
+    const status =
+      record.status === 'resolved' ? 'resolved' : record.status === 'dismissed' ? 'dismissed' : 'open'
     const stamp = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) ? value : 0)
+    const dismissReason =
+      status === 'dismissed' && typeof record.dismissReason === 'string'
+        ? sanitizeDismissReasonText(record.dismissReason)
+        : ''
     out.push({
       decisionId,
       sessionId,
@@ -659,11 +715,19 @@ export function sanitizeDecisions(raw: unknown): StoredDecision[] {
       ...(record.multi === true ? { multi: true } : {}),
       ...(context ? { context } : {}),
       status,
+      ...(requestFingerprint ? { requestFingerprint } : {}),
       ...(answer ? { answer } : {}),
       ...(routedToChatId ? { routedToChatId } : {}),
       createdAt: stamp(record.createdAt),
       updatedAt: stamp(record.updatedAt),
       ...(status === 'resolved' ? { resolvedAt: stamp(record.resolvedAt) } : {}),
+      ...(status === 'dismissed'
+        ? {
+            dismissedAt: stamp(record.dismissedAt ?? record.updatedAt),
+            ...(dismissReason ? { dismissReason } : {}),
+            dismissNotified: record.dismissNotified === true,
+          }
+        : {}),
     })
   }
   return out
@@ -674,19 +738,52 @@ export function trimBindings(bindings: readonly StoredBinding[]): StoredBinding[
   return [...bindings].sort((left, right) => right.updatedAt - left.updatedAt).slice(0, MAX_STORED_BINDINGS)
 }
 
-/** Keeps the newest 200 decisions and expires resolved decisions older than 30 days. */
+/** Redact local paths / credentials from a dismiss reason and bound it to 500 characters. */
+export function sanitizeDismissReasonText(raw: string): string {
+  const text = String(raw ?? '')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 500)
+  if (!text) return ''
+  if (containsSensitiveText(text)) return '原因含敏感信息，已脱敏'
+  return text
+}
+
+/**
+ * Keeps every OPEN decision, expires closed (resolved/dismissed) rows after 30 days, keeps at most
+ * 60 of the newest closed rows, then trims the oldest closed rows further until the serialized
+ * UTF-8 payload fits {@link MAX_STORED_DECISIONS_BYTES}. Open decisions are NEVER dropped.
+ */
 export function trimDecisions(
   decisions: readonly StoredDecision[],
   nowMs: number,
 ): StoredDecision[] {
   const cutoff = nowMs - STORED_DECISION_TTL_MS
-  return decisions
-    .filter(
-      (decision) =>
-        decision.status === 'open' || (decision.resolvedAt ?? decision.updatedAt) >= cutoff,
-    )
+  const closedAt = (decision: StoredDecision): number =>
+    decision.status === 'dismissed'
+      ? (decision.dismissedAt ?? decision.updatedAt)
+      : (decision.resolvedAt ?? decision.updatedAt)
+  const open = decisions
+    .filter((decision) => decision.status === 'open')
     .sort((left, right) => right.updatedAt - left.updatedAt)
-    .slice(0, MAX_STORED_DECISIONS)
+  const closed = decisions
+    .filter((decision) => decision.status !== 'open' && closedAt(decision) >= cutoff)
+    .sort((left, right) => right.updatedAt - left.updatedAt)
+    .slice(0, MAX_CLOSED_STORED_DECISIONS)
+  let kept = [...open, ...closed].sort((left, right) => right.updatedAt - left.updatedAt)
+  while (Buffer.byteLength(JSON.stringify(kept), 'utf8') > MAX_STORED_DECISIONS_BYTES) {
+    let oldestClosedIndex = -1
+    for (let index = kept.length - 1; index >= 0; index -= 1) {
+      if (kept[index]!.status !== 'open') {
+        oldestClosedIndex = index
+        break
+      }
+    }
+    if (oldestClosedIndex < 0) break
+    kept = kept.filter((_, index) => index !== oldestClosedIndex)
+  }
+  return kept
 }
 
 /**
@@ -1014,21 +1111,89 @@ export function observeDeliveryEvidence(
  * `(parent, child)` refreshes `updatedAt`). Pure and exported for direct testing; returns a new array
  * only when something changed. This stage records `source: 'inbox'` only (no `lastAsked` yet).
  */
+export type ObserveDiscoveredEdgesContext = {
+  /** Current chat ids; when provided, an edge is only built when BOTH ends are present. */
+  presentChatIds?: ReadonlySet<string>
+  /** Authoritative bindings (`sessionId` → `targetChatId`) used to pre-fill/correct direction. */
+  bindings?: readonly { sessionId: string; targetChatId: string; status?: string }[]
+}
+
+const isPseudoChatHandle = (id: string): boolean => id.startsWith('plugin:') || id.startsWith('run:')
+
 export function observeDiscoveredEdges(
   edges: readonly StoredEdge[],
   inbox: readonly RawInboxMessage[],
   nowMs: number = Date.now(),
+  context: ObserveDiscoveredEdgesContext = {},
 ): { edges: StoredEdge[]; changed: boolean } {
-  const byKey = new Map<string, StoredEdge>()
-  for (const edge of edges) {
-    const key = `${edge.parent}\u0000${edge.child}`
-    const existing = byKey.get(key)
-    if (!existing || edge.updatedAt >= existing.updatedAt) byKey.set(key, edge)
+  const present = context.presentChatIds
+  const endpointAllowed = (id: string): boolean =>
+    !isPseudoChatHandle(id) && (!present || present.has(id))
+
+  // Authoritative direction first: bindings map downstream child → orchestrator parent.
+  const bindingParentOf = new Map<string, string>()
+  for (const binding of context.bindings ?? []) {
+    if (binding.status === 'released') continue
+    const parent = normalizeSessionId(binding.sessionId)
+    const child = normalizeSessionId(binding.targetChatId)
+    if (!parent || !child || parent === child) continue
+    if (!endpointAllowed(parent) || !endpointAllowed(child)) continue
+    if (!bindingParentOf.has(child)) bindingParentOf.set(child, parent)
   }
-  // A live parent map seeded from the persisted edges: a return handoff (`to` is an ancestor of `from`)
-  // is what the graph-builder drops, and folding each accepted downward edge in keeps a same-window
-  // dispatch/return pair from inverting the chain.
-  const parentOf = new Map<string, string>()
+  const bindingAncestorsOf = (chatId: string): Set<string> => {
+    const seen = new Set<string>()
+    let cursor = bindingParentOf.get(chatId)
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor)
+      cursor = bindingParentOf.get(cursor)
+    }
+    return seen
+  }
+  const isBindingAncestor = (ancestor: string, chatId: string): boolean =>
+    ancestor !== chatId && bindingAncestorsOf(chatId).has(ancestor)
+  /**
+   * An edge is compatible with authoritative bindings when its parent is an ancestor of its child
+   * (including the direct parent). A parent that is a descendant of the child points upward, and an
+   * unrelated parent on an already-authoritatively-parented child contradicts the table.
+   */
+  const conflictsWithBindings = (parent: string, child: string): boolean => {
+    if (parent === child) return true
+    if (bindingAncestorsOf(child).has(parent)) return false
+    if (isBindingAncestor(child, parent)) return true
+    if (bindingParentOf.has(child)) return true
+    return false
+  }
+
+  const byKey = new Map<string, StoredEdge>()
+  const keyOf = (edge: { parent: string; child: string }): string => `${edge.parent}\u0000${edge.child}`
+  const upsertSeed = (edge: StoredEdge): void => {
+    const key = keyOf(edge)
+    const existing = byKey.get(key)
+    if (!existing) {
+      byKey.set(key, edge)
+      return
+    }
+    if (edge.updatedAt > existing.updatedAt || (edge.updatedAt === existing.updatedAt && edge.source !== existing.source)) {
+      byKey.set(key, edge)
+    }
+  }
+  for (const edge of edges) {
+    if (isPseudoChatHandle(edge.parent) || isPseudoChatHandle(edge.child)) continue
+    const directReverse = bindingParentOf.get(edge.parent) === edge.child
+    const candidate: StoredEdge = directReverse
+      ? {
+          parent: edge.child,
+          child: edge.parent,
+          updatedAt: edge.updatedAt,
+          source: edge.source,
+        }
+      : edge
+    if (conflictsWithBindings(candidate.parent, candidate.child)) continue
+    upsertSeed(candidate)
+  }
+  // A live parent map pre-filled from authoritative bindings, then persisted edges: a return message
+  // (`to` is an ancestor of `from`) is dropped rather than persisted as a reverse edge.
+  const parentOf = new Map<string, string>(bindingParentOf)
   for (const edge of byKey.values()) {
     if (!parentOf.has(edge.child)) parentOf.set(edge.child, edge.parent)
   }
@@ -1043,31 +1208,65 @@ export function observeDiscoveredEdges(
   }
   // Oldest-first, matching the graph-builder inbox pass, so a dispatch that arrives before its return
   // handoff always establishes the forward edge first.
-  const ordered = [...inbox].sort((left, right) => mailCreatedAt(left) - mailCreatedAt(right))
-  let changed = false
+  const messageTime = (message: RawInboxMessage): number => {
+    const created = mailCreatedAt(message)
+    return created > 0 ? created : nowMs
+  }
+  const ordered = [...inbox].sort((left, right) => messageTime(left) - messageTime(right))
   for (const message of ordered) {
     const from = normalizeSessionId(message.from_handle)
     const to = normalizeSessionId(message.to_handle)
     if (!from || !to) continue
-    // A self-loop is never an edge, and a message that travels up to an ancestor is a return for
-    // EVERY type (handoff, question, …) — not just handoff/reply. `ancestorsOf` folds in the forward
-    // edges already accepted earlier in this same oldest-first pass, so a dispatch that arrives before
-    // its return always claims the parent slot first and the later reverse edge is dropped.
     if (from === to) continue
+    if (!endpointAllowed(from) || !endpointAllowed(to)) continue
     if (ancestorsOf(from).has(to)) continue
+    if (conflictsWithBindings(from, to)) continue
     if (isReplyMail(message)) continue
+    const stamp = messageTime(message)
     const key = `${from}\u0000${to}`
     const existing = byKey.get(key)
     if (!existing) {
-      byKey.set(key, { parent: from, child: to, updatedAt: nowMs, source: 'inbox' })
-      changed = true
-    } else if (existing.updatedAt !== nowMs || existing.source !== 'inbox') {
-      byKey.set(key, { parent: from, child: to, updatedAt: nowMs, source: 'inbox' })
-      changed = true
+      byKey.set(key, { parent: from, child: to, updatedAt: stamp, source: 'inbox' })
+    } else if (
+      stamp > existing.updatedAt ||
+      (stamp === existing.updatedAt && existing.source !== 'inbox')
+    ) {
+      byKey.set(key, { parent: from, child: to, updatedAt: stamp, source: 'inbox' })
     }
     if (!parentOf.has(to)) parentOf.set(to, from)
   }
-  return { edges: [...byKey.values()], changed }
+  const finalEdges = [...byKey.values()]
+  // `changed` is the NET difference between the input and final set, never an intermediate cleanup
+  // flag: a conflict dropped during seeding and then replayed identically by inbox must stay quiet.
+  const originalByKey = new Map<string, StoredEdge>()
+  for (const edge of edges) {
+    const key = keyOf(edge)
+    const previous = originalByKey.get(key)
+    if (
+      !previous ||
+      edge.updatedAt > previous.updatedAt ||
+      (edge.updatedAt === previous.updatedAt && edge.source !== previous.source)
+    ) {
+      originalByKey.set(key, edge)
+    }
+  }
+  let changed = finalEdges.length !== edges.length || finalEdges.length !== originalByKey.size
+  if (!changed) {
+    for (const edge of finalEdges) {
+      const previous = originalByKey.get(keyOf(edge))
+      if (
+        !previous ||
+        previous.parent !== edge.parent ||
+        previous.child !== edge.child ||
+        previous.updatedAt !== edge.updatedAt ||
+        previous.source !== edge.source
+      ) {
+        changed = true
+        break
+      }
+    }
+  }
+  return { edges: finalEdges, changed }
 }
 
 /**
@@ -4397,7 +4596,7 @@ export function sanitizeWorkerRouteHealth(value: unknown): WorkerRouteHealth | n
 /**
  * LAN 手机响应：**只做定向脱敏**，保留现有看板诊断 API 与安全状态。
  * - `warnings` / `cliError` 只剔除会泄露本机路径、原始 CLI 错误文本的项，普通中文诊断原样保留；
- * - 路由探针本已有封闭错误码，不会落入原始诊断，��因此无需清空全部告警；
+ * - 路由探针本已有封闭错误码，不会落入原始诊断，因此无需清空全部告警；
  * - `workerRouteHealth` 严格三字段（防路由泄露），其余既有 `settings` 字段不改。
  */
 function isSensitiveCliDiagnostic(text: string): boolean {
@@ -4412,7 +4611,15 @@ function isSensitiveCliDiagnostic(text: string): boolean {
 export function sanitizeSnapshotForLan(snapshot: Snapshot, health?: WorkerRouteHealth | null): Snapshot {
   const safeHealth = sanitizeWorkerRouteHealth(health) ?? EMPTY_WORKER_ROUTE_HEALTH
   // Keep normal board diagnostics; only drop entries carrying a raw CLI error / internal path.
-  const warnings = snapshot.warnings.filter((warning) => !isSensitiveCliDiagnostic(warning))
+  // A persistence warning is never dropped entirely: if it carries diagnostic detail (e.g. raw
+  // ETIMEDOUT), replace it with the fixed, detail-free warning so the phone still shows it.
+  const warnings = snapshot.warnings.flatMap((warning) => {
+    if (!isSensitiveCliDiagnostic(warning)) return [warning]
+    if (warning.includes('本地存储')) {
+      return [`${PERSIST_WARNING_PREFIX}：分片读写未完成（storage_error）`]
+    }
+    return []
+  })
   // Redact a raw CLI error detail to a safe status instead of blanking the whole field.
   const cliError =
     snapshot.cliError !== null && isSensitiveCliDiagnostic(snapshot.cliError)
@@ -4566,6 +4773,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const buildGraphFn = deps.buildGraph ?? buildGraph
   const eventDebounceMs = deps.eventDebounceMs ?? EVENT_DEBOUNCE_MS
   const minRefreshGapMs = deps.minRefreshGapMs ?? MIN_REFRESH_GAP_MS
+  const storageWaitTimeoutMs = deps.storageWaitTimeoutMs ?? DEFAULT_STORAGE_WAIT_TIMEOUT_MS
+  const legacyCleanupBackoffMs = deps.legacyCleanupBackoffMs ?? DEFAULT_LEGACY_CLEANUP_BACKOFF_MS
+  const mobileReadOnlyDeadlineMs =
+    deps.mobileReadOnlyDeadlineMs ?? DEFAULT_MOBILE_READ_ONLY_DEADLINE_MS
   const pathPresence = deps.pathPresence ?? pathPresenceOf
   const disposables: { dispose(): void }[] = []
   const workerDetailCache = new Map<string, RawWorkerShow>()
@@ -4765,6 +4976,77 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   const retryingCloseCards = new Set<string>()
   /** Serialized storage writes, so a slow earlier persist never overwrites a newer state. */
   let persistChain: Promise<void> = Promise.resolve()
+  /** v0.15.0 shard persistence state: commit flag, migration progress, retry set and safe error. */
+  let metaWritten = false
+  let migratedFromLegacyAt: number | undefined
+  let legacyMigrationPending = false
+  let pendingLegacyDelete = false
+  const migrationPendingShards = new Set<StorageShard>()
+  const pendingRetryShards = new Set<StorageShard>()
+  let lastPersistError: string | null = null
+  let lastLegacyCleanupError: string | null = null
+  /**
+   * Storage reads must finish successfully before any write is allowed. `loadPromise` is the one
+   * initialization promise shared by panel writes, event refreshes and persist; waiters are bounded
+   * by a timeout and cancelled immediately on dispose so an exited runtime never writes late.
+   */
+  let storageReady = false
+  let storageEpoch = 0
+  let loadAttempt: Promise<boolean> | null = null
+  let loadRetryTimer: ReturnType<typeof setTimeout> | null = null
+  let loadPromise: Promise<void> = Promise.resolve()
+  let loadPromiseResolved = false
+  let startupFinished = false
+  type StorageWaitOutcome = 'ready' | 'disposed' | 'timeout'
+  const storageReadyWaiters = new Set<(outcome: StorageWaitOutcome) => void>()
+  const settleStorageReadyWaiters = (outcome: StorageWaitOutcome): void => {
+    for (const resolve of [...storageReadyWaiters]) resolve(outcome)
+    storageReadyWaiters.clear()
+  }
+  const markStorageReady = (): void => {
+    if (disposed) return
+    if (!storageReady) {
+      storageReady = true
+      storageEpoch += 1
+    }
+    if (loadPromiseResolved) settleStorageReadyWaiters('ready')
+  }
+  const waitForStorageReady = async (
+    timeoutMs: number = storageWaitTimeoutMs,
+  ): Promise<{ ok: true } | { ok: false; error: 'disposed' | 'storage_unavailable' }> => {
+    if (disposed) return { ok: false, error: 'disposed' }
+    if (storageReady && loadPromiseResolved) return { ok: true }
+    return await new Promise((resolve) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const finish = (outcome: StorageWaitOutcome): void => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        storageReadyWaiters.delete(finish)
+        if (outcome === 'ready') resolve({ ok: true })
+        else resolve({ ok: false, error: outcome === 'disposed' ? 'disposed' : 'storage_unavailable' })
+      }
+      storageReadyWaiters.add(finish)
+      timer = setTimeout(() => finish('timeout'), Math.max(1, timeoutMs))
+      ;(timer as { unref?: () => void }).unref?.()
+    })
+  }
+  let legacyResidualTimer: ReturnType<typeof setTimeout> | null = null
+  let legacyResidualAttempt = 0
+  let legacyResidualPending = false
+  let signalDisposed: (() => void) | null = null
+  const disposedPromise = new Promise<void>((resolve) => {
+    signalDisposed = resolve
+  })
+  const awaitLoadReady = async (): Promise<boolean> => {
+    if (disposed) return false
+    if (!loadPromiseResolved) await Promise.race([loadPromise, disposedPromise])
+    return !disposed
+  }
+  const assertScanEpoch = (epoch: number): void => {
+    if (disposed || !storageReady || epoch !== storageEpoch) throw new StorageEpochChangedError()
+  }
   /** Serialized MCP write tools, so concurrent calls cannot duplicate handoffs or overwrite state. */
   let mcpWriteChain: Promise<void> = Promise.resolve()
   /**
@@ -4890,8 +5172,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         onLog: (message) => orca.log(`task-flow: ${message}`),
       })
     }
-    return cli
+    return cli!
   }
+  /** Notification subject/body redaction shared by every decision handoff (ask/answer/reason). */
+  const redactHandoffNotification = <T extends { subject: string; body: string }>(input: T): T => ({
+    ...input,
+    subject: redactSensitiveText(input.subject),
+    body: redactSensitiveText(input.body),
+  })
 
   const noteWarning = (message: string): void => {
     if (!warnings.includes(message)) warnings.push(message)
@@ -4994,15 +5282,199 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   const boardActive = (): boolean => now() - lastBoardRequestAt < BOARD_ACTIVE_MS
 
-  const persist = async (): Promise<void> => {
+  /** Whitelisted, non-diagnostic error categories used in user-visible storage warnings. */
+  const storageErrorCategory = (error: unknown): string => {
+    const code =
+      error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code ?? '')
+        : ''
+    const name = error instanceof Error ? error.name : ''
+    const message = error instanceof Error ? error.message : String(error ?? '')
+    const combined = `${code} ${name} ${message}`
+    if (/ETIMEDOUT|TIMEOUT|timed?\s*out/i.test(combined)) return 'timeout'
+    if (/ENOSPC|QUOTA|quota/i.test(combined)) return 'quota'
+    if (/EACCES|EPERM|EBUSY|ENOTFOUND|ECONN|unavailable|locked|busy/i.test(combined)) return 'unavailable'
+    return 'storage_error'
+  }
+
+  const recordPersistFailure = (shard: StorageShard, error: unknown): void => {
+    pendingRetryShards.add(shard)
+    const category = storageErrorCategory(error)
+    lastPersistError = `${shard} 分片保存未完成（${category}）`
+    orca.log(`task-flow: 状态分片 ${shard} 保存未完成（${category}），将自动重试`)
+  }
+
+  const recordLegacyDeleteFailure = (error: unknown): void => {
+    const category = storageErrorCategory(error)
+    lastPersistError = `legacy 分片删除未完成（${category}）`
+    orca.log(`task-flow: 旧版单一存储键删除未完成（${category}），将自动重试`)
+  }
+
+  const recordLoadFailure = (shard: StorageShard | 'legacy', error: unknown): void => {
+    const category = storageErrorCategory(error)
+    lastPersistError = `${shard} 分片读取未完成（${category}）`
+    orca.log(`task-flow: 状态分片 ${shard} 读取未完成（${category}），将自动重试`)
+  }
+
+  const shardPayload = (snapshot: StoredState, shard: StorageShard): unknown => {
+    switch (shard) {
+      case 'meta':
+        return {
+          schemaVersion: 2,
+          onboardingOpened: snapshot.onboardingOpened === true,
+          ...(migratedFromLegacyAt !== undefined ? { migratedFromLegacyAt } : {}),
+        }
+      case 'cards':
+        return { cards: snapshot.cards, todos: snapshot.todos }
+      case 'bindings':
+        return trimBindings(snapshot.bindings)
+      case 'edges':
+        return trimDiscoveredEdges(snapshot.discoveredEdges ?? [], now())
+      case 'watchdog':
+        return snapshot.watchdog
+      case 'decisions':
+        return trimDecisions(snapshot.decisions, now())
+    }
+  }
+
+  const writeShard = async (snapshot: StoredState, shard: StorageShard): Promise<void> => {
+    const result = (await orca.storage.set(
+      STORAGE_SHARD_KEYS[shard],
+      shardPayload(snapshot, shard) as never,
+    )) as unknown
+    if (result && typeof result === 'object' && (result as { ok?: unknown }).ok === false) {
+      throw new Error('storage rejected write with ok:false')
+    }
+  }
+
+  const readStorageValue = async (
+    key: string,
+  ): Promise<{ ok: true; value: unknown } | { ok: false; error: unknown }> => {
+    try {
+      const value = await orca.storage.get(key)
+      if (
+        value &&
+        typeof value === 'object' &&
+        !Array.isArray(value) &&
+        (value as { ok?: unknown }).ok === false
+      ) {
+        return { ok: false, error: value }
+      }
+      return { ok: true, value }
+    } catch (error) {
+      return { ok: false, error }
+    }
+  }
+
+  const requestLegacyDelete = async (): Promise<{ ok: true } | { ok: false; error: unknown }> => {
+    try {
+      if (typeof orca.storage.delete === 'function') {
+        const result = (await orca.storage.delete(LEGACY_STORAGE_KEY)) as unknown
+        if (result && typeof result === 'object' && (result as { ok?: unknown }).ok === false) {
+          throw new Error('storage rejected delete with ok:false')
+        }
+      }
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, error }
+    }
+  }
+
+  const deleteLegacyStorageKey = async (): Promise<boolean> => {
+    const result = await requestLegacyDelete()
+    if (!result.ok) {
+      pendingLegacyDelete = true
+      recordLegacyDeleteFailure(result.error)
+      return false
+    }
+    pendingLegacyDelete = false
+    return true
+  }
+
+  /**
+   * Writes ONLY the dirty / previously failed shards (plus uncommitted migration shards), serialized
+   * on `persistChain`. Any thrown error or `{ ok: false }` keeps the legacy key and meta unwritten,
+   * records a closed redacted warning, and retries on later persists / snapshot rounds.
+   */
+  const persist = async (
+    dirtyKeys?: readonly StorageShard[],
+    options?: { bypassLoadGate?: boolean },
+  ): Promise<void> => {
+    // The initial load (including migration) writes through the explicit bypass; every external
+    // caller waits for the same load promise and refuses to write until reads succeeded.
+    if (!options?.bypassLoadGate) {
+      if (!loadPromiseResolved) {
+        if (!(await awaitLoadReady())) return
+      } else if (disposed) {
+        return
+      }
+    }
+    if (!storageReady) return
     const snapshot = stored
+    const explicit = new Set<StorageShard>(dirtyKeys ?? ALL_SHARDS)
     const watchdogJson = JSON.stringify(snapshot.watchdog)
     const run = persistChain.then(async () => {
       try {
-        await orca.storage.set(STORAGE_KEY, snapshot as never)
-        lastPersistedWatchdogJson = watchdogJson
+        let failedInRun = false
+        for (const shard of DATA_SHARDS) {
+          const target =
+            explicit.has(shard) ||
+            pendingRetryShards.has(shard) ||
+            (legacyMigrationPending && migrationPendingShards.has(shard))
+          if (!target) continue
+          try {
+            await writeShard(snapshot, shard)
+            pendingRetryShards.delete(shard)
+            if (shard === 'watchdog') lastPersistedWatchdogJson = watchdogJson
+            if (legacyMigrationPending) migrationPendingShards.delete(shard)
+          } catch (error) {
+            failedInRun = true
+            recordPersistFailure(shard, error)
+          }
+        }
+        const wantMeta =
+          explicit.has('meta') || !metaWritten || pendingRetryShards.has('meta')
+        const metaBlockedByMigration = legacyMigrationPending && migrationPendingShards.size > 0
+        // Never commit meta before every migration shard succeeded. For a fresh install too, only
+        // commit meta after this round's data shards all landed so a failed write cannot hide data.
+        const canWriteMeta = wantMeta && !metaBlockedByMigration && !failedInRun
+        if (canWriteMeta) {
+          try {
+            await writeShard(snapshot, 'meta')
+            metaWritten = true
+            pendingRetryShards.delete('meta')
+          } catch (error) {
+            failedInRun = true
+            recordPersistFailure('meta', error)
+          }
+        } else if (wantMeta) {
+          // A deferred explicit meta request (e.g. cards failed in the same batch) must stay marked
+          // dirty until a later round actually writes it.
+          pendingRetryShards.add('meta')
+        }
+        if (
+          legacyMigrationPending &&
+          migrationPendingShards.size === 0 &&
+          metaWritten &&
+          !pendingRetryShards.has('meta')
+        ) {
+          legacyMigrationPending = false
+          pendingLegacyDelete = true
+        }
+        if (pendingLegacyDelete) {
+          const deleted = await deleteLegacyStorageKey()
+          if (!deleted) failedInRun = true
+        }
+        if (
+          !failedInRun &&
+          pendingRetryShards.size === 0 &&
+          !legacyMigrationPending &&
+          !pendingLegacyDelete
+        ) {
+          lastPersistError = null
+        }
       } catch (error) {
-        orca.log(`task-flow: 保存清理追踪态失败：${String(error)}`)
+        recordPersistFailure('meta', error)
       }
     })
     persistChain = run.catch(() => undefined)
@@ -5013,7 +5485,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   const setCardState = async (cardId: string, next: StoredCardState): Promise<void> => {
     stored = { ...stored, cards: { ...stored.cards, [cardId]: next } }
-    await persist()
+    await persist(['cards'])
   }
 
   const resolveBindingsPath = (botHomePath: string | null): string | null => {
@@ -5097,6 +5569,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     fresh = false,
     retryBotList = true,
     fullScanRequested = false,
+    epoch?: number,
   ): Promise<{
     input: GraphInput
     chatsByBot: Record<string, RawChat[]>
@@ -5105,8 +5578,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     activeOrchestratorTerminals: Set<string>
   }> => {
     const client = getCli()
+    const guard = (): void => {
+      if (epoch !== undefined) assertScanEpoch(epoch)
+    }
     const fullScan = fresh || fullScanRequested || !hasScannedFull
     const bots = await loadBots(fresh)
+    guard()
     // A failed probe still answers with an empty list: the diagnostic is what tells「没有 Bot」
     // apart from「orca 跑不起来」, so the board can say which one it is.
     if (bots.length === 0) noteWarning('orca bot list 没有返回任何 Bot')
@@ -5122,6 +5599,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       client.orchestrationWorkerList(),
       client.orchestrationInbox(60),
     ])
+    guard()
     // `worktree ps` already carries every agent `agent list` would return (same sessions, same
     // fields): derive `agents` from it instead of spending ~600ms on a duplicate CLI call.
     const agents = deriveAgentsFromWorktrees(worktrees)
@@ -5153,6 +5631,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         orca.host.call('agents.list', { workspaceId: worktree.worktreeId }).catch(() => null),
       ),
     )
+    guard()
     const activeOrchestratorTerminals = new Set<string>()
     const noteActiveOrchestratorTerminal = (handle: string | null | undefined): void => {
       const id = normalizeSessionId(handle)
@@ -5178,13 +5657,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
     const bindingsPath = resolveBindingsPath(botHome?.path ?? null)
     const legacyBindings = bindingsPath ? await client.readBindings(bindingsPath) : []
+    guard()
     // Fold any downstream→orchestrator reply observed in this inbox into persisted delivery evidence
     // before the graph sees the bindings, so a reply that later scrolls out of the 60-row window still
     // keeps the card out of `in_progress`. Only writes storage when a binding actually advanced.
+    guard()
     const evidence = observeDeliveryEvidence(stored.bindings, inbox, now())
     if (evidence.changed) {
+      assertScanEpoch(epoch ?? storageEpoch)
       stored = { ...stored, bindings: trimBindings(evidence.bindings) }
-      await persist()
+      await persist(['bindings'])
+      guard()
     }
     const bindings = mergeBindings(stored.bindings, legacyBindings)
 
@@ -5192,7 +5675,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // five-minute cache is stale: drop it and re-read once, so a newly created bot is never missed.
     if (!fresh && botListCache && retryBotList && hasUnknownBot(bots, bindings, inbox, worktrees)) {
       botListCache = null
-      return collectInput(fresh, false, fullScanRequested)
+      return collectInput(fresh, false, fullScanRequested, epoch)
     }
 
     const isOpenItem = (item: RawItem): boolean =>
@@ -5329,7 +5812,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const workBots = fullScan
       ? usedBots
       : usedBots.filter((bot) => botsWithLiveWorker.has(bot.id) || (lastWorkByBot[bot.id] ?? []).some(isUnfinishedWork))
+    guard()
     const workLists = await Promise.all(workBots.map((bot) => client.botWork(bot.id)))
+    guard()
     workBots.forEach((bot, index) => {
       workByBot[bot.id] = workLists[index] ?? []
     })
@@ -5352,6 +5837,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     let deepInbox: RawInboxMessage[] = []
     if (fullScan && !hasBackfilledEdges) {
       const deep = await client.orchestrationInbox(DEEP_LIMIT)
+      guard()
       // Only latch on a REAL success. `orchestrationInbox` swallows a failed probe into `[]` and flags
       // it via `probeFailures().inbox`, so checking the flag keeps a transient failure from permanently
       // stranding this process on the shallow window — the next full scan retries.
@@ -5360,10 +5846,18 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         hasBackfilledEdges = true
       }
     }
+    const presentChatIds = new Set<string>()
+    for (const list of Object.values(chatsByBot)) {
+      for (const chat of list) {
+        const id = normalizeSessionId(chat.id)
+        if (id) presentChatIds.add(id)
+      }
+    }
     const observed = observeDiscoveredEdges(
       workEdges,
       deepInbox.length > 0 ? [...deepInbox, ...inbox] : inbox,
       now(),
+      { presentChatIds, bindings },
     )
     workEdges = observed.edges
     if (observed.changed) edgeStoreChanged = true
@@ -5371,21 +5865,16 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     workEdges = lastAsked.edges
     if (lastAsked.changed) edgeStoreChanged = true
     if (fullScan) {
-      const presentChatIds = new Set<string>()
-      for (const list of Object.values(chatsByBot)) {
-        for (const chat of list) {
-          const id = normalizeSessionId(chat.id)
-          if (id) presentChatIds.add(id)
-        }
-      }
       const reclaimed = reclaimDirtyEdges(workEdges, presentChatIds, dirtyEdgeMisses)
       dirtyEdgeMisses = reclaimed.misses
       workEdges = reclaimed.edges
       if (reclaimed.changed) edgeStoreChanged = true
     }
     if (edgeStoreChanged) {
+      assertScanEpoch(epoch ?? storageEpoch)
       stored = { ...stored, discoveredEdges: trimDiscoveredEdges(workEdges, now()) }
-      await persist()
+      await persist(['edges'])
+      guard()
     }
 
     // Sessions still on a board card from the previous cycle (only roots that really are cards, not
@@ -5519,9 +6008,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
     // Each bot's face, resolved from its own home (bot.json + uploaded image), so cards can show it
     // without the front end reading the disk. A bot with no local home falls back to initials.
+    guard()
     await resolveBotFaces(usedBots, worktrees, fresh)
+    guard()
 
     const context = await orca.host.call('workspace.readContext').catch(() => null)
+    guard()
     const focusedWorkspaceId = context?.workspaceId ?? null
     // A cross-workspace move (the person switches to another bot home / worktree) must drop any
     // manual lock, so the board follows the new workspace instead of a stale card.
@@ -5916,9 +6408,22 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   }
 
   const buildSnapshot = async (fresh = false, watchdogScan = false): Promise<Snapshot | null> => {
+    const epoch = storageEpoch
+    const guard = (): void => assertScanEpoch(epoch)
+    guard()
     warnings.length = 0
+    // Every snapshot round retries failed shards / unfinished migration before reporting warnings,
+    // so recovery automatically clears the persisted warning once all shards succeed.
+    if (
+      storageReady &&
+      (pendingRetryShards.size > 0 || legacyMigrationPending || pendingLegacyDelete)
+    ) {
+      await persist([])
+      guard()
+    }
     const [{ input, chatsByBot, itemsUnknownBots, fullScan, activeOrchestratorTerminals }, projects] =
-      await Promise.all([collectInput(fresh, true, watchdogScan), loadProjects(fresh)])
+      await Promise.all([collectInput(fresh, true, watchdogScan, epoch), loadProjects(fresh)])
+    guard()
     lastProjects = projects
     // Seed the first build with the Git probes already in memory. If a walk finds every probe path
     // already cached (the common warm poll), the first graph is complete and is reused as-is — no
@@ -5951,6 +6456,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     let probes = preloaded
     if (missing.length > 0) {
       const fetched = await probeAll(missing, !fresh)
+      guard()
       probes = { ...preloaded, ...fetched }
       graph = buildGraphFn({ ...input, gitProbes: probes })
     }
@@ -5962,7 +6468,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       }
       pruneOrchestratorOwnTerminals(activeOwnTerminals)
     }
+    guard()
     scanForWatchdog(graph, input, probes, itemsUnknownBots)
+    guard()
     let snapshot = snapshotOf(graph, input)
     lastChatsByBot = chatsByBot
     lastItemsByBot = input.itemsByBot
@@ -5975,7 +6483,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     lastWorkerDetails = input.workerDetails
 
     // A cleanup that finished in this very refresh must not be published one poll late.
-    const changed = await advanceCleanups(snapshot, !fresh)
+    guard()
+    const changed = await advanceCleanups(snapshot, !fresh, epoch)
+    guard()
     if (changed) {
       // `advanceCleanups` re-probes the worktrees it decided on, so the rebuilt snapshot takes that
       // newest state from the cache instead of publishing the pre-cleanup probes.
@@ -6242,6 +6752,16 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   /** Snapshot warnings, always carrying the one stable degradation hint when closeChats is absent. */
   const snapshotWarnings = (): string[] => {
     const list = [...warnings]
+    const persistDetails: string[] = []
+    if (lastPersistError) persistDetails.push(lastPersistError)
+    if (lastLegacyCleanupError) persistDetails.push(lastLegacyCleanupError)
+    if (!storageReady && !lastPersistError) {
+      persistDetails.push('分片读取未完成（storage_unavailable）')
+    }
+    for (const detail of persistDetails) {
+      const persistWarning = `${PERSIST_WARNING_PREFIX}：${detail}`
+      if (!list.includes(persistWarning)) list.push(persistWarning)
+    }
     if (getCli().closeChatsSupported?.() === false && !list.includes(CLOSE_UNSUPPORTED_WARNING)) {
       list.push(CLOSE_UNSUPPORTED_WARNING)
     }
@@ -6617,7 +7137,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
   }
 
-  const advanceCleanups = async (snapshot: Snapshot, markProbesFresh = true): Promise<boolean> => {
+  const advanceCleanups = async (
+    snapshot: Snapshot,
+    markProbesFresh = true,
+    epoch?: number,
+  ): Promise<boolean> => {
+    const guard = (): void => {
+      if (epoch !== undefined) assertScanEpoch(epoch)
+    }
+    guard()
     const closedMap = chatsClosedMap(lastChatsByBot)
     const byId = chatsBySession(lastChatsByBot)
     let changed = false
@@ -6736,6 +7264,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
                 else reclaimedBackfillCooldown.set(chatId, at + WATCHDOG_COOLDOWN_MS)
               }
               if (closedChatIds.length > 0) {
+                guard()
                 if (markBindingsReleased({ chatIds: closedChatIds, mode: 'both' })) {
                   bindingsChanged = true
                 }
@@ -6992,6 +7521,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const closedChatIds = Object.values(closeResults)
           .filter((outcome) => outcome.status === 'closed' || outcome.status === 'already-closed' || outcome.status === 'gone')
           .map((outcome) => outcome.chatId)
+        guard()
         if (closedChatIds.length > 0 && markBindingsReleased({ chatIds: closedChatIds, mode: 'both' })) {
           bindingsChanged = true
         }
@@ -7003,6 +7533,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           ...(cleanup.closeoutChatId ? [cleanup.closeoutChatId] : []),
           ...tree.nodes.map((node) => node.chatId),
         ]
+        guard()
         if (markBindingsReleased({ chatIds: releasedChatIds, sessionId: card.cardId, mode: 'any' })) {
           bindingsChanged = true
         }
@@ -7099,13 +7630,20 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         changed = true
       }
       if (changed) {
+        guard()
         stored = {
           ...stored,
           cards: nextCards,
         }
       }
     }
-    if (changed || bindingsChanged) await persist()
+    if (changed || bindingsChanged) {
+      guard()
+      await persist([
+        ...(changed ? (['cards'] as const) : []),
+        ...(bindingsChanged ? (['bindings'] as const) : []),
+      ])
+    }
     return changed || bindingsChanged
   }
 
@@ -7157,6 +7695,36 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     )
   }
 
+  /**
+   * Read-only snapshot shown while storage is unavailable: fixed warning, never a CLI/deep scan and
+   * never a mutation of the state that is still being loaded/recovered.
+   */
+  const storageUnavailableSnapshot = (): Snapshot => ({
+    generatedAt: now(),
+    focus: {
+      mode: 'none',
+      chatId: null,
+      botId: null,
+      botName: null,
+      botChatOptions: [],
+      note: '本地存储尚未就绪',
+      highlightedNodeId: null,
+    },
+    tree: null,
+    cards: [],
+    sessions: [],
+    bots: [],
+    todos: [],
+    orchestratorConfigured: Boolean(settings.orchestratorBot.trim()),
+    cliError: lastCliError,
+    settings,
+    statusBar: { needsConfirm: 0, blocked: 0 },
+    watchdog: watchdogNowView(),
+    mobileWeb: mobileWebView(),
+    workerRouteHealth: lastWorkerRouteHealth,
+    warnings: snapshotWarnings(),
+  })
+
   /** Hold one background refresh until the minimum gap elapses; coalesces every trigger into it. */
   const scheduleGapRefresh = (remaining: number): void => {
     if (gapTimer) return
@@ -7170,7 +7738,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     fresh = false,
     options?: { bypassGap?: boolean; watchdogScan?: boolean },
   ): Promise<Snapshot | null> => {
+    // Event-triggered refreshes share the same initialization gate as panel writes and persist:
+    // they can never publish an empty board before storage has been read (or migrated). Once the
+    // initial load has settled, keep refresh synchronous up to `inFlight` assignment so a queued fresh
+    // run starts in the same turn (the existing queue contract relies on that).
     if (disposed) return lastSnapshot
+    if (!storageReady || !loadPromiseResolved) return storageUnavailableSnapshot()
+    const refreshEpoch = storageEpoch
     const watchdogScan = options?.watchdogScan === true
     // A manual/fresh refresh (and an explicit user write / watchdog scan) must never wait on the
     // background cooldown, and it supersedes any deferred background run.
@@ -7218,9 +7792,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           cli = null
         }
         const snapshot = await buildSnapshot(fresh, watchdogScan)
+        if (disposed || !storageReady || refreshEpoch !== storageEpoch) return lastSnapshot
         if (snapshot) await publish(snapshot)
         return snapshot
       } catch (error) {
+        if (error instanceof StorageEpochChangedError) return lastSnapshot
         orca.log(`task-flow: 刷新失败：${error instanceof Error ? error.message : String(error)}`)
         return lastSnapshot
       }
@@ -7299,30 +7875,245 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     settings = next
   }
 
-  const loadStored = async (): Promise<void> => {
-    const raw = await orca.storage.get(STORAGE_KEY).catch(() => null)
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-      const cards = (raw as { cards?: unknown }).cards
-      const watchdog = (raw as { watchdog?: unknown }).watchdog
-      const todos = (raw as { todos?: unknown }).todos
-      const bindings = (raw as { bindings?: unknown }).bindings
-      const decisions = (raw as { decisions?: unknown }).decisions
-      const discoveredEdges = (raw as { discoveredEdges?: unknown }).discoveredEdges
-      const onboardingOpened = (raw as { onboardingOpened?: unknown }).onboardingOpened
-      stored = {
-        cards: sanitizeCardStates(cards),
-        watchdog:
-          watchdog && typeof watchdog === 'object' && !Array.isArray(watchdog)
-            ? (watchdog as WatchdogState)
-            : {},
-        todos: sanitizeTodos(todos),
-        bindings: trimBindings(sanitizeBindings(bindings)),
-        decisions: trimDecisions(sanitizeDecisions(decisions), now()),
-        discoveredEdges: trimDiscoveredEdges(sanitizeDiscoveredEdges(discoveredEdges), now()),
-        ...(onboardingOpened === true ? { onboardingOpened: true } : {}),
+  const readDataShard = async (
+    shard: StorageShard,
+  ): Promise<
+    | { shard: StorageShard; ok: true; value: unknown }
+    | { shard: StorageShard; ok: false; error: unknown }
+  > => {
+    const result = await readStorageValue(STORAGE_SHARD_KEYS[shard])
+    return result.ok
+      ? { shard, ok: true, value: result.value }
+      : { shard, ok: false, error: result.error }
+  }
+
+  const notifyStorageWarningChanged = (): void => {
+    if (!startupFinished || disposed) return
+    void refresh(false, { bypassGap: true })
+  }
+
+  const scheduleLegacyResidualCleanup = (): void => {
+    if (disposed || legacyResidualTimer) return
+    const delays = legacyCleanupBackoffMs
+    const delayMs =
+      delays.length > 0 ? (delays[Math.min(legacyResidualAttempt, delays.length - 1)] ?? 60_000) : 60_000
+    legacyResidualAttempt += 1
+    legacyResidualTimer = setTimeout(() => {
+      legacyResidualTimer = null
+      void runLegacyResidualCleanup()
+    }, Math.max(1, delayMs))
+    ;(legacyResidualTimer as { unref?: () => void }).unref?.()
+  }
+
+  /**
+   * v2 startup is already authoritative once meta + all five shards read successfully. Residual
+   * legacy-key probing/deleting is therefore an independent backoff task: a failed probe/delete only
+   * keeps a redacted warning and retries later, never blocking ready or reloading v2 shards.
+   */
+  const runLegacyResidualCleanup = async (): Promise<void> => {
+    if (disposed) return
+    legacyResidualPending = true
+    const probe = await readStorageValue(LEGACY_STORAGE_KEY)
+    if (disposed) return
+    if (!probe.ok) {
+      const category = storageErrorCategory(probe.error)
+      lastLegacyCleanupError = `legacy 分片删除未完成（${category}）`
+      orca.log(`task-flow: 旧版单一存储键残留检查未完成（${category}），将退避重试`)
+      scheduleLegacyResidualCleanup()
+      notifyStorageWarningChanged()
+      return
+    }
+    if (probe.value !== undefined && probe.value !== null) {
+      const deleted = await requestLegacyDelete()
+      if (disposed) return
+      if (!deleted.ok) {
+        const category = storageErrorCategory(deleted.error)
+        lastLegacyCleanupError = `legacy 分片删除未完成（${category}）`
+        orca.log(`task-flow: 旧版单一存储键删除未完成（${category}），将退避重试`)
+        scheduleLegacyResidualCleanup()
+        notifyStorageWarningChanged()
+        return
       }
     }
-    lastPersistedWatchdogJson = JSON.stringify(stored.watchdog)
+    legacyResidualPending = false
+    legacyResidualAttempt = 0
+    lastLegacyCleanupError = null
+    notifyStorageWarningChanged()
+  }
+
+  /**
+   * One complete read attempt. Any throw/rejected probe (including `{ ok: false }`) aborts before
+   * touching in-memory state, opening writes or committing meta; a successful read applies all
+   * shards atomically. Missing keys (`undefined` / `null`) are a real empty answer, never an error.
+   */
+  const loadStoredAttempt = async (): Promise<boolean> => {
+    if (loadAttempt) return loadAttempt
+    const promise = (async (): Promise<boolean> => {
+      const metaRead = await readStorageValue(STORAGE_SHARD_KEYS.meta)
+      if (disposed) return false
+      if (!metaRead.ok) {
+        recordLoadFailure('meta', metaRead.error)
+        return false
+      }
+      const metaRecord =
+        metaRead.value && typeof metaRead.value === 'object' && !Array.isArray(metaRead.value)
+          ? (metaRead.value as Record<string, unknown>)
+          : null
+      if (metaRecord && metaRecord.schemaVersion === 2) {
+        const shardResults = await Promise.all(DATA_SHARDS.map((shard) => readDataShard(shard)))
+        if (disposed) return false
+        const failed = shardResults.find(
+          (row): row is Extract<(typeof shardResults)[number], { ok: false }> => !row.ok,
+        )
+        if (failed) {
+          recordLoadFailure(failed.shard, failed.error)
+          return false
+        }
+        const valueOf = (shard: StorageShard): unknown => {
+          const row = shardResults.find((candidate) => candidate.shard === shard)
+          return row && row.ok ? row.value : undefined
+        }
+        let metaMigratedAt: number | undefined
+        if (
+          typeof metaRecord.migratedFromLegacyAt === 'number' &&
+          Number.isFinite(metaRecord.migratedFromLegacyAt)
+        ) {
+          metaMigratedAt = metaRecord.migratedFromLegacyAt
+        }
+        const cardsRaw = valueOf('cards')
+        let cardsValue: unknown = cardsRaw
+        let todosValue: unknown
+        if (
+          cardsRaw &&
+          typeof cardsRaw === 'object' &&
+          !Array.isArray(cardsRaw) &&
+          'cards' in (cardsRaw as Record<string, unknown>)
+        ) {
+          const envelope = cardsRaw as Record<string, unknown>
+          cardsValue = envelope.cards
+          todosValue = envelope.todos
+        }
+        stored = {
+          cards: sanitizeCardStates(cardsValue),
+          watchdog:
+            valueOf('watchdog') &&
+            typeof valueOf('watchdog') === 'object' &&
+            !Array.isArray(valueOf('watchdog'))
+              ? (valueOf('watchdog') as WatchdogState)
+              : {},
+          todos: sanitizeTodos(todosValue),
+          bindings: trimBindings(sanitizeBindings(valueOf('bindings'))),
+          decisions: trimDecisions(sanitizeDecisions(valueOf('decisions')), now()),
+          discoveredEdges: trimDiscoveredEdges(sanitizeDiscoveredEdges(valueOf('edges')), now()),
+          ...(metaRecord.onboardingOpened === true ? { onboardingOpened: true } : {}),
+        }
+        migratedFromLegacyAt = metaMigratedAt
+        metaWritten = true
+        legacyMigrationPending = false
+        migrationPendingShards.clear()
+        pendingRetryShards.clear()
+        pendingLegacyDelete = false
+        legacyResidualPending = false
+        legacyResidualAttempt = 0
+        lastPersistedWatchdogJson = JSON.stringify(stored.watchdog)
+        lastPersistError = null
+        lastLegacyCleanupError = null
+        markStorageReady()
+        if (metaMigratedAt !== undefined) {
+          legacyResidualPending = true
+          void runLegacyResidualCleanup()
+        }
+        return true
+      }
+
+      // Meta is genuinely absent (not a read error): inspect the legacy single-key store.
+      const legacyRead = await readStorageValue(LEGACY_STORAGE_KEY)
+      if (disposed) return false
+      if (!legacyRead.ok) {
+        recordLoadFailure('legacy', legacyRead.error)
+        return false
+      }
+      const raw = legacyRead.value
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        const cards = (raw as { cards?: unknown }).cards
+        const watchdog = (raw as { watchdog?: unknown }).watchdog
+        const todos = (raw as { todos?: unknown }).todos
+        const bindings = (raw as { bindings?: unknown }).bindings
+        const decisions = (raw as { decisions?: unknown }).decisions
+        const discoveredEdges = (raw as { discoveredEdges?: unknown }).discoveredEdges
+        const onboardingOpened = (raw as { onboardingOpened?: unknown }).onboardingOpened
+        stored = {
+          cards: sanitizeCardStates(cards),
+          watchdog:
+            watchdog && typeof watchdog === 'object' && !Array.isArray(watchdog)
+              ? (watchdog as WatchdogState)
+              : {},
+          todos: sanitizeTodos(todos),
+          bindings: trimBindings(sanitizeBindings(bindings)),
+          decisions: trimDecisions(sanitizeDecisions(decisions), now()),
+          discoveredEdges: trimDiscoveredEdges(sanitizeDiscoveredEdges(discoveredEdges), now()),
+          ...(onboardingOpened === true ? { onboardingOpened: true } : {}),
+        }
+        lastPersistedWatchdogJson = JSON.stringify(stored.watchdog)
+        // Lossless first-upgrade migration: write + verify every data shard first, only then commit
+        // meta.v2, and delete the legacy key LAST. Any failure leaves the legacy key untouched.
+        metaWritten = false
+        pendingLegacyDelete = false
+        legacyResidualPending = false
+        legacyMigrationPending = true
+        migratedFromLegacyAt = now()
+        migrationPendingShards.clear()
+        for (const shard of DATA_SHARDS) migrationPendingShards.add(shard)
+        pendingRetryShards.clear()
+        lastPersistError = null
+        lastLegacyCleanupError = null
+        markStorageReady()
+        await persist(DATA_SHARDS, { bypassLoadGate: true })
+        return !disposed
+      }
+
+      // Both meta and legacy are genuinely absent: a fresh install.
+      stored = { cards: {}, watchdog: {}, todos: [], bindings: [], decisions: [], discoveredEdges: [] }
+      metaWritten = false
+      migratedFromLegacyAt = undefined
+      legacyMigrationPending = false
+      pendingLegacyDelete = false
+      legacyResidualPending = false
+      migrationPendingShards.clear()
+      pendingRetryShards.clear()
+      lastPersistError = null
+      lastLegacyCleanupError = null
+      lastPersistedWatchdogJson = JSON.stringify(stored.watchdog)
+      markStorageReady()
+      return !disposed
+    })()
+    loadAttempt = promise
+    try {
+      return await promise
+    } finally {
+      if (loadAttempt === promise) loadAttempt = null
+    }
+  }
+
+  const scheduleLoadRetry = (): void => {
+    if (disposed || storageReady || loadRetryTimer) return
+    loadRetryTimer = setTimeout(() => {
+      loadRetryTimer = null
+      void retryLoadStored()
+    }, LOAD_RETRY_MS)
+    ;(loadRetryTimer as { unref?: () => void }).unref?.()
+  }
+
+  const loadStored = async (): Promise<boolean> => {
+    const ok = await loadStoredAttempt()
+    if (!ok && !disposed) scheduleLoadRetry()
+    return ok
+  }
+
+  const retryLoadStored = async (): Promise<void> => {
+    if (disposed || storageReady) return
+    const ok = await loadStored()
+    if (ok && !disposed && startupFinished) void refresh(true, { bypassGap: true })
   }
 
   /**
@@ -7703,12 +8494,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
    * be mistaken for success, so a broken CLI is retried on the next start instead of being given up.
    */
   const ensureFirstRunBoard = async (): Promise<void> => {
-    if (disposed || stored.onboardingOpened) return
+    if (disposed || !storageReady || stored.onboardingOpened) return
     try {
       const result = await openBoard()
       if (!result.ok) return
       stored = { ...stored, onboardingOpened: true }
-      await persist()
+      await persist(['meta'])
     } catch (error) {
       orca.log(`task-flow: 首次安装自动打开看板失败：${String(error)}`)
     }
@@ -7778,7 +8569,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   const releaseBindingsForChat = async (chatId: string, sessionId?: string): Promise<void> => {
     if (markBindingsReleased({ chatIds: [chatId], sessionId: sessionId ?? null })) {
-      await persist()
+      await persist(['bindings'])
     }
   }
 
@@ -7813,9 +8604,51 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return false
   }
 
+  /**
+   * Distinguishes「query succeeded, chat genuinely absent」from「query threw / CLI failed」. Decision
+   * routing must never fall back to a brand-new chat when the query itself failed, or a live original
+   * chat would keep waiting forever while its decision is marked resolved/dismissed.
+   */
+  const queryBotChats = async (
+    client: OrcaCli,
+    botId: string,
+  ): Promise<{ ok: true; chats: RawChat[] } | { ok: false }> => {
+    try {
+      const validRows = (value: unknown): value is RawChat[] =>
+        Array.isArray(value) &&
+        value.every((row) => {
+          const candidate = row && typeof row === 'object' && !Array.isArray(row) ? (row as { id?: unknown }) : null
+          return candidate !== null && typeof candidate.id === 'string' && candidate.id.trim().length > 0
+        })
+      if (typeof client.botChatsChecked === 'function') {
+        const result = await client.botChatsChecked(botId, { all: true })
+        if (!result || result.ok !== true || !validRows(result.chats)) return { ok: false }
+        return { ok: true, chats: result.chats }
+      }
+      const chats = await client.botChats(botId, { all: true })
+      if (!validRows(chats)) return { ok: false }
+      return { ok: true, chats }
+    } catch {
+      return { ok: false }
+    }
+  }
+
   /** Serializes one MCP write (dispatch / request / answer / close) so concurrent calls cannot race. */
-  const runMcpWrite = <T>(fn: () => Promise<T>): Promise<T> => {
-    const run = mcpWriteChain.then(fn, fn)
+  const runMcpWrite = <T extends ToolResult>(fn: () => Promise<T>): Promise<T> => {
+    const unavailable = (error: 'disposed' | 'storage_unavailable'): T =>
+      ({
+        ok: false,
+        error,
+        ...(error === 'storage_unavailable' ? { retryable: true } : {}),
+        message: error === 'disposed' ? '插件已停止，操作已取消' : '本地存储尚未就绪，请稍后重试',
+      }) as T
+    const guarded = async (): Promise<T> => {
+      const ready = await waitForStorageReady(storageWaitTimeoutMs)
+      if (!ready.ok) return unavailable(ready.error)
+      if (disposed) return unavailable('disposed')
+      return fn()
+    }
+    const run = mcpWriteChain.then(guarded, guarded)
     mcpWriteChain = run.then(
       () => undefined,
       () => undefined,
@@ -7873,6 +8706,36 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
     return null
   }
+
+  /** Stable non-plaintext request identity: differs on original fields even when redaction collides. */
+  const decisionRequestFingerprint = (
+    input: Pick<RequestDecisionInput, 'ask' | 'options' | 'recommended' | 'multi' | 'context'>,
+  ): string =>
+    createHash('sha256')
+      .update(
+        JSON.stringify({
+          ask: String(input.ask ?? '').trim(),
+          options: (input.options ?? []).map((option) => [
+            String(option.label ?? '').trim(),
+            String(option.detail ?? '').trim(),
+          ]),
+          recommended: String(input.recommended ?? '').trim(),
+          multi: input.multi === true,
+          context: String(input.context ?? '').trim(),
+        }),
+      )
+      .digest('hex')
+
+  /** Fingerprint for a stored row: reuse its explicit value, else derive from original stored fields. */
+  const storedDecisionFingerprint = (decision: StoredDecision): string =>
+    decision.requestFingerprint ??
+    decisionRequestFingerprint({
+      ask: decision.ask,
+      options: decision.options,
+      recommended: decision.recommended,
+      multi: decision.multi,
+      context: decision.context,
+    })
 
   const mcpTools: TaskFlowMcpTools = {
     async dispatch(input: DispatchInput): Promise<ToolResult> {
@@ -7986,7 +8849,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           binding,
         ])
         stored = { ...stored, bindings: nextBindings }
-        await persist()
+        await persist(['bindings'])
         // A new dispatch round: bump the report generation so an identical later report is not deduped
         // against a report from a previous round for this same (session, chat).
         bumpReportGeneration(input.sessionId, normalizedChatId)
@@ -8071,7 +8934,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           ),
         )
         stored = { ...stored, bindings: nextBindings }
-        await persist()
+        await persist(['bindings'])
         // Remember only after a successful send + persist, so a failed send can always be retried.
         reportSent.set(dedupKey, messageId ?? '')
         while (reportSent.size > MAX_REPORT_LEDGER) {
@@ -8092,8 +8955,25 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         if (!(await isValidOrchestratorSession(input.sessionId))) {
           return { ok: false, error: 'sessionId 不属于有效的编排会话' }
         }
-        const optionKey = (options: readonly DecisionOption[]): string =>
-          options.map((option) => `${option.label}\u0000${option.detail ?? ''}`).join('\u0001')
+        const safeAsk = redactSensitiveText(input.ask)
+        const safeOptions = input.options.map((option) => ({
+          ...option,
+          label: redactSensitiveText(option.label),
+          ...(option.detail ? { detail: redactSensitiveText(option.detail) } : {}),
+        }))
+        const safeRecommended = input.recommended ? redactSensitiveText(input.recommended) : undefined
+        const safeContext = input.context ? redactSensitiveText(input.context) : undefined
+        const seenSafeLabels = new Set<string>()
+        for (const option of safeOptions) {
+          if (seenSafeLabels.has(option.label)) {
+            return {
+              ok: false,
+              error: `options 脱敏后 label 重复（${option.label}），请改用不敏感别名/短标签区分选项`,
+            }
+          }
+          seenSafeLabels.add(option.label)
+        }
+        const requestFingerprint = decisionRequestFingerprint(input)
         const normalizedSession = normalizeSessionId(input.sessionId) ?? input.sessionId.toLowerCase()
         const normalizedChat = normalizeSessionId(input.chatId) ?? input.chatId.toLowerCase()
         const existing = stored.decisions.find(
@@ -8101,11 +8981,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             decision.status === 'open' &&
             (normalizeSessionId(decision.sessionId) ?? decision.sessionId.toLowerCase()) === normalizedSession &&
             (normalizeSessionId(decision.targetChatId) ?? decision.targetChatId.toLowerCase()) === normalizedChat &&
-            decision.ask === input.ask &&
-            optionKey(decision.options) === optionKey(input.options) &&
-            (decision.recommended ?? '') === (input.recommended ?? '') &&
-            Boolean(decision.multi) === Boolean(input.multi) &&
-            (decision.context ?? '') === (input.context ?? ''),
+            storedDecisionFingerprint(decision) === requestFingerprint,
         )
         if (existing) {
           return {
@@ -8126,25 +9002,29 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           sessionId: input.sessionId,
           targetChatId: input.chatId,
           targetBot: sourceBot,
-          ask: input.ask,
-          options: input.options,
-          ...(input.recommended ? { recommended: input.recommended } : {}),
+          ask: safeAsk,
+          options: safeOptions,
+          ...(safeRecommended ? { recommended: safeRecommended } : {}),
           ...(input.multi ? { multi: true } : {}),
-          ...(input.context ? { context: input.context } : {}),
+          ...(safeContext ? { context: safeContext } : {}),
           status: 'open',
+          requestFingerprint,
           createdAt: stamp,
           updatedAt: stamp,
         }
-        const sent = await getCli().sendHandoff({
+        const sent = await getCli().sendHandoff(redactHandoffNotification({
           bot: orchestrator.botName,
           chat: decision.sessionId,
           subject: buildDecisionHandoffSubject(decision),
           body: buildDecisionHandoffBody(decision),
           type: 'handoff',
-        })
-        if (!sent.ok) return { ok: false, error: `通知编排 Bot 失败：${sent.message}` }
+        }))
+        if (!sent.ok) {
+          const detail = containsSensitiveText(sent.message) ? '诊断信息已脱敏' : sent.message
+          return { ok: false, error: `通知编排 Bot 失败：${detail}` }
+        }
         stored = { ...stored, decisions: trimDecisions([...stored.decisions, decision], now()) }
-        await persist()
+        await persist(['decisions'])
         return {
           ok: true,
           decisionId: decision.decisionId,
@@ -8160,6 +9040,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       return runMcpWrite(async () => {
         const decision = stored.decisions.find((candidate) => candidate.decisionId === input.decisionId)
         if (!decision) return { ok: false, error: '找不到该 decisionId' }
+        if (decision.status === 'dismissed') {
+          return { ok: false, error: '该决策已作废（dismissed），不可再拍板' }
+        }
         if (decision.status === 'resolved') {
           return {
             ok: true,
@@ -8170,35 +9053,55 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             routedToChatId: decision.routedToChatId ?? null,
           }
         }
+        if (hasAmbiguousUnquotedPathBoundary(input.answer)) {
+          return {
+            ok: false,
+            error: '答案中的路径与后续文字紧邻，无法安全脱敏；请用引号包裹路径，或在路径后加空格/改用非敏感别名分隔后重试',
+          }
+        }
         const client = getCli()
         const bot = await resolveBotWithLive(decision.targetBot)
         const botName = bot?.name ?? decision.targetBot
         const botId = bot?.id ?? decision.targetBot
-        const chats = await client.botChats(botId, { all: true }).catch(() => [] as RawChat[])
+        const queried = await queryBotChats(client, botId)
+        if (!queried.ok) {
+          return { ok: false, error: '查询下游会话失败，已保留待确认状态' }
+        }
+        const chats = queried.chats
         const wanted = normalizeSessionId(decision.targetChatId) ?? decision.targetChatId.toLowerCase()
         const live = chats.find((chat) => (normalizeSessionId(chat.id) ?? chat.id.toLowerCase()) === wanted)
         const targetChat = live && live.closed !== true && live.home !== true ? live.id : 'new'
-        const optionLines = decision.options.map((option) => `- ${option.label}${option.detail ? `（${option.detail}）` : ''}`)
+        const safeAsk = redactSensitiveText(decision.ask)
+        const safeAnswer = redactSensitiveText(input.answer)
+        const safeContext = decision.context ? redactSensitiveText(decision.context) : undefined
+        const optionLines = decision.options.map((option) => {
+          const label = redactSensitiveText(option.label)
+          const detail = option.detail ? redactSensitiveText(option.detail) : ''
+          return `- ${label}${detail ? `（${detail}）` : ''}`
+        })
         const body = [
           `${DECISION_MARKER} owner 已拍板 ${decision.decisionId}`,
           '',
-          `问题：${decision.ask}`,
+          `问题：${safeAsk}`,
           ...(optionLines.length > 0 ? ['选项：', ...optionLines] : []),
-          `owner 的决定：${input.answer}`,
+          `owner 的决定：${safeAnswer}`,
           ...(targetChat === 'new'
-            ? [`原下游会话 ${decision.targetChatId} 已关闭或不存在，本会话为新建承接会话；背景：${decision.context ?? '（无）'}`]
+            ? [`原下游会话 ${decision.targetChatId} 已关闭或不存在，本会话为新建承接会话；背景：${safeContext ?? '（无）'}`]
             : []),
           '',
           buildReturnCommandHint(decision.sessionId),
         ].join('\n')
-        const sent = await client.sendHandoff({
+        const sent = await client.sendHandoff(redactHandoffNotification({
           bot: botName,
           chat: targetChat,
-          subject: `${DECISION_MARKER} 拍板结果：${decision.ask.slice(0, 60)}`,
+          subject: `${DECISION_MARKER} 拍板结果：${safeAsk.slice(0, 60)}`,
           body,
           type: 'handoff',
-        })
-        if (!sent.ok) return { ok: false, error: `路由拍板结果失败：${sent.message}` }
+        }))
+        if (!sent.ok) {
+          const detail = containsSensitiveText(sent.message) ? '诊断信息已脱敏' : sent.message
+          return { ok: false, error: `路由拍板结果失败：${detail}` }
+        }
         const routedToChatId = targetChat === 'new' ? (await resolveNewChatId(client, sent)) || 'new' : targetChat
         const stamp = now()
         const next = stored.decisions.map((candidate) =>
@@ -8206,7 +9109,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             ? {
                 ...candidate,
                 status: 'resolved' as const,
-                answer: input.answer,
+                answer: safeAnswer,
                 routedToChatId,
                 updatedAt: stamp,
                 resolvedAt: stamp,
@@ -8214,14 +9117,154 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             : candidate,
         )
         stored = { ...stored, decisions: trimDecisions(next, now()) }
-        await persist()
+        await persist(['decisions'])
         return {
           ok: true,
           decisionId: decision.decisionId,
           status: 'resolved',
-          answer: input.answer,
+          answer: safeAnswer,
           routedToChatId,
           messageId: sent.messageId ?? null,
+        }
+      })
+    },
+
+    async listDecisions(input: ListDecisionsInput): Promise<ToolResult> {
+      if (disposed) return { ok: false, error: 'disposed', message: '插件已停止，操作已取消' }
+      if (!storageReady || !loadPromiseResolved) {
+        const ready = await waitForStorageReady(
+          Math.min(storageWaitTimeoutMs, READ_STORAGE_WAIT_TIMEOUT_MS),
+        )
+        if (!ready.ok || !storageReady) {
+          return {
+            ok: false,
+            error: ready.ok ? 'storage_unavailable' : ready.error,
+            retryable: true,
+            message:
+              ready.ok || ready.error !== 'disposed'
+                ? '本地存储尚未就绪，请稍后重试'
+                : '插件已停止，操作已取消',
+          }
+        }
+      }
+      if (!(await isValidOrchestratorSession(input.sessionId))) {
+        return { ok: false, error: 'sessionId 不属于有效的编排会话' }
+      }
+      const wanted = normalizeSessionId(input.sessionId) ?? input.sessionId.toLowerCase()
+      const decisions = stored.decisions
+        .filter(
+          (decision) =>
+            decision.status === 'open' &&
+            (normalizeSessionId(decision.sessionId) ?? decision.sessionId.toLowerCase()) === wanted,
+        )
+        .map((decision) => ({
+          decisionId: decision.decisionId,
+          ask: decision.ask,
+          options: decision.options.map((option) => ({ ...option })),
+          ...(decision.recommended !== undefined ? { recommended: decision.recommended } : {}),
+          ...(decision.multi === true ? { multi: true } : {}),
+          ...(decision.context ? { context: decision.context.slice(0, 400) } : {}),
+          sourceBot: decision.targetBot,
+          sourceChatId: decision.targetChatId,
+          createdAt: decision.createdAt,
+        }))
+      return { ok: true, sessionId: input.sessionId, decisions }
+    },
+
+    async dismissDecision(input: DismissDecisionInput): Promise<ToolResult> {
+      return runMcpWrite(async () => {
+        const decision = stored.decisions.find((candidate) => candidate.decisionId === input.decisionId)
+        if (!decision) return { ok: false, error: '找不到该 decisionId' }
+        if (input.sessionId) {
+          const provided = normalizeSessionId(input.sessionId) ?? input.sessionId.toLowerCase()
+          const owner = normalizeSessionId(decision.sessionId) ?? decision.sessionId.toLowerCase()
+          if (provided !== owner) {
+            return { ok: false, error: 'sessionId 与该决策归属不一致，已拒绝作废' }
+          }
+          if (!(await isValidOrchestratorSession(input.sessionId))) {
+            return { ok: false, error: 'sessionId 不属于有效的编排会话' }
+          }
+        }
+        if (decision.status === 'dismissed') {
+          return {
+            ok: true,
+            decisionId: decision.decisionId,
+            status: 'dismissed',
+            alreadyDismissed: true,
+            idempotent: true,
+            notified: decision.dismissNotified === true,
+            dismissReason: decision.dismissReason ?? null,
+          }
+        }
+        if (decision.status === 'resolved') {
+          return { ok: false, error: '该决策已拍板（resolved），不可作废' }
+        }
+        const safeReason = sanitizeDismissReasonText(input.reason) || '已被 owner 新消息替代'
+        const notifyDownstream = input.notifyDownstream !== false
+        let messageId: string | null = null
+        if (notifyDownstream) {
+          const client = getCli()
+          const bot = await resolveBotWithLive(decision.targetBot)
+          const botName = bot?.name ?? decision.targetBot
+          const botId = bot?.id ?? decision.targetBot
+          const queried = await queryBotChats(client, botId)
+          if (!queried.ok) {
+            return { ok: false, error: '查询下游会话失败，已保留待确认状态' }
+          }
+          const chats = queried.chats
+          const wanted = normalizeSessionId(decision.targetChatId) ?? decision.targetChatId.toLowerCase()
+          const live = chats.find(
+            (chat) => (normalizeSessionId(chat.id) ?? chat.id.toLowerCase()) === wanted,
+          )
+          const targetChat = live && live.closed !== true && live.home !== true ? live.id : 'new'
+          const safeAsk = redactSensitiveText(decision.ask)
+          const body = [
+            `${DECISION_MARKER} 决策已作废/由 owner 新消息替代`,
+            `decisionId：${decision.decisionId}`,
+            `问题：${safeAsk}`,
+            `原因：${safeReason}`,
+            '',
+            '该待确认决策已作废，无需再等待 owner 拍板；请按 owner 最新消息/指示处理。',
+            ...(targetChat === 'new'
+              ? [`原下游会话 ${decision.targetChatId} 已关闭或不存在，本会话为新建通知会话。`]
+              : []),
+          ].join('\n')
+          const sent = await client.sendHandoff(redactHandoffNotification({
+            bot: botName,
+            chat: targetChat,
+            subject: `${DECISION_MARKER} 决策已作废：${redactSensitiveText(decision.ask).slice(0, 60)}`,
+            body,
+            type: 'handoff',
+          }))
+          if (!sent.ok) {
+            const detail = containsSensitiveText(sent.message) ? '诊断信息已脱敏' : sent.message
+            return { ok: false, error: `通知下游失败：${detail}` }
+          }
+          messageId = sent.messageId ?? null
+        }
+        const stamp = now()
+        const next = stored.decisions.map((candidate) =>
+          candidate.decisionId === decision.decisionId
+            ? {
+                ...candidate,
+                status: 'dismissed' as const,
+                dismissReason: safeReason,
+                dismissedAt: stamp,
+                dismissNotified: notifyDownstream,
+                updatedAt: stamp,
+              }
+            : candidate,
+        )
+        stored = { ...stored, decisions: trimDecisions(next, now()) }
+        await persist(['decisions'])
+        return {
+          ok: true,
+          decisionId: decision.decisionId,
+          status: 'dismissed',
+          dismissReason: safeReason,
+          notified: notifyDownstream,
+          dismissNotified: notifyDownstream,
+          ...(messageId !== null ? { messageId } : {}),
         }
       })
     },
@@ -8514,7 +9557,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         )
         if (!outcome) return { delivered: false, message: `自动关闭会话 ${action.chatId} 没有返回结果` }
         if (outcome.status === 'closed' || outcome.status === 'already-closed' || outcome.status === 'gone') {
-          if (markBindingsReleased({ chatIds: [action.chatId], mode: 'both' })) await persist()
+          if (markBindingsReleased({ chatIds: [action.chatId], mode: 'both' })) await persist(['bindings'])
           return { delivered: true, message: `已自动关闭孤儿下游会话 ${action.chatId}` }
         }
         const classified = classifyCloseRefusal(outcome.reason)
@@ -8548,8 +9591,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           return { delivered: false, message: '编排会话未关闭或未定位，未通知编排 Bot' }
         }
         const parsed = parseQuestionForDecision(action.question, action.itemTitle)
-        const optionKey = (options: readonly DecisionOption[]): string =>
-          options.map((option) => `${option.label}\u0000${option.detail ?? ''}`).join('\u0001')
+        const relayFingerprint = decisionRequestFingerprint(parsed)
         const normalizedSession = normalizeSessionId(sessionId) ?? sessionId.toLowerCase()
         const normalizedChat = normalizeSessionId(chatId) ?? chatId.toLowerCase()
         let decision = stored.decisions.find(
@@ -8557,8 +9599,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             candidate.status === 'open' &&
             (normalizeSessionId(candidate.sessionId) ?? candidate.sessionId.toLowerCase()) === normalizedSession &&
             (normalizeSessionId(candidate.targetChatId) ?? candidate.targetChatId.toLowerCase()) === normalizedChat &&
-            candidate.ask === parsed.ask &&
-            optionKey(candidate.options) === optionKey(parsed.options),
+            storedDecisionFingerprint(candidate) === relayFingerprint,
         )
         if (!decision) {
           const stamp = now()
@@ -8573,19 +9614,20 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             ...(parsed.multi ? { multi: true } : {}),
             ...(parsed.context ? { context: parsed.context } : {}),
             status: 'open',
+            requestFingerprint: relayFingerprint,
             createdAt: stamp,
             updatedAt: stamp,
           }
-          const sent = await client.sendHandoff({
+          const sent = await client.sendHandoff(redactHandoffNotification({
             bot: orchestrator.botName,
             chat: sessionId,
             subject: buildDecisionHandoffSubject(decision),
             body: buildDecisionHandoffBody(decision),
             type: 'handoff',
-          })
+          }))
           if (!sent.ok) return { delivered: false, message: `通知编排 Bot 失败：${sent.message}` }
           stored = { ...stored, decisions: trimDecisions([...stored.decisions, decision], now()) }
-          await persist()
+          await persist(['decisions'])
         }
         const itemNumber = action.itemNumber
         const correction =
@@ -8622,7 +9664,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const exists = stored.bindings.some((binding) => matchesTarget(binding.targetChatId))
         if (exists) {
           const changed = markBindingsReleased({ chatIds: [action.targetChatId], mode: 'both' })
-          if (changed) await persist()
+          if (changed) await persist(['bindings'])
         } else if (action.sessionId) {
           const session = normalizeSessionId(action.sessionId) ?? action.sessionId.trim()
           stored = {
@@ -8638,7 +9680,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               },
             ]),
           }
-          await persist()
+          await persist(['bindings'])
         }
         return { delivered: true, message: `已静默解除指向已关闭会话 ${action.targetChatId} 的失效绑定` }
       }
@@ -8678,6 +9720,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   ): Promise<{ ok: boolean; message: string; watchdog: WatchdogView }> => {
     if (disposed) {
       return { ok: false, message: '插件已停止，巡检不再执行', watchdog: watchdogNowView() }
+    }
+    if (!storageReady) {
+      return { ok: false, message: '本地存储尚未就绪，巡检暂不执行', watchdog: watchdogNowView() }
     }
     if (!settings.watchdogEnabled) {
       return { ok: false, message: '健康巡检已关闭，请先在配置里启用', watchdog: watchdogNowView() }
@@ -9025,7 +10070,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       // Compare against what storage actually holds (including any in-memory prune from a prior
       // regular poll): a quiet cycle writes nothing, while a real/pruned delta lands exactly once.
       if (JSON.stringify(stored.watchdog) !== lastPersistedWatchdogJson) {
-        await persist()
+        await persist(['watchdog'])
       }
       await publishWatchdog(snapshot)
       // A delegation opened a real orchestration chat: rebuild in the background so its card reaches
@@ -9079,9 +10124,43 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   // --- registrations -----------------------------------------------------------------------
 
+  const READ_ONLY_HANDLERS = new Set([
+    'taskflow.getSnapshot',
+    'taskflow.heartbeat',
+    'taskflow.getAvatar',
+    'taskflow.getNeedsYouContext',
+    'taskflow.getWorkerRoutes',
+    'taskflow.listRouteAgents',
+    'taskflow.listRouteModels',
+    'taskflow.previewWorkerRoutes',
+    'taskflow.selectChat',
+    'taskflow.inspectCleanup',
+    'taskflow.openBoard',
+    'taskflow.openNode',
+    'taskflow.focusNode',
+    'taskflow.listAgentClis',
+  ])
   const requestHandlers = new Map<string, (input: unknown, context: unknown) => unknown>()
   const handle = (name: string, handler: (input: never, context: never) => unknown): void => {
-    const wrapped = (input: unknown, context: unknown): unknown => handler(input as never, context as never)
+    const wrapped = async (input: unknown, context: unknown): Promise<unknown> => {
+      if (disposed) return { ok: false, error: 'disposed', message: '插件已停止，操作已取消' }
+      if (!READ_ONLY_HANDLERS.has(name)) {
+        const ready = await waitForStorageReady(storageWaitTimeoutMs)
+        if (!ready.ok) {
+          return {
+            ok: false,
+            error: ready.error,
+            ...(ready.error === 'storage_unavailable' ? { retryable: true } : {}),
+            message:
+              ready.error === 'disposed'
+                ? '插件已停止，操作已取消'
+                : '本地存储尚未就绪，请稍后重试',
+          }
+        }
+        if (disposed) return { ok: false, error: 'disposed', message: '插件已停止，操作已取消' }
+      }
+      return handler(input as never, context as never)
+    }
     requestHandlers.set(name, wrapped)
     disposables.push(orca.panels.handle(name as never, wrapped as never))
   }
@@ -9208,6 +10287,134 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return { snapshot, info }
   }
 
+  /**
+   * Restricted read-only chat lookup used while storage is unavailable: asks the CLI directly for
+   * chat ownership/closed state without starting a full scan, mutating caches or writing storage.
+   */
+  const resolveMobileChatReadOnly = async (
+    chatId: string,
+    deadline: number,
+  ): Promise<{ info: MobileChatInfo; isOrchestrator: boolean }> => {
+    const raw = (chatId ?? '').trim()
+    const wanted = normalizeSessionId(raw) ?? raw.toLowerCase()
+    if (!wanted) throw new MobileHttpError(404, 'chat_not_found', '找不到该会话')
+    const client = getCli()
+    const unavailable = (): MobileHttpError =>
+      new MobileHttpError(503, 'storage_unavailable', '本地存储尚未就绪，请稍后重试')
+    const disposedError = (): MobileHttpError =>
+      new MobileHttpError(503, 'disposed', '插件已停止，操作已取消')
+    const assertActive = (): void => {
+      if (disposed) throw disposedError()
+      if (now() >= deadline) throw unavailable()
+    }
+    const withinDeadline = async <T>(promise: Promise<T>): Promise<T> => {
+      assertActive()
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(unavailable()), Math.max(1, deadline - now()))
+        ;(timer as { unref?: () => void }).unref?.()
+      })
+      try {
+        const value = await Promise.race([promise, timeout])
+        assertActive()
+        return value
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
+    }
+    let bots: RawBot[]
+    try {
+      if (typeof client.botListChecked === 'function') {
+        const checked = await withinDeadline(client.botListChecked())
+        if (!checked || checked.ok !== true || !Array.isArray(checked.bots)) throw unavailable()
+        bots = checked.bots
+      } else {
+        bots = await withinDeadline(client.botList())
+      }
+    } catch (error) {
+      if (error instanceof MobileHttpError) throw error
+      throw unavailable()
+    }
+    assertActive()
+    if (!Array.isArray(bots)) throw unavailable()
+    const validBots = bots.every((bot) => {
+      if (!bot || typeof bot !== 'object' || Array.isArray(bot)) return false
+      const candidate = bot as unknown as { id?: unknown; name?: unknown }
+      return (
+        typeof candidate.id === 'string' &&
+        candidate.id.trim().length > 0 &&
+        typeof candidate.name === 'string'
+      )
+    })
+    if (!validBots) throw unavailable()
+    if (
+      bots.length === 0 &&
+      typeof client.lastError === 'function' &&
+      client.lastError() !== null
+    ) {
+      throw unavailable()
+    }
+    let orchestratorName = settings.orchestratorBot.trim()
+    if (orchestratorName.length === 0) {
+      let rawSettings: Record<string, unknown> = {}
+      try {
+        const fetched = orca.settings.get()
+        rawSettings = await withinDeadline(
+          Promise.resolve(fetched).catch(() => ({}) as Record<string, unknown>),
+        )
+      } catch (error) {
+        if (error instanceof MobileHttpError) throw error
+        throw unavailable()
+      }
+      const configured =
+        rawSettings && typeof rawSettings === 'object'
+          ? (rawSettings as { orchestratorBot?: unknown }).orchestratorBot
+          : undefined
+      if (typeof configured === 'string') orchestratorName = configured.trim()
+    }
+    assertActive()
+    const orchestrator = orchestratorName ? resolveBot(bots, orchestratorName) : null
+    let sawQueryFailure = false
+    for (const bot of bots.slice(0, MAX_BOTS)) {
+      assertActive()
+      let result: { ok: true; chats: RawChat[] } | { ok: false }
+      try {
+        result = await withinDeadline(queryBotChats(client, bot.id))
+      } catch (error) {
+        if (error instanceof MobileHttpError) throw error
+        sawQueryFailure = true
+        continue
+      }
+      if (!result.ok) {
+        sawQueryFailure = true
+        continue
+      }
+      assertActive()
+      const hit = result.chats.find((chat) => (normalizeSessionId(chat.id) ?? chat.id.toLowerCase()) === wanted)
+      if (!hit) continue
+      const botName = typeof bot.name === 'string' && bot.name.trim().length > 0 ? bot.name.trim() : bot.id
+      const isOrchestrator =
+        orchestrator !== null &&
+        (bot.id === orchestrator.id ||
+          (orchestratorName.length > 0 &&
+            (bot.id === orchestratorName ||
+              botName.toLowerCase() === orchestratorName.toLowerCase())))
+      return {
+        info: {
+          chatId: hit.id,
+          title: hit.title || hit.id,
+          botId: bot.id,
+          botName,
+          closed: hit.closed === true,
+        },
+        isOrchestrator,
+      }
+    }
+    assertActive()
+    if (sawQueryFailure || bots.length > MAX_BOTS) throw unavailable()
+    throw new MobileHttpError(404, 'chat_not_found', '找不到该会话')
+  }
+
   const mobileBotIdForChat = (info: MobileChatInfo): string | null => {
     if (info.botId) return info.botId
     const wanted = normalizeSessionId(info.chatId) ?? info.chatId.toLowerCase()
@@ -9258,7 +10465,26 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     ) {
       throw new MobileHttpError(400, 'reserved_marker', '消息不能包含 Task Flow 保留的拍板标记')
     }
-    const { info } = await requireMobileChat(input.chatId)
+    const coldStartLookup = !storageReady || !loadPromiseResolved
+    const sendDeadline = coldStartLookup ? now() + mobileReadOnlyDeadlineMs : Number.POSITIVE_INFINITY
+    const assertSendActive = (): void => {
+      if (disposed) throw new MobileHttpError(503, 'disposed', '插件已停止，操作已取消')
+      if (coldStartLookup && now() >= sendDeadline) {
+        throw new MobileHttpError(503, 'storage_unavailable', '本地存储尚未就绪，请稍后重试')
+      }
+    }
+    let info: MobileChatInfo
+    let unreadyOrchestrator = false
+    if (coldStartLookup) {
+      const resolved = await resolveMobileChatReadOnly(input.chatId, sendDeadline)
+      info = resolved.info
+      unreadyOrchestrator = resolved.isOrchestrator
+      assertSendActive()
+    } else {
+      const required = await requireMobileChat(input.chatId)
+      info = required.info
+      assertSendActive()
+    }
     if (info.closed) {
       throw new MobileHttpError(409, 'chat_closed', '该会话已关闭，仅支持查看历史')
     }
@@ -9285,7 +10511,88 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       if (typeof client.agentSend !== 'function') {
         throw new MobileHttpError(502, 'send_unavailable', '当前 Orca 版本不支持发送会话消息')
       }
-      const sent = await client.agentSend(info.chatId, input.text)
+      let outboundText = input.text
+      const orchestrator = orchestratorBotIdentity()
+      const isOrchestratorChat =
+        unreadyOrchestrator ||
+        lastOrchestratorChatIds.some(
+          (id) => (normalizeSessionId(id) ?? id.toLowerCase()) === normalizedChat,
+        ) ||
+        Boolean(
+          orchestrator &&
+            ((info.botId !== null && info.botId === orchestrator.id) ||
+              (lastChatsByBot[orchestrator.id] ?? []).some(
+                (chat) => (normalizeSessionId(chat.id) ?? chat.id.toLowerCase()) === normalizedChat,
+              )),
+        )
+      if (isOrchestratorChat) {
+        if (!storageReady || !loadPromiseResolved) {
+          const ready = await waitForStorageReady(
+            Math.min(storageWaitTimeoutMs, READ_STORAGE_WAIT_TIMEOUT_MS),
+          )
+          if (!ready.ok || !storageReady || !loadPromiseResolved) {
+            throw new MobileHttpError(
+              503,
+              ready.error === 'disposed' ? 'disposed' : 'storage_unavailable',
+              ready.error === 'disposed' ? '插件已停止，操作已取消' : '本地存储尚未就绪，请稍后重试',
+            )
+          }
+        }
+        assertSendActive()
+        const pending: OwnerMessagePendingItem[] = stored.decisions
+          .filter(
+            (decision) =>
+              decision.status === 'open' &&
+              (normalizeSessionId(decision.sessionId) ?? decision.sessionId.toLowerCase()) ===
+                normalizedChat,
+          )
+          .sort(
+            (left, right) =>
+              left.createdAt - right.createdAt || left.decisionId.localeCompare(right.decisionId),
+          )
+          .map((decision) => ({
+            kind: 'decision' as const,
+            decisionId: decision.decisionId,
+            ask: decision.ask,
+          }))
+        const botId = mobileBotIdForChat(info)
+        if (botId) {
+          try {
+            const read = await fetchItemsForChatVia(client, botId, info.chatId)
+            if (read.ok) {
+              const items = read.items
+                .filter(
+                  (item) =>
+                    (normalizeSessionId(item.chat?.id) ?? (item.chat?.id ?? '').toLowerCase()) ===
+                      normalizedChat && isNeedsYouStatus(item.status),
+                )
+                .sort(
+                  (left, right) =>
+                    Math.trunc(left.number ?? 0) - Math.trunc(right.number ?? 0) ||
+                    String(left.title ?? '').localeCompare(String(right.title ?? '')),
+                )
+              for (const item of items) {
+                const number = Math.trunc(Number(item.number ?? 0))
+                if (!Number.isFinite(number) || number <= 0) continue
+                pending.push({
+                  kind: 'item',
+                  itemNumber: number,
+                  title: String(item.title ?? '').trim() || `Item #${number}`,
+                  ...(typeof item.version === 'number' && Number.isFinite(item.version)
+                    ? { version: Math.trunc(item.version) }
+                    : {}),
+                })
+              }
+            }
+          } catch {
+            // Item query failure is fail-open for /send: decisions (if any) still ride along, else
+            // the owner message passes through untouched.
+          }
+        }
+        outboundText = appendOwnerMessageCheckBlock(input.text, pending)
+      }
+      assertSendActive()
+      const sent = await client.agentSend(info.chatId, outboundText)
       if (!sent.ok) {
         throw new MobileHttpError(502, 'send_failed', `发送消息失败：${sent.error ?? '未知错误'}`)
       }
@@ -11360,7 +12667,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         ...stored,
         cards: { ...stored.cards, [cardId]: { ...restState, cleanup: nextCleanup } },
       }
-      await persist()
+      await persist(['cards'])
       await refresh(false, { bypassGap: true })
       const after = cardState(cardId).cleanup
       const nextState = after?.state ?? cleanup.state
@@ -11583,7 +12890,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   const setTodos = async (todos: LocalTodo[]): Promise<void> => {
     stored = { ...stored, todos }
-    await persist()
+    await persist(['cards'])
   }
 
   handle('taskflow.createTodo', (async (input: {
@@ -11854,7 +13161,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         delete entry.ignoredUntil
         stored = { ...stored, watchdog: { ...stored.watchdog, [alertId]: entry } }
         lastWatchdogAlerts = applyWatchdogState(lastWatchdogAlerts, stored.watchdog, now())
-        await persist()
+        await persist(['watchdog'])
         await publishWatchdog(lastSnapshot)
         return {
           ok: true as const,
@@ -11872,7 +13179,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       delete entry.permanentlyIgnoredSignature
       stored = { ...stored, watchdog: { ...stored.watchdog, [alertId]: entry } }
       lastWatchdogAlerts = applyWatchdogState(lastWatchdogAlerts, stored.watchdog, now())
-      await persist()
+      await persist(['watchdog'])
       await publishWatchdog(lastSnapshot)
       return {
         ok: true as const,
@@ -11927,7 +13234,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       if (!hasScanResults) restoredCount = clearedCount
       stored = { ...stored, watchdog: next }
       lastWatchdogAlerts = applyWatchdogState(lastWatchdogAlerts, stored.watchdog, now())
-      await persist()
+      await persist(['watchdog'])
       await publishWatchdog(lastSnapshot)
       const message =
         restoredCount > 0
@@ -12002,7 +13309,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       if (newChatId) entry.delegatedChatId = newChatId
       stored = { ...stored, watchdog: { ...stored.watchdog, [alertId]: entry } }
       lastWatchdogAlerts = applyWatchdogState(lastWatchdogAlerts, stored.watchdog, now())
-      await persist()
+      await persist(['watchdog'])
       await publishWatchdog(lastSnapshot)
       // A non-blocking rebuild, so the task card this delegation just opened reaches「推进中」quickly.
       void refresh(false, { bypassGap: true })
@@ -12144,38 +13451,57 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }),
   )
 
-  void (async () => {
+  loadPromise = (async () => {
     await loadStored()
+    if (disposed) return
     await loadSettings()
+  })().finally(() => {
+    loadPromiseResolved = true
+    if (storageReady && !disposed) settleStorageReadyWaiters('ready')
+  })
+  void (async () => {
+    if (!(await awaitLoadReady())) return
     await reconcileMobileWeb()
+    if (disposed) return
     // Startup is「board active」for a short while (the first-install board is opening), so an early
     // agent event is never wrongly suppressed as a background heartbeat.
     lastBoardRequestAt = now()
     // The anchor document exists from the first start, and the one global board is opened exactly
     // once per install — after that a restart never steals focus again.
     await prepareBoardFile()
+    if (disposed) return
     if (deps.mcpPort !== undefined && deps.mcpPort !== null) {
       try {
         const handler = createMcpMessageHandler({ tools: mcpTools, log: (message) => orca.log(message) })
-        mcpServer = await startTaskFlowMcpHttpServer({
+        const server = await startTaskFlowMcpHttpServer({
           port: deps.mcpPort,
           handleMessage: handler,
           log: (message) => orca.log(message),
         })
+        if (disposed) {
+          void server.close()
+          return
+        }
+        mcpServer = server
       } catch (error) {
         orca.log(
           `task-flow: MCP 端点未启动（${error instanceof Error ? error.message : String(error)}），其余功能照常运行`,
         )
       }
     }
+    if (disposed) return
     await orca.host
       .call('statusBar.update', { id: STATUS_BAR_ID, text: 'Task Flow', tone: 'neutral' })
       .catch(() => {})
+    if (disposed) return
     await ensureFirstRunBoard()
+    if (disposed) return
     // Cover upgrades and restarts: if the board workspace already exists, sync its sidebar visibility
     // once (this never creates a project — it is a no-op when the board is not registered).
     void syncBoardProjectVisibility()
+    startupFinished = true
     await refresh()
+    if (disposed) return
     schedule(settings.refreshSeconds * 1000)
     scheduleWatchdog()
   })()
@@ -12185,18 +13511,25 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     get mcpUrl() {
       return mcpServer?.url ?? null
     },
-    dispose() {
+    async dispose(): Promise<void> {
       disposed = true
+      signalDisposed?.()
+      signalDisposed = null
+      settleStorageReadyWaiters('disposed')
       if (timer) clearTimeout(timer)
       if (debounceTimer) clearTimeout(debounceTimer)
       if (gapTimer) clearTimeout(gapTimer)
       if (watchdogTimer) clearTimeout(watchdogTimer)
       if (mobileReconcileTimer) clearTimeout(mobileReconcileTimer)
+      if (loadRetryTimer) clearTimeout(loadRetryTimer)
+      if (legacyResidualTimer) clearTimeout(legacyResidualTimer)
       timer = null
       debounceTimer = null
       gapTimer = null
       watchdogTimer = null
       mobileReconcileTimer = null
+      loadRetryTimer = null
+      legacyResidualTimer = null
       void mobileReconcileChain
         .catch(() => undefined)
         .finally(() => closeMobileServer())
@@ -12225,6 +13558,16 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       botFaceCache.clear()
       avatarDataCache.clear()
       agentCliManager.dispose()
+      const pendingWrite = persistChain.catch(() => undefined)
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined
+      const timeout = new Promise<void>((resolve) => {
+        timeoutHandle = setTimeout(resolve, DISPOSE_PERSIST_TIMEOUT_MS)
+      })
+      try {
+        await Promise.race([pendingWrite, timeout])
+      } finally {
+        if (timeoutHandle) clearTimeout(timeoutHandle)
+      }
     },
   }
 }

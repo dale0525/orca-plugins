@@ -570,12 +570,17 @@ export type StoredDecision = {
    * `agentRead`，见 {@link NeedsYouContextResponse.explanation}，不在此持久化展开。
    */
   context?: string
-  status: 'open' | 'resolved'
+  status: 'open' | 'resolved' | 'dismissed'
+  /** Stable sha256 of the original normalized request fields; distinguishes redacted-equal requests. */
+  requestFingerprint?: string
   answer?: string
   routedToChatId?: string
   createdAt: number
   updatedAt: number
   resolvedAt?: number
+  dismissedAt?: number
+  dismissReason?: string
+  dismissNotified?: boolean
 }
 
 /** The persisted cleanup/archive state of one card. */
@@ -1775,8 +1780,12 @@ export type MobileStoredDecision = {
   options: MobileDecisionOption[]
   multi: boolean
   context?: string
-  status: 'open' | 'resolved'
+  status: 'open' | 'resolved' | 'dismissed'
   answer?: string
+  /** Dismissal audit fields (present only while `status === 'dismissed'`). */
+  dismissedAt?: number
+  dismissReason?: string
+  dismissNotified?: boolean
 }
 
 /** The message marker that starts every deterministic owner-answer submission from the mobile board. */
@@ -1784,7 +1793,7 @@ export const OWNER_ANSWER_MARKER = '[task-flow:owner-answer]'
 /** The idempotency marker of the protocol block appended to owner-answer messages. */
 export const OWNER_ANSWER_PROTOCOL_MARKER = '[task-flow:owner-answer-protocol:v1]'
 /** The plugin release version used for static asset version substitution. */
-export const TASK_FLOW_VERSION = '0.14.0'
+export const TASK_FLOW_VERSION = '0.15.0'
 
 export const PROTOCOL_MARKER = '[task-flow-protocol:v1]'
 export const CLEANUP_MARKER = '[task-flow:cleanup]'

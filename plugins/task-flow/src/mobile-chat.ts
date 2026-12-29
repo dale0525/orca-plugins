@@ -1,5 +1,6 @@
 // Pure chat/decision normalization for the mobile web board: `orca agent read` entries become the
 // compact MobileChatEntry list, and owner answers become one deterministic protocol message.
+import { containsSensitiveText, redactSensitiveText } from './orca-cli.ts'
 import {
   OWNER_ANSWER_MARKER,
   OWNER_ANSWER_PROTOCOL_MARKER,
@@ -492,20 +493,87 @@ export function normalizeDecisionItem(raw: RawItem): MobileDecisionItem {
 /** Normalize one stored decision for the mobile decision panel (only open rows are sent). */
 export function normalizeStoredDecision(decision: StoredDecision): MobileStoredDecision {
   const recommended = typeof decision.recommended === 'string' ? decision.recommended.trim() : ''
-  const options: MobileDecisionOption[] = (decision.options ?? []).map((option) => ({
-    label: option.label,
-    ...(option.detail && option.detail.trim().length > 0 ? { detail: option.detail.trim() } : {}),
-    ...(recommended.length > 0 && option.label === recommended ? { recommended: true } : {}),
-  }))
-  const context = typeof decision.context === 'string' ? decision.context.trim() : ''
-  const answer = typeof decision.answer === 'string' ? decision.answer.trim() : ''
+  const options: MobileDecisionOption[] = (decision.options ?? []).map((option) => {
+    const detail = option.detail?.trim() ?? ''
+    return {
+      label: redactSensitiveText(option.label),
+      ...(detail.length > 0 ? { detail: redactSensitiveText(detail) } : {}),
+      ...(recommended.length > 0 && option.label === recommended ? { recommended: true } : {}),
+    }
+  })
+  const context =
+    typeof decision.context === 'string' ? redactSensitiveText(decision.context.trim()) : ''
+  const answer =
+    typeof decision.answer === 'string' ? redactSensitiveText(decision.answer.trim()) : ''
+  const ask = redactSensitiveText(decision.ask)
+  const status =
+    decision.status === 'resolved' ? 'resolved' : decision.status === 'dismissed' ? 'dismissed' : 'open'
+  const rawReason =
+    status === 'dismissed' && typeof decision.dismissReason === 'string'
+      ? decision.dismissReason.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 500)
+      : ''
+  const dismissReason = rawReason
+    ? containsSensitiveText(rawReason)
+      ? '原因含敏感信息，已脱敏'
+      : rawReason
+    : ''
+  const dismissedAt =
+    status === 'dismissed' &&
+    typeof decision.dismissedAt === 'number' &&
+    Number.isFinite(decision.dismissedAt)
+      ? decision.dismissedAt
+      : undefined
   return {
     decisionId: decision.decisionId,
-    ask: decision.ask,
+    ask,
     options,
     multi: decision.multi === true,
     ...(context.length > 0 ? { context } : {}),
-    status: decision.status === 'resolved' ? 'resolved' : 'open',
+    status,
     ...(answer.length > 0 ? { answer } : {}),
+    ...(status === 'dismissed'
+      ? {
+          ...(dismissedAt !== undefined ? { dismissedAt } : {}),
+          ...(dismissReason ? { dismissReason } : {}),
+          ...(typeof decision.dismissNotified === 'boolean'
+            ? { dismissNotified: decision.dismissNotified }
+            : {}),
+        }
+      : {}),
   }
+}
+
+
+/** One unresolved item listed in the owner-message checklist appended by the mobile `/send` path. */
+export type OwnerMessagePendingItem =
+  | { kind: 'decision'; decisionId: string; ask: string }
+  | { kind: 'item'; itemNumber: number; title: string; version?: number }
+
+/** Marker of the deterministic checklist appended to an owner message sent to an orchestrator chat. */
+export const OWNER_MESSAGE_CHECK_MARKER = '[task-flow:owner-message-check]'
+
+/** Build the concise deterministic checklist for pending decisions / needs-you Items. */
+export function buildOwnerMessageCheckBlock(items: readonly OwnerMessagePendingItem[]): string {
+  const lines = [
+    OWNER_MESSAGE_CHECK_MARKER,
+    '本会话仍有以下未决事项，请对照本次 owner 消息逐项核对：',
+    ...items.map((item) => {
+      if (item.kind === 'decision') {
+        return `- decisionId: ${escapeSingleLine(item.decisionId)}｜待确认：${escapeSingleLine(item.ask.slice(0, 140))}`
+      }
+      const version = item.version !== undefined ? `（v${item.version}）` : ''
+      return `- Item #${item.itemNumber}${version}｜待确认：${escapeSingleLine(item.title.slice(0, 140))}`
+    }),
+    '仅关闭/推进/作废已被本消息回答或替代的项，多条并存时严禁误关未提及项。',
+  ]
+  return lines.join('\n')
+}
+
+/** Append the checklist block only when there is at least one pending item; otherwise zero-touch. */
+export function appendOwnerMessageCheckBlock(
+  text: string,
+  items: readonly OwnerMessagePendingItem[],
+): string {
+  if (items.length === 0) return text
+  return `${text}\n\n${buildOwnerMessageCheckBlock(items)}`
 }

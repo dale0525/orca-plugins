@@ -10,6 +10,7 @@ import {
   isCleanupLooking,
   loadMoreLabel,
   paginateDoneCards,
+  renderBoardNote,
   safeCleanupMessage,
   sanitizeCleanupReasonText,
   shouldLoadMoreOnScroll,
@@ -127,4 +128,51 @@ test('retryable and looking helpers understand both legacy issues and structured
   assert.equal(hasRetryableCleanup({ cleanupProgress: { total: 1, closed: 0, pending: 1, items: [{ chatId: 'c', state: 'looking', retryable: true }] } }), true)
   assert.equal(hasRetryableCleanup({ cleanupProgress: { total: 1, closed: 0, pending: 1, items: [{ chatId: 'c', state: 'blocked' }] } }), false)
   assert.equal(isCleanupLooking({ cleanupProgress: { total: 1, closed: 0, pending: 1, items: [{ chatId: 'c', state: 'looking' }] } }), true)
+})
+
+
+test('#70 board-note renders filter, persistence warning and degradation hints together and clears on recovery', () => {
+  const persist =
+    '部分状态暂未写入本地存储（已保留内存状态，正在自动重试）：decisions 分片保存未完成（quota） <tag attr="x"> & \'single\''
+  const degrade = '当前 Orca 版本不支持自动关闭会话，已回退为手动收尾提示 <def> "D"'
+  const cards = [{ cardId: 'a', title: '卡片 A' }]
+  const noneMatch = () => false
+  const allHints = renderBoardNote(cards, [persist, degrade], true, noneMatch)
+  assert.equal(allHints.hidden, false)
+  assert.equal(allHints.warningTone, true)
+  assert.match(allHints.html, /当前筛选无命中/)
+  assert.match(allHints.html, /清空筛选/)
+  assert.match(allHints.html, /本地存储/)
+  assert.match(allHints.html, /不支持自动关闭会话/)
+  assert.ok(
+    allHints.html.indexOf('本地存储') < allHints.html.indexOf('不支持自动关闭会话'),
+    'concurrent hints are all present, never masking each other',
+  )
+  assert.equal(allHints.html.includes('<tag'), false, 'persistence text is HTML-escaped in body/title')
+  assert.equal(allHints.html.includes('<def>'), false, 'degradation text is HTML-escaped in body/title')
+  assert.match(
+    allHints.html,
+    /&lt;tag attr=&quot;x&quot;&gt; &amp; &#39;single&#39;/,
+  )
+  assert.match(allHints.html, /&lt;def&gt; &quot;D&quot;/)
+
+  const degradationOnly = renderBoardNote([], [degrade], false, noneMatch)
+  assert.equal(degradationOnly.hidden, false)
+  assert.equal(degradationOnly.warningTone, false)
+  assert.match(degradationOnly.html, /不支持自动关闭会话/)
+  assert.equal(degradationOnly.html.includes('本地存储'), false)
+
+  const matchedById = renderBoardNote(cards, [], true, (card) => card.cardId === 'a')
+  assert.equal(matchedById.hidden, true, 'a real cardId filter match shows no empty hint')
+  const recovered = renderBoardNote(cards, [degrade], true, noneMatch)
+  assert.equal(recovered.hidden, false)
+  assert.equal(recovered.warningTone, false)
+  assert.match(recovered.html, /不支持自动关闭会话/)
+  assert.match(recovered.html, /清空筛选/)
+  assert.equal(recovered.html.includes('本地存储'), false)
+
+  const cleared = renderBoardNote(cards, [], false, noneMatch)
+  assert.equal(cleared.hidden, true, 'recovery clears the banner')
+  assert.equal(cleared.warningTone, false)
+  assert.equal(cleared.html, '')
 })

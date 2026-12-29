@@ -7,13 +7,16 @@ import { test } from 'node:test'
 import {
   chatIdOf,
   ConcurrencyLimiter,
+  containsSensitiveText,
   createOrcaCli,
+  redactSensitiveText,
   CLOSE_CHATS_BATCH_SIZE,
   DEFAULT_MAX_CONCURRENT_CLI,
   describeCliFailure,
   describeCloseChatsFailure,
   escapeCmdArgument,
   escapeCmdCommand,
+  hasAmbiguousUnquotedPathBoundary,
   hasCommandControlChars,
   messageIdOf,
   parseBindingTable,
@@ -2730,4 +2733,199 @@ test('worker abandon is `orchestration worker-abandon --dispatch <id> --json` an
 
   const { execFile: failExec } = fakeExec(() => fail('fence refused'))
   assert.equal(await createOrcaCli({ execFile: failExec }).abandonWorker('ctx_x'), false)
+})
+
+
+test('#70 sensitive helper redacts = fields, Chinese punctuation, paths and plain tokens while keeping prose', () => {
+  assert.equal(containsSensitiveText('普通中文说明，没有凭据'), false)
+  assert.equal(containsSensitiveText('token=PLAIN_SECRET'), true)
+  assert.equal(containsSensitiveText('密码：PUNCT_SECRET'), true)
+  assert.equal(containsSensitiveText('路径为/Users/alice/private'), true)
+  assert.equal(containsSensitiveText(['ghp', 'synthetic123456'].join('_')), true)
+  assert.equal(containsSensitiveText('Bearer ' + 'syntheticToken'), true)
+  assert.equal(containsSensitiveText('决策已作废/由 owner 新消息替代'), false, 'prose slash is not a path')
+
+  const redacted = redactSensitiveText(
+    '说明：token=PLAIN_SECRET，密码：PUNCT_SECRET，路径：/Users/alice/private，Token：X',
+  )
+  assert.equal(redacted.includes('PLAIN_SECRET'), false)
+  assert.equal(redacted.includes('PUNCT_SECRET'), false)
+  assert.equal(redacted.includes('/Users/alice/private'), false)
+  assert.equal(redacted.includes('Token：X'), false)
+  assert.match(redacted, /说明：token=\[已脱敏\]，密码：\[已脱敏\]，路径：\[已脱敏\]/)
+  assert.equal(redactSensitiveText('决策已作废/由 owner 新消息替代'), '决策已作废/由 owner 新消息替代')
+
+  // R2 C: quoted/JSON fields, complete auth headers and global JWT replacement never leave a value.
+  const quoted = ['syn', 'thetic', 'SecretValue123'].join('')
+  const jwtA = ['eyJ', 'syntheticHeaderA'].join('') + '.' + ['syntheticPayloadA', '123'].join('') + '.' + ['syntheticSigA', '123'].join('')
+  const jwtB = ['eyJ', 'syntheticHeaderB'].join('') + '.' + ['syntheticPayloadB', '123'].join('') + '.' + ['syntheticSigB', '123'].join('')
+  const quotedText = `token="${quoted}" and token='${quoted}'`
+  const quotedOut = redactSensitiveText(quotedText)
+  assert.equal(quotedOut.includes(quoted), false)
+  assert.equal(containsSensitiveText(quotedText), true)
+  const jsonText = JSON.stringify({ token: quoted, api_key: quoted, password: quoted, secret: quoted })
+  const jsonOut = redactSensitiveText(jsonText)
+  assert.equal(jsonOut.includes(quoted), false)
+  assert.equal(containsSensitiveText(jsonText), true)
+  assert.match(jsonOut, /"token":"\[已脱敏\]"/)
+  const authText = `Authorization: Bearer ${quoted}`
+  const authOut = redactSensitiveText(authText)
+  assert.equal(authOut.includes(quoted), false)
+  assert.equal(authOut.toLowerCase().includes('bearer'), false)
+  assert.equal(containsSensitiveText(authText), true)
+  const proxyAuth = `proxy-authorization: basic ${quoted}`
+  assert.equal(redactSensitiveText(proxyAuth).includes(quoted), false)
+  const jwtOut = redactSensitiveText(`first ${jwtA} second ${jwtB}`)
+  assert.equal(jwtOut.includes(jwtA), false)
+  assert.equal(jwtOut.includes(jwtB), false)
+  assert.equal(containsSensitiveText(`first ${jwtA} second ${jwtB}`), true)
+  assert.equal((jwtOut.match(/\[凭据已脱敏\]/g) ?? []).length, 2)
+
+  // R2 D: Chinese slash enumerations are prose, while explicit paths after Chinese punctuation stay redacted.
+  const prose = '按开发/测试/上线顺序执行，不得跳过测试。'
+  assert.equal(containsSensitiveText(prose), false)
+  assert.equal(redactSensitiveText(prose), prose)
+  const pathSentence = '路径：/tmp/example.db 文件=/Users/foo/bar.json 及 按开发/测试/上线顺序执行。'
+  const pathOut = redactSensitiveText(pathSentence)
+  assert.equal(pathOut.includes('/tmp/example.db'), false)
+  assert.equal(pathOut.includes('/Users/foo/bar.json'), false)
+  assert.match(pathOut, /路径：\[已脱敏\]/)
+  assert.match(pathOut, /文件=\[路径已脱敏\]/)
+  assert.match(pathOut, /按开发\/测试\/上线顺序执行。/)
+})
+
+test('R3 P1-2/P2-6 Chinese-adjacent credentials, quoted auth, full Unicode paths and idempotent redaction', () => {
+  const tokenSecret = 'SYN_TOKEN_CASE'
+  const passSecret = 'SYN_PASS_CASE'
+  const authSecret = 'SYN_AUTH_CASE'
+  const prose = '按开发/测试/上线顺序执行，不得跳过测试。'
+  const input = `请用token="${tokenSecret}" 配置password='${passSecret}' Authorization: Bearer "${authSecret}" 文件=/tmp/配置.json 路径为/Users/foo/项目/配置.json ${prose}`
+  assert.equal(containsSensitiveText(input), true)
+  const once = redactSensitiveText(input)
+  for (const secret of [tokenSecret, passSecret, authSecret]) {
+    assert.equal(once.includes(secret), false, `raw value ${secret} must be gone`)
+  }
+  assert.equal(once.includes('配置.json'), false, 'full Unicode filename must be consumed')
+  assert.equal(once.includes('/tmp/配置'), false)
+  assert.equal(once.includes('/Users/foo'), false)
+  assert.equal(once.includes('"SYN_AUTH_CASE"'), false)
+  assert.match(once, /请用token=\[已脱敏\]/)
+  assert.match(once, /配置password=\[已脱敏\]/)
+  assert.match(once, /Authorization: \[已脱敏\]/)
+  assert.match(once, /文件=\[路径已脱敏\]/)
+  assert.match(once, /路径为\[路径已脱敏\]/)
+  assert.ok(once.includes(prose), 'Chinese slash enumeration stays intact')
+  const twice = redactSensitiveText(once)
+  const thrice = redactSensitiveText(twice)
+  assert.equal(twice, once, 'second redaction is identical (no extra right bracket)')
+  assert.equal(thrice, once, 'third redaction is identical')
+  assert.equal(containsSensitiveText(once), false)
+  assert.equal(containsSensitiveText(twice), false)
+
+  const samples = [
+    `Authorization: Bearer ${tokenSecret}`,
+    `Authorization: Bearer "${tokenSecret}"`,
+    `Authorization: Bearer '${tokenSecret}'`,
+    `proxy-authorization: Basic "${tokenSecret}"`,
+    `token=${tokenSecret}`,
+    `token="${tokenSecret}"`,
+    `请用token='${tokenSecret}'`,
+    JSON.stringify({ token: tokenSecret, password: passSecret }),
+    `文件=/tmp/配置.json ${prose}`,
+    `路径：/Users/foo/项目/配置.json ${prose}`,
+    'Bearer syntheticTokenValue',
+  ]
+  for (const sample of samples) {
+    const redacted = redactSensitiveText(sample)
+    assert.equal(redactSensitiveText(redacted), redacted, `redaction idempotent for ${sample}`)
+    assert.equal(redactSensitiveText(redactSensitiveText(redacted)), redacted)
+    assert.equal(redacted.includes(']]'), false, `no accumulated brackets for ${sample}`)
+  }
+})
+
+test('R4 B/C paired quotes and curly quotes redact whole paths idempotently and ambiguous boundaries are detected', () => {
+  assert.equal(hasAmbiguousUnquotedPathBoundary('同意清理，但文件 /tmp/a.db不要删除。'), true)
+  assert.equal(hasAmbiguousUnquotedPathBoundary('同意清理，但文件 "/tmp/a.db" 不要删除。'), false)
+  assert.equal(hasAmbiguousUnquotedPathBoundary('同意清理，但文件 /tmp/a.db 不要删除。'), false)
+  assert.equal(hasAmbiguousUnquotedPathBoundary('同意清理，文件=/tmp/配置.json。'), false)
+  const cases: [string, string][] = [
+    ['访问“/tmp/配置.json”', '访问“[路径已脱敏]”'],
+    ['访问‘/tmp/配置.json’', '访问‘[路径已脱敏]’'],
+    ['文件="/tmp/项目 甲/配置.json"', '文件="[路径已脱敏]"'],
+    ["文件='/tmp/项目 甲/配置.json'", "文件='[路径已脱敏]'"],
+    ['同意清理，但文件 "/tmp/a.db" 不要删除。', '同意清理，但文件 "[路径已脱敏]" 不要删除。'],
+    ['文件=/tmp/配置.json', '文件=[路径已脱敏]'],
+  ]
+  for (const [input, expected] of cases) {
+    assert.equal(containsSensitiveText(input), true, `sensitive: ${input}`)
+    const once = redactSensitiveText(input)
+    assert.equal(once, expected)
+    assert.equal(once.includes('配置.json'), false)
+    assert.equal(once.includes('甲/配置.json'), false)
+    assert.equal(once.includes('/tmp/a.db'), false)
+    const twice = redactSensitiveText(once)
+    const thrice = redactSensitiveText(twice)
+    assert.equal(twice, once, `idempotent second pass: ${input}`)
+    assert.equal(thrice, once, `idempotent third pass: ${input}`)
+    assert.equal(containsSensitiveText(once), false, `redacted text not sensitive: ${once}`)
+  }
+  assert.equal(redactSensitiveText(redactSensitiveText(redactSensitiveText('访问“/tmp/配置.json”'))), '访问“[路径已脱敏]”')
+})
+
+test('R4 E botListChecked validates strict bots array rows', async () => {
+  const valid = createOrcaCli({
+    execFile: fakeExec(() =>
+      ok(JSON.stringify({ ok: true, result: { bots: [{ id: 'bot-orch', name: 'Orch' }] } })),
+    ).execFile,
+    orcaCli: '/opt/orca',
+  })
+  const validResult = await valid.botListChecked?.()
+  assert.equal(validResult?.ok, true)
+  assert.deepEqual(validResult?.ok ? validResult.bots.map((bot) => bot.id) : [], ['bot-orch'])
+  const empty = createOrcaCli({
+    execFile: fakeExec(() => ok(JSON.stringify({ ok: true, result: { bots: [] } }))).execFile,
+    orcaCli: '/opt/orca',
+  })
+  assert.equal((await empty.botListChecked?.())?.ok, true)
+  for (const malformed of (
+    [
+      {},
+      { bots: null },
+      { bots: [null] },
+      { bots: [{ id: 'orch' }] },
+      { bots: [{ id: '   ', name: 'Orch' }] },
+      { bots: [{ id: 'orch', name: 123 }] },
+    ] as unknown[]
+  )) {
+    const cli = createOrcaCli({
+      execFile: fakeExec(() => ok(JSON.stringify({ ok: true, result: malformed }))).execFile,
+      orcaCli: '/opt/orca',
+    })
+    const result = await cli.botListChecked?.()
+    assert.equal(result?.ok, false, `malformed bot list ${JSON.stringify(malformed)} must fail closed`)
+  }
+})
+
+test('#70 botChatsChecked distinguishes a failed query from a genuinely empty chat list', async () => {
+  const failed = createOrcaCli({
+    execFile: fakeExec(() => fail('boom')).execFile,
+    orcaCli: '/opt/orca',
+  })
+  const empty = createOrcaCli({
+    execFile: fakeExec(() => ok(JSON.stringify({ ok: true, result: { chats: [] } }))).execFile,
+    orcaCli: '/opt/orca',
+  })
+  assert.equal((await failed.botChatsChecked?.('b1'))?.ok, false)
+  const emptyResult = await empty.botChatsChecked?.('b1')
+  assert.equal(emptyResult?.ok, true)
+  assert.deepEqual(emptyResult?.ok ? emptyResult.chats : null, [])
+  for (const malformed of [[null], [{}], [{ id: '   ' }], [{ id: 123 }]]) {
+    const cli = createOrcaCli({
+      execFile: fakeExec(() => ok(JSON.stringify({ ok: true, result: { chats: malformed } }))).execFile,
+      orcaCli: '/opt/orca',
+    })
+    const checked = await cli.botChatsChecked?.('b1')
+    assert.equal(checked?.ok, false, `malformed chats ${JSON.stringify(malformed)} must be query_failed`)
+    assert.deepEqual(await cli.botChats('b1'), [])
+  }
 })

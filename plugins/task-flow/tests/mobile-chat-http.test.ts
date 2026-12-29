@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { mockHost, mountWorker, type TestWorker } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { createWorkerRuntime, parseImageAvatarDataUrl, parseWorkerReadPayload, sanitizeTranscriptText, type RuntimeDeps, type WorkerRuntime } from '../src/runtime.ts'
+import { LEGACY_STORAGE_KEY, createWorkerRuntime, parseImageAvatarDataUrl, parseWorkerReadPayload, sanitizeTranscriptText, type RuntimeDeps, type WorkerRuntime } from '../src/runtime.ts'
 import type { HandoffInput, OrcaCli } from '../src/orca-cli.ts'
 import type {
   RawBot,
@@ -35,10 +35,18 @@ type ChatState = {
   agentReadError: string
   agentReadCalls: { chatId: string; limit: number }[]
   botItemsCalls: string[]
+  itemsFail: boolean
   agentSends: { chatId: string; text: string }[]
   sendGate: { promise: Promise<void>; hit: () => void } | null
   sendGateHit: (() => void) | null
   sendResult: { ok: boolean; requestId?: string | null; delivery?: string | null; error?: string }
+  botChatsFail?: boolean
+  botChatsHook?: (botId: string) => Promise<RawChat[]>
+  botListOverride?: unknown
+  botItemsForChatHook?: (
+    botId: string,
+    chatId: string,
+  ) => Promise<{ ok: boolean; items: RawItem[]; unknown: boolean }>
 }
 
 const NOW = Date.now()
@@ -99,6 +107,7 @@ function state(): ChatState {
     agentReadError: 'agent read failed',
     agentReadCalls: [],
     botItemsCalls: [],
+    itemsFail: false,
     agentSends: [],
     sendGate: null,
     sendGateHit: null,
@@ -110,12 +119,17 @@ function fakeCli(target: ChatState): OrcaCli {
   const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
   return {
     async botList() {
+      if (target.botListOverride !== undefined) {
+        return clone(target.botListOverride) as unknown as RawBot[]
+      }
       return clone(target.bots)
     },
     async repoList() {
       return []
     },
     async botChats(botId: string) {
+      if (target.botChatsFail) throw new Error('synthetic chats query failure')
+      if (target.botChatsHook) return clone(await target.botChatsHook(botId))
       return clone(target.chatsByBot[botId] ?? [])
     },
     async closeChats() {
@@ -126,8 +140,16 @@ function fakeCli(target: ChatState): OrcaCli {
     },
     async botItems(botId: string) {
       target.botItemsCalls.push(botId)
+      if (target.itemsFail) return []
       return clone(target.itemsByBot[botId] ?? [])
     },
+    ...(target.botItemsForChatHook
+      ? {
+          async botItemsForChat(botId: string, chatId: string) {
+            return clone(await target.botItemsForChatHook!(botId, chatId))
+          },
+        }
+      : {}),
     async botWork() {
       return []
     },
@@ -195,7 +217,7 @@ function fakeCli(target: ChatState): OrcaCli {
       return true
     },
     botItemsFailedBots() {
-      return new Set()
+      return new Set(target.itemsFail ? target.bots.map((bot) => bot.id) : [])
     },
     probeFailures() {
       return { workerList: false, inbox: false, worktreePs: false }
@@ -320,41 +342,7 @@ async function occupyConsecutivePorts(
 let cachedStorageKey: string | null = null
 
 async function discoverStorageKey(): Promise<string> {
-  if (cachedStorageKey) return cachedStorageKey
-  const target = state()
-  const root = mkdtempSync(join(tmpdir(), 'task-flow-mobile-chat-key-'))
-  const host = mockHost({ settings: { orchestratorBot: 'Orch' } })
-  let runtime: WorkerRuntime | null = null
-  const module = {
-    default: (orca: OrcaWorkerApi) => {
-      runtime = createWorkerRuntime(orca, {
-        cli: fakeCli(target),
-        now: () => Date.now(),
-        profileStateDbPath: null,
-        env: { ORCA_USER_DATA_PATH: root },
-        minRefreshGapMs: 0,
-        pathPresence: () => 'present',
-        mobileInterfaces: {} as never,
-        mobileHostname: 'test-mac',
-        mobileLogger: () => undefined,
-      } satisfies RuntimeDeps)
-    },
-    deactivate: () => {
-      runtime?.dispose()
-      rmSync(root, { recursive: true, force: true })
-    },
-  }
-  const worker = await mountWorker(module, { host })
-  try {
-    await waitUntil(() => worker.host.callsOf('statusBar.update').length >= 2, 'key discovery startup')
-    await worker.request('taskflow.createTodo', { title: 'seed' })
-    const key = Object.keys(worker.host.data().storage)[0]
-    if (!key) throw new Error('runtime persisted no storage key')
-    cachedStorageKey = key
-    return key
-  } finally {
-    await worker.deactivate()
-  }
+  return LEGACY_STORAGE_KEY
 }
 
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
@@ -377,6 +365,9 @@ async function mountChatRuntime(options: {
   avatarDataUrl?: RuntimeDeps['avatarDataUrl']
   prepareState?: (target: ChatState) => void
   now?: () => number
+  storageReadFailure?: () => boolean
+  storageWaitTimeoutMs?: number
+  mobileReadOnlyDeadlineMs?: number
 } = {}): Promise<{
   worker: TestWorker
   runtime: () => WorkerRuntime | null
@@ -411,7 +402,33 @@ async function mountChatRuntime(options: {
   let runtime: WorkerRuntime | null = null
   const module = {
     default: (orca: OrcaWorkerApi) => {
-      runtime = createWorkerRuntime(orca, {
+      const runtimeOrca = options.storageReadFailure
+        ? (new Proxy({} as OrcaWorkerApi, {
+            get(_target, property) {
+              if (property === 'storage') {
+                const base = orca.storage
+                return {
+                  get: async (key: string) => {
+                    if (options.storageReadFailure?.()) {
+                      throw Object.assign(new Error('synthetic storage read timeout'), {
+                        code: 'ETIMEDOUT',
+                      })
+                    }
+                    return await base.get(key)
+                  },
+                  set: async (key: string, value: unknown) => await base.set(key, value as never),
+                  delete: async (key: string) => await base.delete(key),
+                  keys: () => base.keys(),
+                  onDidChange: (handler: (change: { key: string }) => void) =>
+                    base.onDidChange(handler),
+                }
+              }
+              const value = Reflect.get(orca, property)
+              return typeof value === 'function' ? value.bind(orca) : value
+            },
+          }) as OrcaWorkerApi)
+        : orca
+      runtime = createWorkerRuntime(runtimeOrca, {
         cli: fakeCli(target),
         now: options.now ?? (() => Date.now()),
         profileStateDbPath: null,
@@ -423,6 +440,12 @@ async function mountChatRuntime(options: {
         } as never,
         mobileHostname: 'test-mac',
         mobileLogger: () => undefined,
+        ...(options.storageWaitTimeoutMs !== undefined
+          ? { storageWaitTimeoutMs: options.storageWaitTimeoutMs }
+          : {}),
+        ...(options.mobileReadOnlyDeadlineMs !== undefined
+          ? { mobileReadOnlyDeadlineMs: options.mobileReadOnlyDeadlineMs }
+          : {}),
         ...(options.workerRead ? { workerRead: options.workerRead } : {}),
         ...(options.workerReadExecFile ? { workerReadExecFile: options.workerReadExecFile } : {}),
         ...(options.avatarDataUrl ? { avatarDataUrl: options.avatarDataUrl } : {}),
@@ -603,6 +626,142 @@ test('POST chat send validates, dedupes clientRequestId and enforces the per-cha
     assert.equal(target.agentSends.at(-1)?.text, '第一条')
   } finally {
     await worker.deactivate()
+  }
+})
+
+test('v0.15.0 POST chat send appends a deterministic pending checklist on orchestrator chats and zero-touches elsewhere', async () => {
+  const base = {
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    options: [{ label: 'A' }, { label: 'B' }],
+    createdAt: 10,
+    updatedAt: 10,
+  }
+  const decisions: StoredDecision[] = [
+    { ...base, decisionId: 'dec-open-root', sessionId: 'chat-root', ask: '选方案 A 还是 B？', status: 'open' },
+    { ...base, decisionId: 'dec-open-other', sessionId: 'chat-pm', ask: '另一会话的事', status: 'open' },
+    {
+      ...base,
+      decisionId: 'dec-resolved',
+      sessionId: 'chat-root',
+      ask: '已解决',
+      status: 'resolved',
+      answer: 'A',
+      resolvedAt: 11,
+    },
+    {
+      ...base,
+      decisionId: 'dec-dismissed',
+      sessionId: 'chat-root',
+      ask: '已作废',
+      status: 'dismissed',
+      dismissReason: '替代',
+      dismissedAt: 12,
+    },
+  ]
+  const { worker, target, port } = await mountChatRuntime({
+    decisions,
+    prepareState(state) {
+      state.itemsByBot['bot-orch']!.push(
+        {
+          uid: 'item-needs',
+          number: 7,
+          title: '确认发布窗口',
+          status: 'needs_you',
+          version: 4,
+          chat: { id: 'chat-root' },
+        },
+        {
+          uid: 'item-done',
+          number: 8,
+          title: '已完成事项',
+          status: 'done',
+          version: 1,
+          chat: { id: 'chat-root' },
+        },
+      )
+    },
+  })
+  try {
+    const sent = await postJson(port, '/api/chat/chat-root/send', { text: '就按 A 方案做' })
+    assert.equal(sent.status, 200)
+    const outbound = target.agentSends.at(-1)?.text ?? ''
+    assert.ok(outbound.startsWith('就按 A 方案做\n\n'))
+    assert.ok(outbound.includes('[task-flow:owner-message-check]'))
+    assert.ok(outbound.includes('decisionId: dec-open-root'))
+    assert.ok(outbound.includes('待确认：选方案 A 还是 B？'))
+    assert.ok(outbound.includes('Item #7（v4）｜待确认：确认发布窗口'))
+    assert.ok(outbound.includes('仅关闭/推进/作废已被本消息回答或替代的项，多条并存时严禁误关未提及项。'))
+    assert.equal(outbound.includes('dec-open-other'), false, 'other session decisions never leak in')
+    assert.equal(outbound.includes('dec-resolved'), false, 'resolved decisions are not pending')
+    assert.equal(outbound.includes('dec-dismissed'), false, 'dismissed decisions are not pending')
+    assert.equal(outbound.includes('Item #8'), false, 'finished items are not pending')
+
+    const direct = await postJson(port, '/api/chat/chat-pm/send', { text: '普通下游消息' })
+    assert.equal(direct.status, 200)
+    assert.equal(target.agentSends.at(-1)?.text, '普通下游消息', 'non-orchestrator chat is untouched')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('v0.15.0 POST chat send fails open when the needs_you Item query fails', async () => {
+  const decisions: StoredDecision[] = [
+    {
+      decisionId: 'dec-open-root',
+      sessionId: 'chat-root',
+      targetChatId: 'chat-pm',
+      targetBot: 'PM',
+      ask: '选方案？',
+      options: [{ label: 'A' }],
+      status: 'open',
+      createdAt: 1,
+      updatedAt: 1,
+    },
+  ]
+  const first = await mountChatRuntime({
+    decisions,
+    prepareState(state) {
+      state.itemsByBot['bot-orch']!.push({
+        uid: 'item-needs',
+        number: 9,
+        title: '查询失败的 Item',
+        status: 'needs_you',
+        version: 1,
+        chat: { id: 'chat-root' },
+      })
+    },
+  })
+  try {
+    first.target.itemsFail = true
+    const sent = await postJson(first.port, '/api/chat/chat-root/send', { text: '按 A' })
+    assert.equal(sent.status, 200)
+    const outbound = first.target.agentSends.at(-1)?.text ?? ''
+    assert.ok(outbound.includes('decisionId: dec-open-root'))
+    assert.equal(outbound.includes('Item #9'), false)
+  } finally {
+    await first.worker.deactivate()
+  }
+
+  const second = await mountChatRuntime({
+    prepareState(state) {
+      state.itemsByBot['bot-orch']!.push({
+        uid: 'item-needs',
+        number: 9,
+        title: '查询失败的 Item',
+        status: 'needs_you',
+        version: 1,
+        chat: { id: 'chat-root' },
+      })
+    },
+  })
+  try {
+    second.target.itemsFail = true
+    const sent = await postJson(second.port, '/api/chat/chat-root/send', { text: '纯文本' })
+    assert.equal(sent.status, 200)
+    assert.equal(second.target.agentSends.at(-1)?.text, '纯文本')
+  } finally {
+    await second.worker.deactivate()
   }
 })
 
@@ -4173,6 +4332,210 @@ test('#62 R3 legacy single rejects a closed decisionId and a cross-wired dual ta
     assert.equal(cross.status, 409)
     assert.equal((cross.json() as { error: string }).error, 'decision_mismatch')
     assert.equal(target.agentSends.length, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R3 P1-3 cold-start /send resolves ownership read-only and returns 503 for orchestrated sessions while storage is unavailable', async () => {
+  let failRead = true
+  const { worker, target, port } = await mountChatRuntime({
+    storageReadFailure: () => failRead,
+    storageWaitTimeoutMs: 60,
+  })
+  try {
+    const snapshot = (await worker.request('taskflow.getSnapshot', {})) as Snapshot
+    assert.ok(
+      snapshot.warnings.some((warning) => warning.includes('本地存储')),
+      'cold-start snapshot carries the storage warning instead of hanging',
+    )
+
+    const root = await postJson(port, '/api/chat/chat-root/send', { text: '等存储恢复再发' })
+    assert.equal(root.status, 503)
+    assert.equal((root.json() as { error: string }).error, 'storage_unavailable')
+    assert.equal(target.agentSends.length, 0, 'orchestrated send never bypasses storage')
+
+    const pm = await postJson(port, '/api/chat/chat-pm/send', { text: '普通下游消息' })
+    assert.equal(pm.status, 200)
+    assert.equal(target.agentSends.at(-1)?.chatId, 'chat-pm')
+    assert.equal(target.agentSends.at(-1)?.text, '普通下游消息', 'confirmed plain chat sends without waiting')
+
+    const missing = await postJson(port, '/api/chat/chat-missing/send', { text: '在吗' })
+    assert.equal(missing.status, 404)
+    assert.equal((missing.json() as { error: string }).error, 'chat_not_found')
+
+    target.botChatsFail = true
+    const failedQuery = await postJson(port, '/api/chat/chat-missing/send', { text: '查询失败也不能误报404' })
+    assert.equal(failedQuery.status, 503)
+    assert.equal((failedQuery.json() as { error: string }).error, 'storage_unavailable')
+    const failedOrchestrator = await postJson(port, '/api/chat/chat-root/send', { text: '查询失败' })
+    assert.equal(failedOrchestrator.status, 503)
+    assert.equal((failedOrchestrator.json() as { error: string }).error, 'storage_unavailable')
+    target.botChatsFail = false
+
+    target.chatsByBot['bot-orch']![0]!.closed = true
+    const closed = await postJson(port, '/api/chat/chat-root/send', { text: '已关闭' })
+    assert.equal(closed.status, 409)
+    assert.equal((closed.json() as { error: string }).error, 'chat_closed')
+    target.chatsByBot['bot-orch']![0]!.closed = false
+
+    failRead = false
+    await waitUntil(async () => {
+      const current = (await worker.request('taskflow.getSnapshot', {})) as Snapshot
+      return current.warnings.every((warning) => !warning.includes('本地存储'))
+    }, 'storage recovers')
+    const recovered = await postJson(port, '/api/chat/chat-root/send', { text: '恢复后发送' })
+    assert.equal(recovered.status, 200)
+    assert.equal(target.agentSends.at(-1)?.chatId, 'chat-root')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R4 D dispose during a hung cold-start ownership query never sends after release', async () => {
+  const { worker, target, port } = await mountChatRuntime({
+    storageReadFailure: () => true,
+    storageWaitTimeoutMs: 60,
+    mobileReadOnlyDeadlineMs: 5000,
+  })
+  let hit!: () => void
+  const hitPromise = new Promise<void>((resolve) => {
+    hit = resolve
+  })
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  target.botChatsHook = async (botId) => {
+    if (botId === 'bot-pm') {
+      hit()
+      await gate
+    }
+    return target.chatsByBot[botId] ?? []
+  }
+  let pending: Promise<HttpResponse> | null = null
+  try {
+    pending = postJson(port, '/api/chat/chat-pm/send', { text: '退出后不能发送' })
+    await hitPromise
+    await worker.deactivate()
+    release()
+    let response: HttpResponse | null = null
+    try {
+      response = await pending
+    } catch {
+      response = null
+    }
+    if (response) {
+      assert.equal(response.status, 503)
+      const body = response.json() as { error: string }
+      assert.ok(['disposed', 'storage_unavailable'].includes(body.error))
+    }
+    assert.equal(target.agentSends.length, 0, 'disposed runtime never calls agentSend after release')
+  } finally {
+    release()
+    if (pending) await pending.catch(() => undefined)
+    await worker.deactivate().catch(() => undefined)
+  }
+})
+
+test('R4 D total cold-start lookup deadline rejects with 503 and never sends after delayed probes finish', async () => {
+  const { worker, target, port } = await mountChatRuntime({
+    storageReadFailure: () => true,
+    storageWaitTimeoutMs: 60,
+    mobileReadOnlyDeadlineMs: 60,
+  })
+  try {
+    target.botChatsHook = async (botId) => {
+      await delay(45)
+      return target.chatsByBot[botId] ?? []
+    }
+    const startedAt = Date.now()
+    const response = await postJson(port, '/api/chat/chat-pm/send', { text: '超时后不能发送' })
+    const elapsed = Date.now() - startedAt
+    assert.equal(response.status, 503)
+    assert.equal((response.json() as { error: string }).error, 'storage_unavailable')
+    assert.ok(elapsed < 1000, `deadline rejects promptly (took ${elapsed}ms)`)
+    await delay(120)
+    assert.equal(target.agentSends.length, 0, 'expired lookup never calls agentSend after queries finish')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R4 E malformed bot lists and >16 bot catalogues fail retryable 503 during cold start', async () => {
+  const { worker, target, port } = await mountChatRuntime({
+    storageReadFailure: () => true,
+    storageWaitTimeoutMs: 60,
+    mobileReadOnlyDeadlineMs: 500,
+  })
+  try {
+    for (const malformed of [{}, { bots: [null] }, { bots: [{ id: 'orch' }] }]) {
+      target.botListOverride = malformed
+      const response = await postJson(port, '/api/chat/chat-pm/send', { text: '畸形清单' })
+      assert.equal(response.status, 503, `malformed ${JSON.stringify(malformed)} is retryable 503`)
+      assert.equal((response.json() as { error: string }).error, 'storage_unavailable')
+    }
+    assert.equal(target.agentSends.length, 0)
+
+    const manyBots: RawBot[] = Array.from({ length: 17 }, (_, index) => ({
+      id: `bot-${index + 1}`,
+      name: `Bot ${index + 1}`,
+    }))
+    const chatsByBot: Record<string, RawChat[]> = {}
+    for (const bot of manyBots) chatsByBot[bot.id] = []
+    chatsByBot['bot-17'] = [
+      { id: 'chat-17', title: '第 17 个 Bot 的会话', lastActivityAt: NOW, home: false, closed: false },
+    ]
+    target.bots = manyBots
+    target.chatsByBot = chatsByBot
+    target.botListOverride = undefined
+    const response = await postJson(port, '/api/chat/chat-17/send', { text: '目标在第 17 个 Bot' })
+    assert.equal(response.status, 503, 'uncovered candidate beyond probe cap returns retryable 503')
+    assert.equal((response.json() as { error: string }).error, 'storage_unavailable')
+    assert.equal(target.agentSends.length, 0)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R5 ready storage slow failing Item query still fails open and sends with open decisions', async () => {
+  const decisions: StoredDecision[] = [
+    {
+      decisionId: 'dec-open-root',
+      sessionId: 'chat-root',
+      targetChatId: 'chat-pm',
+      targetBot: 'PM',
+      ask: '选方案 A 还是 B？',
+      options: [{ label: 'A' }, { label: 'B' }],
+      status: 'open',
+      createdAt: 10,
+      updatedAt: 10,
+    },
+  ]
+  let itemHookCalls = 0
+  const { worker, target, port } = await mountChatRuntime({
+    decisions,
+    mobileReadOnlyDeadlineMs: 60,
+    prepareState(state) {
+      state.botItemsForChatHook = async () => {
+        itemHookCalls += 1
+        await delay(120)
+        return { ok: false, items: [], unknown: true }
+      }
+    },
+  })
+  try {
+    const startedAt = Date.now()
+    const response = await postJson(port, '/api/chat/chat-root/send', { text: '就按 A 方案做' })
+    assert.equal(response.status, 200)
+    assert.equal(itemHookCalls, 1, 'slow failing Item query actually ran')
+    assert.ok(Date.now() - startedAt >= 110, 'Item query exceeded the cold-start deadline')
+    assert.equal(target.agentSends.length, 1, 'agentSend called exactly once')
+    const outbound = target.agentSends[0]?.text ?? ''
+    assert.ok(outbound.startsWith('就按 A 方案做\n\n'), 'original message is preserved')
+    assert.ok(outbound.includes('[task-flow:owner-message-check]'))
+    assert.ok(outbound.includes('decisionId: dec-open-root'))
+    assert.ok(outbound.includes('待确认：选方案 A 还是 B？'))
   } finally {
     await worker.deactivate()
   }

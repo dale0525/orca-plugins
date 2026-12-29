@@ -1,6 +1,7 @@
 // Pure, DOM-free helpers the board relies on: done-lane pagination, the「完成收尾」button label,
 // cleanup-progress formatting / sanitising and the loading-state labels. Keeping them here (not
 // inline in the editor) makes every decision unit-testable without a browser.
+import { escapeHtml } from './format.ts'
 import {
   type BoardCard,
   type CleanupProgress,
@@ -244,5 +245,48 @@ export function watchdogPillModel(
     strongTotal,
     critical,
     infoCount,
+  }
+}
+
+
+export type BoardNoteView = {
+  hidden: boolean
+  warningTone: boolean
+  html: string
+}
+
+/**
+ * The single board banner model: filter-empty hint + clear action, persistence warning and
+ * auto-close degradation hint are independent items and never mask one another. Pure and DOM-free
+ * so the real escaping + template code is executed directly in tests.
+ */
+export function renderBoardNote<T>(
+  cards: readonly T[],
+  warnings: readonly string[],
+  anyFilterActive: boolean,
+  matches: (card: T) => boolean,
+): BoardNoteView {
+  const empty = anyFilterActive && cards.length > 0 && cards.filter((card) => matches(card)).length === 0
+  const persistWarning = warnings.find((warning) => warning.includes('本地存储'))
+  const degradation = warnings.find((warning) => warning.includes('不支持自动关闭会话'))
+  const parts: string[] = []
+  if (persistWarning) {
+    parts.push(
+      `<span class="tf-board-note__item tf-board-note__item--warning" title="${escapeHtml(persistWarning)}">${escapeHtml(persistWarning)}</span>`,
+    )
+  }
+  if (degradation) {
+    parts.push(`<span class="tf-board-note__item" title="${escapeHtml(degradation)}">${escapeHtml(degradation)}</span>`)
+  }
+  if (empty) {
+    parts.push(
+      `<span class="tf-board-note__item">当前筛选无命中</span><button class="tf-board-note__action" type="button" data-action="clear-filters">清空筛选</button>`,
+    )
+  }
+  if (parts.length === 0) return { hidden: true, warningTone: false, html: '' }
+  return {
+    hidden: false,
+    warningTone: Boolean(persistWarning),
+    html: parts.join(''),
   }
 }

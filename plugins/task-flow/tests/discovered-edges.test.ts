@@ -72,7 +72,83 @@ test('observeDiscoveredEdges: a dispatch/return pair in one window keeps only th
     ],
     NOW,
   )
-  assert.deepEqual(result.edges, [{ parent: 'orch', child: 'pm', updatedAt: NOW, source: 'inbox' }])
+  assert.deepEqual(result.edges, [{ parent: 'orch', child: 'pm', updatedAt: NOW - 3000, source: 'inbox' }])
+})
+
+test('observeDiscoveredEdges: updatedAt uses real message created_at and falls back to nowMs when invalid', () => {
+  const result = observeDiscoveredEdges(
+    [],
+    [
+      mail('m1', 'orca_session_id:orch', 'orca_session_id:pm', 'handoff', '派发 PM', NOW - 25_000),
+      { id: 'm2', from_handle: 'orca_session_id:pm', to_handle: 'orca_session_id:exp', type: 'question', subject: '问', created_at: '', read: 1 },
+    ],
+    NOW,
+  )
+  assert.deepEqual(result.edges, [
+    { parent: 'orch', child: 'pm', updatedAt: NOW - 25_000, source: 'inbox' },
+    { parent: 'pm', child: 'exp', updatedAt: NOW, source: 'inbox' },
+  ])
+})
+
+test('observeDiscoveredEdges: filters edges when either end is absent from presentChatIds or a pseudo handle', () => {
+  const result = observeDiscoveredEdges(
+    [
+      { parent: 'plugin:task-flow', child: 'chat-pm', updatedAt: NOW - 1000, source: 'inbox' },
+      { parent: 'run:123', child: 'chat-pm', updatedAt: NOW - 1000, source: 'inbox' },
+    ],
+    [
+      mail('m1', 'orca_session_id:plugin:task-flow', 'orca_session_id:chat-pm', 'handoff', '伪节点'),
+      mail('m2', 'orca_session_id:chat-root', 'orca_session_id:run:42', 'handoff', '伪节点'),
+      mail('m3', 'orca_session_id:chat-root', 'orca_session_id:chat-ghost', 'handoff', '不在当前会话'),
+      mail('m4', 'orca_session_id:chat-root', 'orca_session_id:chat-pm', 'handoff', '真实派单'),
+    ],
+    NOW,
+    { presentChatIds: new Set(['chat-root', 'chat-pm']) },
+  )
+  assert.deepEqual(result.edges, [{ parent: 'chat-root', child: 'chat-pm', updatedAt: NOW, source: 'inbox' }])
+})
+
+test('observeDiscoveredEdges: authoritative bindings correct historical reversed edges and reject upward mail', () => {
+  const result = observeDiscoveredEdges(
+    [
+      { parent: 'chat-pm', child: 'chat-root', updatedAt: NOW - 5000, source: 'inbox' },
+      { parent: 'chat-root', child: 'chat-other', updatedAt: NOW - 5000, source: 'inbox' },
+    ],
+    [mail('m1', 'orca_session_id:chat-pm', 'orca_session_id:chat-root', 'handoff', '回传')],
+    NOW,
+    {
+      presentChatIds: new Set(['chat-root', 'chat-pm', 'chat-other']),
+      bindings: [{ sessionId: 'chat-root', targetChatId: 'chat-pm', status: 'active' }],
+    },
+  )
+  assert.deepEqual(result.edges, [
+    { parent: 'chat-root', child: 'chat-pm', updatedAt: NOW - 5000, source: 'inbox' },
+    { parent: 'chat-root', child: 'chat-other', updatedAt: NOW - 5000, source: 'inbox' },
+  ])
+  assert.equal(result.changed, true)
+})
+
+test('observeDiscoveredEdges: nested historical reversed edges are corrected from authoritative bindings', () => {
+  const result = observeDiscoveredEdges(
+    [
+      { parent: 'chat-exp', child: 'chat-pm', updatedAt: NOW - 5000, source: 'inbox' },
+      { parent: 'chat-pm', child: 'chat-root', updatedAt: NOW - 4000, source: 'inbox' },
+    ],
+    [],
+    NOW,
+    {
+      presentChatIds: new Set(['chat-root', 'chat-pm', 'chat-exp']),
+      bindings: [
+        { sessionId: 'chat-root', targetChatId: 'chat-pm', status: 'active' },
+        { sessionId: 'chat-pm', targetChatId: 'chat-exp', status: 'active' },
+      ],
+    },
+  )
+  assert.equal(result.changed, true)
+  assert.deepEqual(
+    result.edges.map((edge) => `${edge.parent}>${edge.child}`).sort(),
+    ['chat-pm>chat-exp', 'chat-root>chat-pm'],
+  )
 })
 
 test('observeDiscoveredEdges: reply / status / worker_done / Re: subjects build no edge', () => {
@@ -113,7 +189,7 @@ test('observeDiscoveredEdges: the same (parent, child) upserts to one edge with 
     NOW,
   )
   assert.equal(result.changed, true)
-  assert.deepEqual(result.edges, [{ parent: 'orch', child: 'pm', updatedAt: NOW, source: 'inbox' }])
+  assert.deepEqual(result.edges, [{ parent: 'orch', child: 'pm', updatedAt: NOW - 10_000, source: 'inbox' }])
 })
 
 /* ----------------------------------------------- trimDiscoveredEdges ---------------------------------------------- */
@@ -152,4 +228,46 @@ test('trimDiscoveredEdges: expires edges older than the 30-day TTL', () => {
   assert.deepEqual(trimmed, [
     { parent: 'root', child: 'fresh', updatedAt: NOW - STORED_EDGE_TTL_MS + DAY, source: 'inbox' },
   ])
+})
+
+
+test('observeDiscoveredEdges: multilevel ancestry drops dev→root, keeps conflict-free edges, and replay stays quiet', () => {
+  const bindings = [
+    { sessionId: 'chat-root', targetChatId: 'chat-pm', status: 'active' as const },
+    { sessionId: 'chat-pm', targetChatId: 'chat-dev', status: 'active' as const },
+  ]
+  const presentChatIds = new Set(['chat-root', 'chat-pm', 'chat-dev', 'chat-other'])
+  const cleaned = observeDiscoveredEdges(
+    [
+      { parent: 'chat-root', child: 'chat-pm', updatedAt: NOW - 5000, source: 'inbox' },
+      { parent: 'chat-pm', child: 'chat-dev', updatedAt: NOW - 4000, source: 'inbox' },
+      { parent: 'chat-dev', child: 'chat-root', updatedAt: NOW - 3000, source: 'inbox' },
+      { parent: 'chat-root', child: 'chat-dev', updatedAt: NOW - 2000, source: 'inbox' },
+    ],
+    [],
+    NOW,
+    { presentChatIds, bindings },
+  )
+  assert.equal(cleaned.changed, true)
+  assert.deepEqual(
+    cleaned.edges.map((edge) => `${edge.parent}>${edge.child}`).sort(),
+    ['chat-pm>chat-dev', 'chat-root>chat-dev', 'chat-root>chat-pm'],
+    'dev→root is dropped as pointing to an ancestor while conflict-free multilevel/transitive edges remain',
+  )
+
+  const first = observeDiscoveredEdges(
+    [],
+    [mail('m1', 'orca_session_id:chat-other', 'orca_session_id:chat-dev', 'handoff', '冲突父边')],
+    NOW,
+    { presentChatIds, bindings },
+  )
+  assert.equal(first.changed, false)
+  assert.deepEqual(first.edges, [], 'an unrelated parent conflicts with chat-dev authoritative binding')
+  const second = observeDiscoveredEdges(
+    first.edges,
+    [mail('m1', 'orca_session_id:chat-other', 'orca_session_id:chat-dev', 'handoff', '冲突父边')],
+    NOW,
+    { presentChatIds, bindings },
+  )
+  assert.equal(second.changed, false, 'replaying the same rejected message must stay changed=false')
 })

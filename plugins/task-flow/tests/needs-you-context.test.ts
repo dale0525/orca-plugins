@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  LEGACY_STORAGE_KEY,
   extractFromHeader,
   isNoReplyMarkdown,
   needsYouExplanationEntries,
@@ -348,44 +349,8 @@ async function ctxWaitUntil(check: () => boolean | Promise<boolean>, label: stri
   throw new Error(`timed out waiting for ${label}`)
 }
 
-let cachedCtxKey: string | null = null
-
 async function ctxStorageKey(): Promise<string> {
-  if (cachedCtxKey) return cachedCtxKey
-  const target = ctxState()
-  const root = mkdtempSync(join(tmpdir(), 'task-flow-ctx-key-'))
-  const host = mockHost({ settings: { orchestratorBot: 'Orch' } })
-  let runtime: WorkerRuntime | null = null
-  const module = {
-    default: (orca: OrcaWorkerApi) => {
-      runtime = createWorkerRuntime(orca, {
-        cli: ctxFakeCli(target),
-        now: () => Date.now(),
-        profileStateDbPath: null,
-        env: { ORCA_USER_DATA_PATH: root },
-        minRefreshGapMs: 0,
-        pathPresence: () => 'present',
-        mobileInterfaces: {} as never,
-        mobileHostname: 'test-mac',
-        mobileLogger: () => undefined,
-      } satisfies RuntimeDeps)
-    },
-    deactivate: () => {
-      runtime?.dispose()
-      rmSync(root, { recursive: true, force: true })
-    },
-  }
-  const worker = await mountWorker(module, { host })
-  try {
-    await ctxWaitUntil(() => worker.host.callsOf('statusBar.update').length >= 2, 'ctx key discovery')
-    await worker.request('taskflow.createTodo', { title: 'seed' })
-    const key = Object.keys(worker.host.data().storage)[0]
-    if (!key) throw new Error('runtime persisted no storage key')
-    cachedCtxKey = key
-    return key
-  } finally {
-    await worker.deactivate()
-  }
+  return LEGACY_STORAGE_KEY
 }
 
 async function mountContextWorker(decisions: StoredDecision[]): Promise<{

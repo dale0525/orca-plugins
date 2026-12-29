@@ -18,7 +18,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   runtime = createWorkerRuntime(orca, { mcpPort: resolveMcpPort() })
 }
 
-export function deactivate(): void {
-  runtime?.dispose()
+export async function deactivate(): Promise<void> {
+  const current = runtime
   runtime = null
+  await current?.dispose()
 }

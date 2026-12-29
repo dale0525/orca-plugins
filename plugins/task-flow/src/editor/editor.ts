@@ -53,6 +53,7 @@ import {
   finishButtonState,
   loadMoreLabel,
   paginateDoneCards,
+  renderBoardNote,
   safeCleanupMessage,
   sanitizeCleanupReasonText,
   shouldLoadMoreOnScroll,
@@ -993,24 +994,20 @@ function renderError(): void {
     <button class="tf-icon-btn" type="button" data-action="retry" aria-label="重试" title="重试">${icon('refresh', 14)}</button>`
 }
 
-/** One banner for a filter that matches nothing, instead of five identical buttons in five lanes. */
+/**
+ * One banner combining independent hints: a filter that matches nothing (with its clear action), a
+ * persistence warning, and the auto-close degradation hint never mask one another.
+ */
 function renderNote(): void {
-  const cards = snapshot?.cards ?? []
-  const empty = anyFilterActive() && cards.length > 0 && cards.filter(matches).length === 0
-  if (empty) {
-    noteBar.classList.remove('tf-hidden')
-    noteBar.innerHTML = `<span class="tf-truncate">当前筛选无命中</span>
-      <button class="tf-board-note__action" type="button" data-action="clear-filters">清空筛选</button>`
-    return
-  }
-  const degradation = (snapshot?.warnings ?? []).find((warning) => warning.includes('不支持自动关闭会话'))
-  if (degradation) {
-    noteBar.classList.remove('tf-hidden')
-    noteBar.innerHTML = `<span class="tf-truncate" title="${escapeHtml(degradation)}">${escapeHtml(degradation)}</span>`
-    return
-  }
-  noteBar.classList.add('tf-hidden')
-  noteBar.innerHTML = ''
+  const view = renderBoardNote(
+    snapshot?.cards ?? [],
+    snapshot?.warnings ?? [],
+    anyFilterActive(),
+    matches,
+  )
+  noteBar.classList.toggle('tf-hidden', view.hidden)
+  noteBar.classList.toggle('tf-board-note--warning', view.warningTone)
+  noteBar.innerHTML = view.html
 }
 
 function renderRefresh(): void {
