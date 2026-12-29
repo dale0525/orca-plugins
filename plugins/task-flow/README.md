@@ -6,6 +6,14 @@
 
 0.7.0 落地 **设置抽屉双 Tab 的 Agent CLI 管理器（视图 F）**。0.8.0 新增 **手机网页版看板（PWA）**：默认关闭的局域网/Tailscale 免密直连服务、固定端口自动顺延、桌面设置抽屉手机分区（地址/复制/纯地址二维码）、移动端单列 5 泳道全功能操控（待办、看对话与追问、拍板、完成收尾、巡检转交）与离线壳/PWA 资产。0.8.1 把手机网页版聊天升级为**安全 Markdown 渲染**：纯 JS 渲染器只放行 http/https/mailto 链接（`target=_blank rel=noopener noreferrer`）、XSS fail-closed，代码块/表格内部横向滚动、气泡 `min-width:0`，明暗主题 token，PWA/SW 登记 `markdown.js`。0.8.3 修复看板交付态被 0-Item 协助子会话拖累与清理指令卡死发送方关闭的问题。
 
+## 0.16.0 · 前置契约、可靠性与双端交互增强
+
+- **前置契约与统一上限（#73 / PR #78）**：补齐 `lastTurn` / `choices` / `followedBy` 等宿主数据契约；桌面、手机与 MCP 共享 `DECISION_TEXT_MAX_LENGTH = 2000` 码点统一上限（按 Unicode 码点计数与截断，不拆代理对）；`bindings` 存储分片采用 240 KiB 软预算 + 256 KiB 硬上限双层封装预算（先剥离可选字段，仍超限再淘汰最旧核心行）；`orca-cli` 结构化失败信封对 `error.code` / `error.message` / `error.data` 做脱敏（凭据与本地路径替换为固定标记、文本截断至 300 字符；`error.data` 递归处理并限制深度 6 / 每个数组或对象最多 50 项 / 总计 500 节点与循环保护）；结构化信封缺 `message` 时也优先使用脱敏后的 `stderr`，其次才回退脱敏后的错误码或兜底文案，`stdout` 回退仅限非结构化输出（脱敏基于模式匹配，不等同于对任意自由文本命令的绝对隔离）。
+- **Agent CLI 工具与集中 Worker 路由升级（#75 / PR #79）**：Agent CLI 目录补齐 5 款新工具（`zcode`、`muse`、`minimax-code`、`opencode2`、`hermes`）并保留 `mimo-code`，共 **21 项**；Orca 托管工具（`source: 'orca'`）自动更新时直接以 `orca_managed` 拦截，**零 spawn 写操作**；集中 Worker 路由支持合法自定义模型（`model_unverified` 中性提醒、可保存但标记未验证），并拦截 OpenCode `#variant` + `effort` 冲突（`variant_effort_conflict`）与陈旧安装缓存（`probe_stale` 阻断保存）。
+- **状态机与可靠性升级（#74 / PR #80）**：`lastTurn` 精确回合态（`open`/`settled` 及 `success`/`failure`/`cancellation` 结果，实时读取不落盘）；基于 Orca `v1.4.326` 实证的 17 条收尾拒绝分类（零 `pinned` 猜测正则，临时性拒绝不误计为硬拒绝）；`followedBy` 正向续跑链（`--follow-up-of` 前驱归属与额度续跑识别）；`worktree ps` 截断检测与悬浮活跃 Chat 补探（`agent list --state working` 合并去重，探针不完整时 fail-safe）；防重发预落盘与业务确认清除（先持久化 pending 再发送；仅发出前预落盘失败或明确失败时精确回滚/清除占位，`request_mismatch` 或发送结果不明时保留原 `pending` 与参数、不重签新 UUID，待业务确认后才清除）；后台异步 `agent wait`（短超时、并发上限与队列上限、晚到乱序结果丢弃）；`senderPayload` 结构化发送方回退解析（显式 `senderPayload` 优先于顶层 `botRequest` 信封）。
+- **双端交互增强（#76 / PR #81）**：桌面 `viewState` 能力探测、恢复、即时保存与 ≤16,384 字符裁剪（不支持时安全降级、恢复期间保留用户输入）；双端按需内存态 `approvalId` 权限拒绝与二次确认（零自动放行、缺证 fail-closed、绝不提供 allow/approve 入口）；双端回复/拍板/催办新增可选「立即插队」`--now`（默认关闭，仅显式勾选才透传）；双端 Bot `choices` 温和提醒（只读白名单枚举，提示工作流配置差异）。
+- **明确宿主已知边界与兼容性**：沿用既有 6 项 `capabilities`（`storage:own`、`settings:own`、`workspace:read`、`workspace:write`、`agent:read`、`notifications:show`），零新增权限，本机更新以 `kept its approval` 为验收标准；Orca Tasks `Send to bot…` 不会触发 `prompt-hook`；Orca `v1.4.326` 尚无 bot-chat `pinned` 拒绝分支、`pinned` 待宿主支持（因此未做猜测正则）；决策/自由文本统一 2000 字上限；桌面 `viewState` 依赖宿主能力探测（不支持时安全降级）。
+
 ## 0.14.0 · 手机待确认审阅页多卡片重设计与批量拍板 (#64)
 
 - **单一纵向审阅流**：手机端 `needs-you` 待确认页移除 `‹ 1 / 2 ›` 分页切换器，吸顶栏改为返回 `‹` + `待确认` + 开放卡片数量徽标 + `已填 X/N` + 右侧描边按钮 `去原对话 ↗`（跳转 `detail.chatId`）；同一页纵向平铺合并消费 `GET /api/chat/:chatId/decision` 的 `items[]`（匹配 `item.decisionId`、`coreSummary`/`sourceChain`/`downstreamChatId`/`downstreamBotName`、`question` 可空）与未匹配的开放 `storedDecisions`。仅在待确认态隐藏 `#chat-section`（最近对话），普通详情页与聊天页路径零回退。
@@ -242,6 +250,7 @@
 - 安全项（`auto_release_worker`）直接 `worker-release`，冷却 15 分钟；其余非红线项向编排 Bot 发一条带 `[task-flow:watchdog]` 标记的精简结构化指令，明确「自治处置成功请静默闭环、无需打扰 owner；仅遇风险/无法处置时升级」。
 - **2 次熔断**：同一告警 15 分钟冷却下最多自动处置 2 次，仍未恢复即熔断，改发**一次**带 `[task-flow:escalate]` 标记的升级摘要（`escalatedAt` 去重），并 fail-open 调用一次 `notifications.show` 提醒 owner。红线项同样只发一次升级摘要，永不自愈。
 - **送达才记账**：自动处置的邮件/释放只有真正成功送达才递增 `attempts` 与 `lastDispatchedAt`；本地 CLI 失败（例如发信身份校验拒绝）只把真实原因写进告警的 `lastActionMessage` 与 `orca plugin logs`，绝不推进为「已熔断需确认」，下一轮巡检正常重试。
+- **0.16.0 巡检可靠性**：额度续跑的「已有后续运行」判定纳入 `followedBy` 正向续跑链（前驱记录的 `followedBy` 指向后继，反向不误抑制告警）；`orphan_chat_or_item` 自动关会话在探针不完整（`worktreePs` / `workerList` 失败、`worktreePs` 被 `truncated`、`supplementFailed`）或任一 `lastTurn=open` 时一律 fail-safe 禁止自动关闭。
 - 巡检串行锁防并发重入；扫描复用看板刷新已采集的数据，不额外增加 CLI 调用频率。
 - **A1 分级自动委派 + 3 道防风暴护栏**：仅 `unverifiable_worker` 与已熔断的 `circuit_broken` 可被自动委派（`orphan_worktree` 永不可，始终只留抽屉手动按钮）。护栏 1：`stored.watchdog[alertId].seenCycles` **只在真实巡检周期 `runWatchdogCycle()` 中递增**（15 秒一次的常规 `refresh()` 与 UI 重算绝不递增），需 `seenCycles >= 2` 才允许；护栏 2：发送成功即写 `autoDelegated` / `autoDelegatedAt` / `delegatedUntil`（24h 零噪隐藏）/ `delegatedChatId`，指纹未消失前**绝不二次自动委派**（24h 后重新浮现也只留手动），且 `planWatchdogActions` 单轮**最多输出 1 条 `auto_delegate`**；走 `auto_delegate` 时**不再发旧的 `escalationHandoff`**，编排 Bot 绝不会收到双份。护栏 3：`sendHandoff` 失败**绝不写** `autoDelegated` / `delegatedUntil`，只记日志并在下轮重试。`watchdogAutoDelegate === false`、未配置编排 Bot、或告警已 `ignored` / `delegated` / `autoDelegated` 时均不自动委派。
 - 看板顶栏在 0 异常时**完全不显示**巡检胶囊；有异常时才出现紧凑「巡检 N」（红线用 danger、仅 warning 用 warning 色调，热区 ≥ 24px），点击打开健康巡检抽屉，支持「立即重扫 / 立即处置 / 跳转定位 / 忽略 24h」。
