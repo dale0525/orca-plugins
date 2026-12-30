@@ -15426,14 +15426,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       for (const chatId of targetIds) {
         const record = targets[chatId] ?? { chatId, state: 'pending' as const }
         if (record.state === 'closed') continue
-        // A target that already received minimal-cleanup instructions and still has open items keeps
-        // its send count/time/fingerprint; one-click retry only resets genuine close-refusal counters,
-        // otherwise it would mint a 4th send past MAX_CLEANUP_ATTEMPTS.
+        // A target that already received minimal-cleanup instructions keeps its send count/time/
+        // fingerprint regardless of state (probe failure may have moved it to blocked_safety and an
+        // unknown state must never read as zero); one-click retry only resets genuine close-refusal
+        // counters. Legacy 0.17.2 waiting_items rows only have attempts/nextRetryAt and keep those too.
         const hasMinimalCleanupSend =
           record.cleanupSentAt !== undefined || record.cleanupItemFingerprint !== undefined
-        const preserveMinimalCleanup =
-          hasMinimalCleanupSend &&
-          (record.state === 'waiting_items' || (record.openItemIds?.length ?? 0) > 0)
+        const legacyWaitingItems =
+          record.state === 'waiting_items' && (record.attempts ?? 0) > 0
+        const preserveMinimalCleanup = hasMinimalCleanupSend || legacyWaitingItems
         const nextRecord: CleanupTargetRecord = {
           ...record,
           chatId,
@@ -15442,7 +15443,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           ...(record.botName ? { botName: record.botName } : {}),
           ...(record.title ? { title: record.title } : {}),
         }
-        delete nextRecord.nextRetryAt
+        if (!preserveMinimalCleanup || record.nextRetryAt === undefined) delete nextRecord.nextRetryAt
         delete nextRecord.quarantinedAt
         delete nextRecord.lastReasonKind
         delete nextRecord.lastReasonText

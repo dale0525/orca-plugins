@@ -13231,6 +13231,195 @@ test('retryCloseChats preserves exhausted waiting_items minimal-cleanup counters
   }
 })
 
+test('retryCloseChats keeps blocked_safety minimal-cleanup evidence after an item probe failure and never sends a 4th cleanup', async () => {
+  const key = await storageKeyOf()
+  const clock = { value: Date.now() }
+  const sentAt = clock.value - 1_000
+  const nextRetryAt = sentAt + 60_000
+  const fingerprint = minimalCleanupFingerprint(['item-pm'])
+  const host = mockHost({
+    settings: { orchestratorBot: 'Orch' },
+    storage: {
+      [key]: {
+        cards: {
+          'chat-root': {
+            cleanup: {
+              state: 'cleaning',
+              mode: 'auto_clean',
+              startedAt: clock.value - 60_000,
+              updatedAt: clock.value - 60_000,
+              pendingChatIds: ['chat-pm'],
+              targets: {
+                'chat-pm': {
+                  chatId: 'chat-pm',
+                  botName: 'PM',
+                  state: 'waiting_items',
+                  attempts: 3,
+                  cleanupSentAt: sentAt,
+                  cleanupItemFingerprint: fingerprint,
+                  openItemIds: ['item-pm'],
+                  nextRetryAt,
+                  lastReasonKind: 'open_items',
+                  lastReasonText: '仍有 1 个未关闭 Item',
+                },
+              },
+            },
+          },
+        },
+        watchdog: {},
+        todos: [],
+        onboardingOpened: true,
+        decisions: [],
+        bindings: [],
+      },
+    },
+  })
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.worktrees.find((worktree) => worktree.worktreeId === 'wt-pm')!.isMainWorktree = true
+  target.itemsByBot['bot-pm'] = [
+    { uid: 'item-pm', title: '执行 Item', status: 'planned', chat: { id: 'chat-pm' } },
+  ]
+  const { worker } = await mount(target, { host, now: () => clock.value })
+  const cleanupMails = (): number =>
+    target.handoffs.filter((handoff) => (handoff.subject ?? '').includes('[task-flow:cleanup]')).length
+  const cleanupTarget = (): {
+    state?: string
+    attempts?: number
+    cleanupSentAt?: number
+    cleanupItemFingerprint?: string
+    openItemIds?: string[]
+    nextRetryAt?: number
+  } | undefined => {
+    const persisted = persistedState(worker) as {
+      cards?: Record<string, {
+        cleanup?: {
+          targets?: Record<string, {
+            state?: string
+            attempts?: number
+            cleanupSentAt?: number
+            cleanupItemFingerprint?: string
+            openItemIds?: string[]
+            nextRetryAt?: number
+          }>
+        }
+      }>
+    }
+    return persisted.cards?.['chat-root']?.cleanup?.targets?.['chat-pm']
+  }
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    assert.equal(cleanupMails(), 0)
+
+    // The item probe fails transiently: null/unknown must block without erasing known openItemIds
+    // or the already-exhausted minimal-cleanup evidence/backoff.
+    target.itemsForChatUnknown.add('chat-pm')
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const blocked = cleanupTarget()
+    assert.equal(blocked?.state, 'blocked_safety')
+    assert.deepEqual(blocked?.openItemIds, ['item-pm'], 'an unknown probe never erases known openItemIds')
+    assert.equal(blocked?.attempts, 3)
+    assert.equal(blocked?.cleanupSentAt, sentAt)
+    assert.equal(blocked?.cleanupItemFingerprint, fingerprint)
+    assert.equal(blocked?.nextRetryAt, nextRetryAt)
+
+    // Probe recovers with the same item set; one-click retry must resume waiting, never mail a 4th time.
+    target.itemsForChatUnknown.delete('chat-pm')
+    await worker.request('taskflow.retryCloseChats', { cardId: 'chat-root' })
+    assert.equal(cleanupMails(), 0, 'retry after blocked_safety never sends a 4th minimal cleanup')
+    const afterRetry = cleanupTarget()
+    assert.equal(afterRetry?.attempts, 3)
+    assert.equal(afterRetry?.cleanupSentAt, sentAt)
+    assert.equal(afterRetry?.cleanupItemFingerprint, fingerprint)
+    assert.deepEqual(afterRetry?.openItemIds, ['item-pm'])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('retryCloseChats preserves legacy 0.17.2 waiting_items attempts and nextRetryAt without resending', async () => {
+  const key = await storageKeyOf()
+  const clock = { value: Date.now() }
+  const nextRetryAt = clock.value + 30_000
+  const host = mockHost({
+    settings: { orchestratorBot: 'Orch' },
+    storage: {
+      [key]: {
+        cards: {
+          'chat-root': {
+            cleanup: {
+              state: 'cleaning',
+              mode: 'auto_clean',
+              startedAt: clock.value - 120_000,
+              updatedAt: clock.value - 120_000,
+              pendingChatIds: ['chat-pm'],
+              targets: {
+                'chat-pm': {
+                  chatId: 'chat-pm',
+                  botName: 'PM',
+                  state: 'waiting_items',
+                  attempts: 3,
+                  nextRetryAt,
+                  lastReasonKind: 'open_items',
+                  lastReasonText: '仍有 1 个未关闭 Item',
+                },
+              },
+            },
+          },
+        },
+        watchdog: {},
+        todos: [],
+        onboardingOpened: true,
+        decisions: [],
+        bindings: [],
+      },
+    },
+  })
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.worktrees.find((worktree) => worktree.worktreeId === 'wt-pm')!.isMainWorktree = true
+  target.itemsByBot['bot-pm'] = [
+    { uid: 'item-pm', title: '执行 Item', status: 'planned', chat: { id: 'chat-pm' } },
+  ]
+  const { worker } = await mount(target, { host, now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const cleanupBefore = target.handoffs.filter((handoff) =>
+      (handoff.subject ?? '').includes('[task-flow:cleanup]'),
+    ).length
+    await worker.request('taskflow.retryCloseChats', { cardId: 'chat-root' })
+    const cleanupAfter = target.handoffs.filter((handoff) =>
+      (handoff.subject ?? '').includes('[task-flow:cleanup]'),
+    ).length
+    assert.equal(cleanupAfter, cleanupBefore, 'legacy waiting_items retry never sends a 4th minimal cleanup')
+    const persisted = persistedState(worker) as {
+      cards?: Record<string, {
+        cleanup?: {
+          targets?: Record<string, {
+            state?: string
+            attempts?: number
+            nextRetryAt?: number
+            cleanupSentAt?: number
+            cleanupItemFingerprint?: string
+          }>
+        }
+      }>
+    }
+    const targetRecord = persisted.cards?.['chat-root']?.cleanup?.targets?.['chat-pm']
+    assert.equal(targetRecord?.state, 'waiting_items')
+    assert.equal(targetRecord?.attempts, 3, 'legacy waiting_items attempts=3 is preserved')
+    assert.equal(targetRecord?.nextRetryAt, nextRetryAt, 'legacy waiting_items nextRetryAt backoff is preserved')
+    assert.equal(targetRecord?.cleanupSentAt, undefined)
+    assert.equal(targetRecord?.cleanupItemFingerprint, undefined)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
 test('taskflow_report keeps same-body silent/woken modes independent in both orders and blocked ignores notify:false', async () => {
   const runOrder = async (order: 'silent-first' | 'notify-first'): Promise<void> => {
     const key = await storageKeyOf()

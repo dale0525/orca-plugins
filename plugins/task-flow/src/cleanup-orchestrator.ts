@@ -1551,8 +1551,13 @@ function applyTargetAction(input: {
 }): void {
   const { action, record, readiness, chatId, now, cleanupSent, sendCleanup, issues } = input
   const attempts = Math.max(0, Math.floor(record.attempts ?? 0))
-  const openCount = readiness.openItemsCount ?? 0
+  const itemsKnown = !readiness.itemsUnknown && readiness.openItemsCount !== null
+  const openCount = itemsKnown ? Math.max(0, readiness.openItemsCount ?? 0) : 0
   const openIds = readiness.openItemIds ?? []
+  const hadMinimalCleanupEvidence =
+    record.cleanupSentAt !== undefined ||
+    record.cleanupItemFingerprint !== undefined ||
+    (record.state === 'waiting_items' && attempts > 0)
 
   if (action.action === 'close_now') {
     if (action.alreadyClosed) {
@@ -1601,8 +1606,10 @@ function applyTargetAction(input: {
     record.nextRetryAt = action.nextRetryAt
     record.lastReasonKind = action.category
     record.lastReasonText = sanitizeReasonText(action.reasonText, chatId)
-    if (openCount > 0) record.openItemIds = [...openIds]
-    else delete record.openItemIds
+    if (itemsKnown) {
+      if (openCount > 0) record.openItemIds = [...openIds]
+      else delete record.openItemIds
+    }
     issues.push({
       chatId,
       kind: issueKindForCategory(action.category),
@@ -1633,7 +1640,7 @@ function applyTargetAction(input: {
     readiness.activeWorkerCount > 0 ||
     readiness.runningOrWaitingAgent ||
     readiness.pendingNeedsYouItemIds.length > 0 ||
-    readiness.itemsUnknown ||
+    !itemsKnown ||
     readiness.unreadUnknown
       ? 'safety'
       : openCount > 0
@@ -1644,9 +1651,12 @@ function applyTargetAction(input: {
   // block can never be auto-archived as a platform lock.
   record.lastReasonKind = 'blocked'
   record.lastReasonText = reasonText
-  delete record.nextRetryAt
-  if (openCount > 0) record.openItemIds = [...openIds]
-  else delete record.openItemIds
+  if (!hadMinimalCleanupEvidence) delete record.nextRetryAt
+  // Never erase previously known open items because this round's probe was null/unknown.
+  if (itemsKnown) {
+    if (openCount > 0) record.openItemIds = [...openIds]
+    else delete record.openItemIds
+  }
   issues.push({
     chatId,
     kind: issueKindForCategory(category),
