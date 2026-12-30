@@ -1225,7 +1225,16 @@ export type RawWorkerShow = {
     agentTerminalHandle?: string | null
     effects?: { kind?: string; sessionId?: string | null; id?: string | null }[] | null
     /** The worker's own launch parameters, including the repo it was created against. */
-    startOptions?: { repo?: string | null; resolvedWorktreeId?: string | null } | null
+    startOptions?: {
+      repo?: string | null
+      resolvedWorktreeId?: string | null
+      /** Orca 1.4.326+ carries the resolved agent/model/effort here. */
+      launch?: {
+        effective?: { agent?: string | null; model?: string | null; effort?: string | null } | null
+      } | null
+      /** Orca's admitted runtime summary, another real carrier of the model/effort. */
+      runtime?: { source?: string | null; model?: string | null; effort?: string | null } | null
+    } | null
   }
   /**
    * Orca's read-only projection. A succeeded worker whose terminal a follow-up dispatch took over
@@ -1234,6 +1243,8 @@ export type RawWorkerShow = {
    * dispatch that left `worker-list` still runs in.
    */
   projection?: {
+    /** The provider/model Orca projects for the dispatch; null for terminal-reusing dispatches. */
+    provider?: { id?: string | null; model?: string | null } | null
     workspace?: { id?: string | null } | null
     liveness?: { verdict?: string | null; reason?: string | null; observedAt?: string | number | null } | null
     resource?: { state?: string | null; terminalState?: string | null } | null
@@ -1243,7 +1254,7 @@ export type RawWorkerShow = {
   } | null
   /** The terminal resource, whose `worktreeId` names the worktree the worker runs in. */
   terminalResource?: { worktreeId?: string | null } | null
-  /** The launch block carries the resolved agent and model the worker runs with. */
+  /** Legacy pre-1.4.326 shape: the launch block carried the resolved agent and model. */
   launch?: {
     effective?: { agent?: string | null; model?: string | null }
   } | null
@@ -1256,6 +1267,25 @@ export type RawWorkerShow = {
     addressable?: boolean | null
     agentWait?: unknown
   } | null
+}
+
+/**
+ * Resolve the model a `worker-show --full` detail reports. Orca 1.4.326 nests it at
+ * `worker.startOptions.launch.effective.model`; older CLIs used the top-level
+ * `launch.effective.model`, and terminal-reusing dispatches may only carry
+ * `worker.startOptions.runtime.model` or `projection.provider.model`.
+ */
+export function workerModelOf(detail: RawWorkerShow | null | undefined): string | null {
+  const candidates = [
+    detail?.worker?.startOptions?.launch?.effective?.model,
+    detail?.worker?.startOptions?.runtime?.model,
+    detail?.projection?.provider?.model,
+    detail?.launch?.effective?.model,
+  ]
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) return candidate.trim()
+  }
+  return null
 }
 
 export type RawAgent = {
@@ -2409,6 +2439,9 @@ export const WORKER_ROUTE_RESOLVED_FROM_LOCAL_AGENT = '__local_default_agent__'
  * `taskflow_resolve_worker_route(profile)` 的返回：扁平 `cliArgs`（白名单，防 shell 注入），
  * 只读、不触发任何派发动作。
  */
+export const WORKER_ROUTE_CLI_ARGS_USAGE_NOTE =
+  'cliArgs 仅用于新建 Worker，不可与 --terminal 复用参数同传（--agent/--model/--effort 与 --terminal 互斥）。'
+
 export type WorkerRouteResolveResult = {
   ok: boolean
   /** 调用方请求的 profile 名（原样回显）。 */
@@ -2420,11 +2453,17 @@ export type WorkerRouteResolveResult = {
   effort?: string
   /** 固定白名单扁平数组，例如 `['--agent=example','--model=provider/model','--effort=high']`。 */
   cliArgs: string[]
+  /** 当前 worker-routes.json 内容的 SHA-256（缺失时为 `absent`），便于调用方检测配置变更。 */
+  revision: WorkerRoutesRevision
+  /** 使用提醒：cliArgs 仅用于新建 Worker，不可与 --terminal 复用参数同传。 */
+  usageNote?: string
   warnings: WorkerRouteWarning[]
 }
 
 /** 一只只读 MCP 工具的输入；`worktree` 为可选工作区选择器（如 current / path:...）。 */
 export type WorkerRouteResolveInput = { profile: string; worktree?: string }
+/** `taskflow_list_worker_routes` 的可选工作区作用域输入。 */
+export type WorkerRouteListInput = { worktree?: string }
 
 /** 由已解析路由生成扁平 `cliArgs`：`effort` 仅在 `model` 存在时出现；每项都是不可再拆的单一 token。 */
 export function buildWorkerRouteCliArgs(route: { agent: string; model?: string; effort?: string }): string[] {

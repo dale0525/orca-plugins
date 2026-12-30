@@ -3547,6 +3547,61 @@ test('#28 buildWorkerNode 的 agent 兜底不再误填状态字符串，优先�
   assert.notEqual(workerNode.agent, 'working')
 })
 
+test('B2 worker model reads the 1.4.326 nested launch path, falls back to legacy top-level, and is null when absent', () => {
+  const baseDetail = chainInput().workerDetails.ctx_exp!
+  const cases: { name: string; detail: (typeof baseDetail); expected: string | null }[] = [
+    {
+      name: 'new nested path',
+      detail: {
+        ...baseDetail,
+        worker: {
+          ...baseDetail.worker,
+          startOptions: {
+            launch: { effective: { agent: 'pi', model: 'provider/model', effort: 'high' } },
+          },
+        },
+      },
+      expected: 'provider/model',
+    },
+    {
+      name: 'runtime fallback',
+      detail: {
+        ...baseDetail,
+        worker: { ...baseDetail.worker, startOptions: { runtime: { model: 'provider/runtime', effort: 'low' } } },
+      },
+      expected: 'provider/runtime',
+    },
+    {
+      name: 'projection provider fallback',
+      detail: { ...baseDetail, projection: { provider: { id: 'pi', model: 'provider/projection' } } },
+      expected: 'provider/projection',
+    },
+    {
+      name: 'legacy top-level launch',
+      detail: { ...baseDetail, launch: { effective: { agent: 'pi', model: 'legacy/model' } } },
+      expected: 'legacy/model',
+    },
+    {
+      name: 'missing model',
+      detail: baseDetail,
+      expected: null,
+    },
+  ]
+  for (const entry of cases) {
+    const graph = buildGraph(
+      chainInput({
+        workerDetails: { ...chainInput().workerDetails, ctx_exp: entry.detail },
+      }),
+    )
+    const nodes = graph.trees[0]!.flowNodes
+    const workerNode = nodes.find((node) => node.nodeId === 'worker:ctx_exp')!
+    const expNode = nodes.find((node) => node.nodeId === 'session:chat-exp')!
+    assert.equal(workerNode.model, entry.expected, `${entry.name}: worker flow node model`)
+    assert.equal(expNode.model, entry.expected, `${entry.name}: owning bot model`)
+    assert.equal(expNode.directActiveWorkers?.[0]?.model ?? null, entry.expected, `${entry.name}: active worker summary model`)
+  }
+})
+
 test('#28 planned/idle 且 isDelivered=false 时不再显示为「本轮已交付」', () => {
   const graph = buildGraph(
     chainInput({

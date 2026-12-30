@@ -8,8 +8,10 @@
 // 0600 原子替换。dataDir 为宿主给定的可信 userData，原样透传给文件层的读写 options 做逐级受信根校验。
 import { createHash } from 'node:crypto'
 import {
+  WORKER_ROUTE_CLI_ARGS_USAGE_NOTE,
   WORKER_ROUTE_RESOLVED_FROM_LOCAL_AGENT,
   WORKER_ROUTE_VARIANT_EFFORT_MESSAGE,
+  WORKER_ROUTES_REVISION_ABSENT,
   WORKER_ROUTES_SCHEMA_VERSION,
   buildWorkerRouteCliArgs,
   buildWorkerRouteHealth,
@@ -682,14 +684,28 @@ export function createWorkerRoutesService(input: {
     // 入参不再 trim：首尾空白永远无法与文档键精确命中，直接拒绝。
     if (validateWorkerRouteProfileName(requested) !== null) {
       warn(warnings, 'invalid_profile')
-      return { ok: false, profile: requested, resolvedFrom: '', cliArgs: [], warnings }
+      return {
+        ok: false,
+        profile: requested,
+        resolvedFrom: '',
+        cliArgs: [],
+        revision: WORKER_ROUTES_REVISION_ABSENT,
+        warnings,
+      }
     }
     const profile = requested
     const rawWorktree = routeInput?.worktree !== undefined ? routeInput.worktree : ctx.worktree
     const worktreeCheck = normalizedWorktree(rawWorktree)
     if (!worktreeCheck.ok) {
       warn(warnings, 'invalid_worktree')
-      return { ok: false, profile, resolvedFrom: '', cliArgs: [], warnings }
+      return {
+        ok: false,
+        profile,
+        resolvedFrom: '',
+        cliArgs: [],
+        revision: WORKER_ROUTES_REVISION_ABSENT,
+        warnings,
+      }
     }
     const effectiveCtx: WorkerRoutesContext = worktreeCheck.worktree ? { worktree: worktreeCheck.worktree } : {}
     const effective = await readEffective()
@@ -702,6 +718,7 @@ export function createWorkerRoutesService(input: {
         profile,
         resolvedFrom: WORKER_ROUTE_RESOLVED_FROM_LOCAL_AGENT,
         cliArgs: [],
+        revision: effective.revision,
         warnings,
       }
     }
@@ -770,6 +787,8 @@ export function createWorkerRoutesService(input: {
             ...(cached.model ? { model: cached.model } : {}),
             ...(cached.effort ? { effort: cached.effort } : {}),
           }),
+          revision: effective.revision,
+          usageNote: WORKER_ROUTE_CLI_ARGS_USAGE_NOTE,
           warnings,
         }
       }
@@ -779,6 +798,7 @@ export function createWorkerRoutesService(input: {
         profile,
         resolvedFrom: WORKER_ROUTE_RESOLVED_FROM_LOCAL_AGENT,
         cliArgs: [],
+        revision: effective.revision,
         warnings,
       }
     }
@@ -817,6 +837,8 @@ export function createWorkerRoutesService(input: {
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
       }),
+      revision: effective.revision,
+      usageNote: WORKER_ROUTE_CLI_ARGS_USAGE_NOTE,
       warnings,
     }
   }

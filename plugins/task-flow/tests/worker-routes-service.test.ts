@@ -133,6 +133,7 @@ test('cold start with no trusted agent reports ok:false and never invents argume
   assert.equal(resolved.ok, false)
   assert.deepEqual(resolved.cliArgs, [])
   assert.equal(resolved.agent, undefined)
+  assert.equal(resolved.revision, WORKER_ROUTES_REVISION_ABSENT)
   assert.ok(resolved.warnings.some((warning) => warning.code === 'no_trusted_agent'))
   const listed = await service.listWorkerRoutes()
   assert.equal(listed.ok, false)
@@ -159,6 +160,8 @@ test('an exact profile hit returns resolvedFrom plus a flat argv with a slash mo
   assert.equal(resolved.model, 'provider/model')
   assert.equal(resolved.effort, 'high')
   assert.deepEqual(resolved.cliArgs, ['--agent=example', '--model=provider/model', '--effort=high'])
+  assert.equal(resolved.revision, WORKER_ROUTES_V1_EXAMPLE_REVISION, 'resolve echoes the current file revision')
+  assert.match(resolved.usageNote ?? '', /--terminal/)
   assert.ok(
     resolved.cliArgs.every((arg) => /^--[a-z]+=[^ ]+$/.test(arg)),
     'every argv item is a single token, never a shell fragment',

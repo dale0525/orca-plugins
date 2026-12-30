@@ -95,9 +95,17 @@ test('tools/list exposes both read-only route tools with a closed input schema',
   const resolveProps = resolve.properties as Record<string, Record<string, unknown>>
   assert.equal(resolveProps.profile?.type, 'string')
   assert.equal(resolveProps.worktree?.type, 'string')
+  const resolveTool = listed.result.tools.find((tool) => tool.name === 'taskflow_resolve_worker_route') as {
+    description?: string
+  }
+  assert.ok(resolveTool.description?.includes('--terminal'), 'resolve description warns cliArgs cannot pair with --terminal')
   const list = byName.get('taskflow_list_worker_routes')!
   assert.equal(list.required, undefined, 'listing takes no required input')
   assert.equal(list.additionalProperties, false)
+  const listProps = list.properties as Record<string, Record<string, unknown>>
+  assert.equal(listProps.worktree?.type, 'string')
+  assert.equal(listProps.worktree?.minLength, 1)
+  assert.equal(listProps.worktree?.maxLength, 512)
 })
 
 test('resolve forwards the validated profile and returns the contract payload unchanged', async () => {
@@ -167,6 +175,10 @@ test('both route tools reject malformed input without reaching the service', asy
     { name: 'taskflow_resolve_worker_route', args: { profile: '--flag' } },
     { name: 'taskflow_resolve_worker_route', args: { profile: 'a/b' } },
     { name: 'taskflow_list_worker_routes', args: { profile: 'review' } },
+    { name: 'taskflow_list_worker_routes', args: { worktree: '' } },
+    { name: 'taskflow_list_worker_routes', args: { worktree: ' current' } },
+    { name: 'taskflow_list_worker_routes', args: { worktree: '--flag' } },
+    { name: 'taskflow_list_worker_routes', args: { worktree: 'x'.repeat(513) } },
     { name: 'taskflow_list_worker_routes', args: 'not-an-object' },
   ]
   for (const entry of invalid) {
@@ -179,7 +191,9 @@ test('both route tools reject malformed input without reaching the service', asy
   assert.equal(validateWorkerRouteResolveInput({ profile: 'default' }).ok, true)
   assert.equal(validateWorkerRouteListInput(undefined).ok, true)
   assert.equal(validateWorkerRouteListInput({}).ok, true)
-  assert.equal(validateWorkerRouteListInput({ worktree: 'x' }).ok, false, 'listing takes no workspace input')
+  const listedScope = validateWorkerRouteListInput({ worktree: 'path:/repo/wt' })
+  assert.equal(listedScope.ok, true)
+  if (listedScope.ok) assert.equal(listedScope.value.worktree, 'path:/repo/wt')
 })
 
 test('the read-only route tools never touch a dispatching tool', async () => {
@@ -279,6 +293,8 @@ test('end to end: the real service answers both tools with the configured route 
   assert.equal(resolved.ok, true)
   assert.equal(resolved.resolvedFrom, 'review')
   assert.deepEqual(resolved.cliArgs, ['--agent=example', '--model=provider/model', '--effort=high'])
+  assert.match(resolved.revision as string, /^[0-9a-f]{64}$/)
+  assert.ok(String(resolved.usageNote ?? '').includes('--terminal'))
   assert.deepEqual(resolved.warnings, [])
 
   const fallback = payload(await call(handle, 'taskflow_resolve_worker_route', { profile: 'unknown-profile' }))
@@ -332,4 +348,22 @@ test('resolve accepts an optional validated worktree scope and forwards it verba
   const valid = validateWorkerRouteResolveInput({ profile: 'default', worktree: 'path:/repo/wt' })
   assert.equal(valid.ok, true)
   if (valid.ok) assert.equal(valid.value.worktree, 'path:/repo/wt')
+})
+
+test('list accepts an optional validated worktree scope and forwards it verbatim', async () => {
+  const calls: Call[] = []
+  const tools = recordingTools({
+    async listWorkerRoutes(input) {
+      calls.push({ tool: 'listWorkerRoutes', input })
+      return { ok: true, routes: [], revision: 'absent', warnings: [] }
+    },
+  })
+  const handle = createMcpMessageHandler({ tools })
+  const response = await call(handle, 'taskflow_list_worker_routes', { worktree: 'current' })
+  assert.equal(response.result?.isError, undefined)
+  assert.deepEqual(calls, [{ tool: 'listWorkerRoutes', input: { worktree: 'current' } }])
+
+  const empty = await call(handle, 'taskflow_list_worker_routes')
+  assert.equal(empty.result?.isError, undefined)
+  assert.deepEqual(calls[1], { tool: 'listWorkerRoutes', input: {} }, 'empty args stay an empty object')
 })

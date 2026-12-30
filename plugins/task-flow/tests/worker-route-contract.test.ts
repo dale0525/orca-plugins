@@ -134,6 +134,8 @@ test('probe state and resolve results express degrade-not-fabricate without inve
     model: 'provider/model',
     effort: 'high',
     cliArgs: buildWorkerRouteCliArgs({ agent: 'example', model: 'provider/model', effort: 'high' }),
+    revision: WORKER_ROUTES_V1_EXAMPLE_REVISION,
+    usageNote: 'cliArgs 仅用于新建 Worker，不可与 --terminal 复用参数同传（--agent/--model/--effort 与 --terminal 互斥）。',
     warnings: [],
   }
   assert.equal(result.profile, 'review')

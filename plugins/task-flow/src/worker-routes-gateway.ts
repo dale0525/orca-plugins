@@ -161,6 +161,7 @@ export function createWorkerRoutesGateway(deps: {
           profile: input?.profile ?? '',
           resolvedFrom: '',
           cliArgs: [],
+          revision: WORKER_ROUTES_REVISION_ABSENT,
           warnings: [INVALID_WORKTREE_WARNING],
         }
       }
@@ -171,6 +172,7 @@ export function createWorkerRoutesGateway(deps: {
           profile: input?.profile ?? '',
           resolvedFrom: '',
           cliArgs: [],
+          revision: WORKER_ROUTES_REVISION_ABSENT,
           warnings: [WORKER_ROUTE_UNAVAILABLE_WARNING],
         }
       }
