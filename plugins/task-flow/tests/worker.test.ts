@@ -153,6 +153,10 @@ type FakeState = {
   itemsFailBots: string[]
   /** When true, the read-only binding-table probe fails (conservative unbind send). */
   bindingsCheckedFails: boolean
+  /** Every path the read-only binding-table probe was asked for. */
+  bindingsCheckedPaths: string[]
+  /** When true, `botItemsForChat` throws instead of returning an unknown probe. */
+  botItemsForChatThrows: boolean
   /** Chat ids whose paged per-chat `bot item` probe should report unknown (a transient probe hiccup). */
   itemsForChatUnknown: Set<string>
   /** Read-only probes that fail this round (empty list + probeFailures flag), like a real CLI hiccup. */
@@ -252,6 +256,9 @@ function state(): FakeState {
     agents: [],
     inbox: [],
     bindings: [],
+    bindingsCheckedFails: false,
+    bindingsCheckedPaths: [],
+    botItemsForChatThrows: false,
     repos: [],
     repoListError: null,
     botChatsFail: false,
@@ -337,6 +344,7 @@ function fakeCli(target: FakeState): OrcaCli {
     },
     async botItemsForChat(botId, chatId) {
       target.itemsFetch[botId] = (target.itemsFetch[botId] ?? 0) + 1
+      if (target.botItemsForChatThrows) throw new Error('synthetic item probe failure')
       const wanted = chatId.replace(/^(?:orca_session_id:|session:|chat:)/i, '').toLowerCase()
       if (target.itemsForChatUnknown.has(wanted)) return { ok: false, items: [], unknown: true }
       if (target.itemsFailBots.includes(botId)) return { ok: false, items: [], unknown: true }
@@ -412,7 +420,8 @@ function fakeCli(target: FakeState): OrcaCli {
     async readBindings() {
       return clone(target.bindings)
     },
-    async readBindingsChecked() {
+    async readBindingsChecked(path) {
+      target.bindingsCheckedPaths.push(path)
       return target.bindingsCheckedFails
         ? { ok: false, rows: [] }
         : { ok: true, rows: clone(target.bindings) }
@@ -10642,7 +10651,7 @@ test('taskflow_report rejects forged/unbound chats, redacts leaked paths and def
     assert.equal(binding.deliveredAt, undefined, 'blocked does not set deliveredAt')
     assert.equal(binding.deliveredKind, undefined)
     assert.doesNotMatch(binding.currentAction ?? '', /\/opt\/tools\/run\.sh/, 'a leaked path never reaches currentAction')
-    assert.match(binding.currentAction ?? '', /阻塞·需介入/, 'the redacted summary falls back to the status label')
+    assert.match(binding.currentAction ?? '', /调用失败：运行 \[路径已脱敏\] 报错找不到/, 'the summary is the redacted body first line')
   } finally {
     await worker.deactivate()
   }
@@ -10693,13 +10702,27 @@ test('taskflow_report redacts leaks from the subject, sourceBot and the persiste
       sourceBot: 'PM /opt/tools/run.sh',
     })
     assert.equal(report.result.ok, true)
+    const handoffsAfterFirst = target.handoffs.length
     const handoff = target.handoffs.at(-1)!
     assert.doesNotMatch(handoff.subject, /\/opt\/tools\/run\.sh/, 'a leaked path in subject/sourceBot is redacted')
-    assert.equal(handoff.subject, '[task-flow:report] 来自「下游 Bot」：最终交付', 'both leaked fields fall back safely')
+    assert.equal(handoff.subject, '[task-flow:report] 来自「PM [路径已脱敏]」：交付结果 [路径已脱敏]', 'both leaked fields are redacted in place')
     assert.doesNotMatch(handoff.body, /\/opt\/tools\/run\.sh/, 'the body never carries the leaked path')
+    assert.doesNotMatch(handoff.payload ?? '', /\/opt\/tools\/run\.sh/, 'the payload never carries the leaked path')
+    assert.doesNotMatch(JSON.stringify(report.result), /\/opt\/tools\/run\.sh/, 'the tool response never carries the leaked path')
+    const reportAgain = await mcpCall(url, 'taskflow_report', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      body: '交付完成',
+      subject: '交付结果 /opt/tools/run.sh',
+      kind: 'final',
+      sourceBot: 'PM /opt/tools/run.sh',
+    })
+    assert.equal(reportAgain.result.idempotent, true, JSON.stringify(reportAgain.result))
+    assert.equal(reportAgain.result.redacted, true, 'idempotent replay keeps the same redacted flag')
+    assert.equal(target.handoffs.length, handoffsAfterFirst, 'idempotent replay never re-mails')
     const binding = bindingOf()
     assert.doesNotMatch(binding.currentAction ?? '', /\/opt\/tools\/run\.sh/, 'the persisted currentAction is redacted')
-    assert.equal(binding.currentAction, '最终交付', 'the redacted summary falls back to the status label')
+    assert.equal(binding.currentAction, '交付完成', 'the summary comes from the redacted body first line')
   } finally {
     await worker.deactivate()
   }
@@ -12264,5 +12287,300 @@ test('unbind mail is conservatively sent when a binding row remains or the probe
     } finally {
       await worker.deactivate()
     }
+  }
+})
+
+test('R1 P1-4: answerDecision keeps pending state without a real new-chat id, then resumes from the receipt without resending', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.chatsByBot['bot-pm'] = [
+    { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: true },
+  ]
+  target.handoffReceipt = { message: 'chat-root', messageId: 'msg-request' }
+  const { worker, runtime } = await mountWithActiveBinding(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(runtime)
+    const requested = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '选择承接方案',
+      options: [{ label: '方案 X' }],
+      sourceBot: 'PM',
+    })
+    assert.equal(requested.result.ok, true)
+    const decisionId = String(requested.result.decisionId)
+    const handoffsAfterRequest = target.handoffs.length
+    target.handoffReceipt = { message: '', messageId: 'msg-pending-answer' }
+    target.inbox = []
+    const pending = await mcpCall(url, 'taskflow_answer_decision', { decisionId, answer: '采用方案 X' })
+    assert.equal(pending.result.ok, true)
+    assert.equal(pending.result.status, 'pending')
+    assert.equal(pending.result.routedToChatId, null)
+    const persistedPending = (persistedState(worker).decisions as Array<{
+      decisionId: string
+      status: string
+      routedToChatId?: string
+      pendingRoute?: { messageId?: string }
+    }>).find((row) => row.decisionId === decisionId)
+    assert.equal(persistedPending?.status, 'open')
+    assert.equal(persistedPending?.routedToChatId, undefined)
+    assert.equal(persistedPending?.pendingRoute?.messageId, 'msg-pending-answer')
+    const bindingsAfterPending = (persistedState(worker).bindings as StoredBinding[])
+    assert.equal(bindingsAfterPending.some((row) => row.targetChatId === 'chat-recovered'), false)
+
+    target.inbox = [
+      {
+        id: 'msg-pending-answer',
+        from_handle: 'orca_session_id:chat-pm',
+        to_handle: 'orca_session_id:chat-recovered',
+        type: 'handoff',
+        read: 0,
+        created_at: new Date(NOW).toISOString(),
+      },
+    ]
+    const recovered = await mcpCall(url, 'taskflow_answer_decision', { decisionId, answer: '采用方案 X' })
+    assert.equal(recovered.result.ok, true)
+    assert.equal(recovered.result.status, 'resolved')
+    assert.equal(recovered.result.routedToChatId, 'chat-recovered')
+    assert.equal(target.handoffs.length, handoffsAfterRequest + 1, 'receipt recovery never sends a second answer')
+    const bindings = persistedState(worker).bindings as StoredBinding[]
+    assert.equal(
+      bindings.some((row) => row.targetChatId === 'chat-recovered' && row.status === 'active'),
+      true,
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R1 P1-4: a duplicate answer receipt onto an existing pair never clears delivery evidence', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.chatsByBot['bot-pm'] = [
+    { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: true },
+  ]
+  target.handoffReceipt = { message: 'chat-root', messageId: 'msg-request' }
+  const { worker, runtime } = await mountWithActiveBinding(target, {
+    deliveredAt: NOW - 5000,
+    deliveredMessageId: 'msg-delivered-old',
+    deliveredKind: 'handoff',
+    dispatchKey: 'sha256:old-evidence',
+    lastRequestId: 'req-old',
+    dispatchGeneration: 7,
+  })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(runtime)
+    const requested = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '重复回执测试',
+      options: [{ label: '继续' }],
+      sourceBot: 'PM',
+    })
+    const decisionId = String(requested.result.decisionId)
+    target.handoffReceipt = { message: 'chat-pm', messageId: 'msg-duplicate' }
+    const answered = await mcpCall(url, 'taskflow_answer_decision', { decisionId, answer: '继续' })
+    assert.equal(answered.result.ok, true)
+    const binding = (persistedState(worker).bindings as StoredBinding[]).find(
+      (row) => row.targetChatId === 'chat-pm',
+    )
+    assert.equal(binding?.deliveredAt, NOW - 5000)
+    assert.equal(binding?.deliveredMessageId, 'msg-delivered-old')
+    assert.equal(binding?.deliveredKind, 'handoff')
+    assert.equal(binding?.dispatchKey, 'sha256:old-evidence')
+    assert.equal(binding?.lastRequestId, 'req-old')
+    assert.equal((binding as StoredBinding & { dispatchGeneration?: number })?.dispatchGeneration, 7)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R1 P2-1: an already-relayed unread reply never re-wakes after the cooldown', async () => {
+  const alertId = 'reply_arrived_unrelayed:chat-root:reply-wd-dedup'
+  let clock = NOW
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.inbox = [
+    {
+      id: 'reply-wd-dedup',
+      from_handle: 'orca_session_id:chat-pm',
+      to_handle: 'orca_session_id:chat-root',
+      type: 'reply',
+      subject: '完成了调研',
+      read: 0,
+      created_at: new Date(NOW - 10 * 60_000).toISOString(),
+    },
+  ]
+  const { worker } = await mount(target, { now: () => clock })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const first = await worker.request('taskflow.runWatchdogNow', {})
+    assert.equal(first.ok, true)
+    const firstHandoffs = target.handoffs.filter((entry) => (entry.subject ?? '').includes('回信待转达'))
+    assert.equal(firstHandoffs.length, 1)
+    const firstState = (storedWatchdog(worker) as Record<string, { attempts?: number; relayDeliveredAt?: number }>)[alertId]
+    assert.equal(firstState?.attempts, 1)
+    assert.equal(typeof firstState?.relayDeliveredAt, 'number')
+
+    clock += 16 * 60_000
+    await worker.request('taskflow.runWatchdogNow', {})
+    const secondHandoffs = target.handoffs.filter((entry) => (entry.subject ?? '').includes('回信待转达'))
+    assert.equal(secondHandoffs.length, 1, 'the same unread message is never re-woken every cooldown')
+    const secondState = (storedWatchdog(worker) as Record<string, { attempts?: number; relayDeliveredAt?: number }>)[alertId]
+    assert.equal(secondState?.attempts, 1)
+    assert.equal(secondState?.relayDeliveredAt, firstState?.relayDeliveredAt)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R1 P1-7: unbind probes fail safe on a wrong target file or an Item-probe exception', async () => {
+  const run = async (mode: 'wrong-file' | 'item-throw') => {
+    const target = state()
+    keepRootOpen(target)
+    settleDownstreamWorker(target)
+    target.itemsByBot['bot-orch'] = [
+      { uid: 'item-root', title: '根 Item', status: 'done', chat: { id: 'chat-root' } },
+    ]
+    target.bindings = []
+    if (mode === 'item-throw') target.botItemsForChatThrows = true
+    const { worker, runtime } = await mount(target)
+    try {
+      await settle(worker)
+      await worker.request('taskflow.saveSettings', {
+        orchestratorBot: 'Orch',
+        ...(mode === 'wrong-file' ? { bindingFilePath: '/other/session-bindings.md' } : {}),
+      })
+      await worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
+      target.chatsByBot['bot-pm'] = [
+        { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: true },
+      ]
+      await runtime()?.refresh()
+      const unbinds = target.handoffs.filter((handoff) => (handoff.subject ?? '').includes('[task-flow:unbind]'))
+      assert.equal(unbinds.length, 1, `${mode}: conservative fallback still sends unbind`)
+      if (mode === 'wrong-file') {
+        assert.equal(
+          target.bindingsCheckedPaths.some((path) => path === '/other/session-bindings.md'),
+          false,
+          'a global bindingFilePath is never trusted as the target Bot file',
+        )
+      }
+    } finally {
+      await worker.deactivate()
+    }
+  }
+  await run('wrong-file')
+  await run('item-throw')
+})
+
+
+test('R1 P1-3: requestDecision rejects an explicit sourceBot that differs from the active binding targetBot', async () => {
+  const target = state()
+  keepRootOpen(target)
+  const { worker, runtime } = await mountWithActiveBinding(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(runtime)
+    const forged = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '伪造来源',
+      options: [{ label: '继续' }],
+      sourceBot: 'OtherBot',
+    })
+    assert.equal(forged.result.ok, false)
+    assert.match(String(forged.result.error), /targetBot|sourceBot/)
+    assert.equal(target.handoffs.length, 0, 'a forged sourceBot is rejected before any handoff')
+    const bound = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '合法来源',
+      options: [{ label: '继续' }],
+    })
+    assert.equal(bound.result.ok, true)
+    const payload = JSON.parse(String(target.handoffs.at(-1)?.payload)) as { sourceBot?: string }
+    assert.equal(payload.sourceBot, 'PM', 'omitted sourceBot comes from the active binding')
+    const handoffsAfterBound = target.handoffs.length
+    const duplicateForged = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '合法来源',
+      options: [{ label: '继续' }],
+      sourceBot: 'OtherBot',
+    })
+    assert.equal(duplicateForged.result.ok, false, 'a duplicate request cannot bypass sourceBot ownership')
+    assert.equal(target.handoffs.length, handoffsAfterBound)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+
+test('R1 P1-6: a historical 512-char truncated dispatchKey never dedups a changed long-body dispatch', async () => {
+  const longBody = `超长正文 ${'逐条执行。'.repeat(700)}`
+  const oldLegacyKey = JSON.stringify(['chat-root', 'pm', '长任务', longBody, 'chat-a', '主题', '动作'])
+  const key = await storageKeyOf()
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.chatsByBot['bot-pm'] = [
+    { id: 'chat-a', title: '旧承接', lastActivityAt: NOW - 2000, home: false, closed: false },
+    { id: 'chat-b', title: '新承接', lastActivityAt: NOW - 2000, home: false, closed: false },
+  ]
+  target.handoffReceipt = { message: 'chat-b', messageId: 'msg-new-dispatch' }
+  const host = mockHost({
+    settings: { orchestratorBot: 'Orch' },
+    storage: {
+      [key]: {
+        cards: {},
+        watchdog: {},
+        todos: [],
+        onboardingOpened: true,
+        decisions: [],
+        bindings: [
+          {
+            sessionId: 'chat-root',
+            targetChatId: 'chat-a',
+            targetBot: 'PM',
+            status: 'active',
+            roleTopic: '长任务',
+            currentAction: '动作',
+            dispatchKey: oldLegacyKey.slice(0, 512),
+            updatedAt: NOW,
+          },
+        ],
+      },
+    },
+  })
+  const { worker, runtime } = await mount(target, { host, mcpPort: 0 })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(runtime)
+    const before = target.handoffs.length
+    const dispatched = await mcpCall(url, 'taskflow_dispatch', {
+      sessionId: 'chat-root',
+      targetBot: 'PM',
+      roleTopic: '长任务',
+      body: longBody,
+      chatId: 'chat-b',
+      subject: '主题',
+      currentAction: '动作',
+    })
+    assert.equal(dispatched.result.ok, true)
+    assert.equal(dispatched.result.idempotent, undefined, 'a truncated legacy prefix never dedups a changed tail')
+    assert.equal(target.handoffs.length, before + 1, 'the changed dispatch really sends')
+    assert.equal(dispatched.result.chatId, 'chat-b')
+  } finally {
+    await worker.deactivate()
   }
 })

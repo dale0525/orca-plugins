@@ -290,6 +290,8 @@ export type WatchdogAlertState = {
   realFailures?: number
   /** Structured permanent target-unreachable failures, counted separately from the 2-strike breaker. */
   unreachableFailures?: number
+  /** Set once a `reply_arrived_unrelayed` handoff was delivered: the same unread mail never re-wakes. */
+  relayDeliveredAt?: number
   /** Consecutive same-reason hard refusals of `auto_close_chat` (looking / temporary busy never count). */
   hardRefusalCount?: number
   /** The refusal signature the current `hardRefusalCount` streak belongs to. */
@@ -2848,6 +2850,11 @@ function stateEntry(alert: WatchdogAlert, previous: WatchdogAlertState | undefin
   if (previous?.permanentlyIgnoredSignature !== undefined) {
     next.permanentlyIgnoredSignature = previous.permanentlyIgnoredSignature
   }
+  // The alert id already pins the exact unread message; a change in unrelated root state must not
+  // forget that this same message was delivered and re-wake it again.
+  if (previous?.relayDeliveredAt !== undefined) {
+    next.relayDeliveredAt = previous.relayDeliveredAt
+  }
   return next
 }
 
@@ -3221,6 +3228,15 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
       next.autoHandled = true
       if (!input.autoDispatch) {
         next.status = 'open'
+        alerts.push(next)
+        continue
+      }
+      if (alert.subKind === 'reply_arrived_unrelayed' && entry.relayDeliveredAt !== undefined) {
+        // The mail is still unread, but this exact message was already relayed successfully. Re-waking
+        // every cooldown forever would spam the orchestrator; the alert stays settled and hidden.
+        next.status = 'auto_dispatched'
+        next.autoHandled = true
+        next.lastActionAt = entry.relayDeliveredAt
         alerts.push(next)
         continue
       }

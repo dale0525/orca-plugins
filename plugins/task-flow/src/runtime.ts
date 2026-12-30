@@ -849,9 +849,11 @@ function bindingDispatchGeneration(binding: StoredBinding | undefined): number |
   return typeof raw === 'number' && Number.isFinite(raw) && raw >= 1 ? Math.trunc(raw) : undefined
 }
 
-/** Caller-facing binding projection: internal idempotency fingerprints never leave the plugin. */
-export function bindingProjectionOf(binding: StoredBinding): Omit<StoredBinding, 'dispatchKey'> {
-  const { dispatchKey: _dispatchKey, ...projection } = binding
+/** Caller-facing binding projection: internal idempotency/recovery credentials never leave the plugin. */
+export function bindingProjectionOf(
+  binding: StoredBinding,
+): Omit<StoredBinding, 'dispatchKey' | 'pendingDecisionRoute'> {
+  const { dispatchKey: _dispatchKey, pendingDecisionRoute: _pendingDecisionRoute, ...projection } = binding
   return projection
 }
 
@@ -894,6 +896,45 @@ export function sanitizeBindings(raw: unknown): StoredBinding[] {
       typeof rawGeneration === 'number' && Number.isFinite(rawGeneration) && rawGeneration >= 1
         ? Math.trunc(rawGeneration)
         : undefined
+    const pendingRaw =
+      record.pendingDecisionRoute && typeof record.pendingDecisionRoute === 'object'
+        ? (record.pendingDecisionRoute as Record<string, unknown>)
+        : null
+    const pendingDecisionId =
+      typeof pendingRaw?.decisionId === 'string' ? pendingRaw.decisionId.trim().slice(0, 128) : ''
+    const pendingAnswer =
+      typeof pendingRaw?.answer === 'string'
+        ? truncateByCodePoints(pendingRaw.answer.trim(), DECISION_TEXT_MAX_LENGTH)
+        : ''
+    const pendingPreviousChatId =
+      typeof pendingRaw?.previousTargetChatId === 'string'
+        ? pendingRaw.previousTargetChatId.trim().slice(0, 128)
+        : ''
+    const pendingTargetBot =
+      typeof pendingRaw?.targetBot === 'string' ? pendingRaw.targetBot.trim().slice(0, 128) : ''
+    const pendingDecisionRoute =
+      pendingDecisionId && pendingAnswer && pendingPreviousChatId && pendingTargetBot
+        ? {
+            decisionId: pendingDecisionId,
+            answer: pendingAnswer,
+            ...(typeof pendingRaw?.messageId === 'string' && pendingRaw.messageId.trim()
+              ? { messageId: pendingRaw.messageId.trim().slice(0, 256) }
+              : {}),
+            ...(typeof pendingRaw?.requestId === 'string' && pendingRaw.requestId.trim()
+              ? { requestId: pendingRaw.requestId.trim().slice(0, 256) }
+              : {}),
+            ...(typeof pendingRaw?.routedToChatId === 'string' && pendingRaw.routedToChatId.trim()
+              ? { routedToChatId: pendingRaw.routedToChatId.trim().slice(0, 128) }
+              : {}),
+            ...(pendingRaw?.wasNewChat === true ? { wasNewChat: true } : {}),
+            previousTargetChatId: pendingPreviousChatId,
+            targetBot: pendingTargetBot,
+            sentAt:
+              typeof pendingRaw?.sentAt === 'number' && Number.isFinite(pendingRaw.sentAt)
+                ? pendingRaw.sentAt
+                : 0,
+          }
+        : null
     const row: StoredBindingWithDispatchGeneration = {
       sessionId,
       targetChatId,
@@ -907,6 +948,7 @@ export function sanitizeBindings(raw: unknown): StoredBinding[] {
       ...(deliveredMessageId ? { deliveredMessageId } : {}),
       ...(deliveredKind ? { deliveredKind } : {}),
       ...(dispatchGeneration !== undefined ? { dispatchGeneration } : {}),
+      ...(pendingDecisionRoute ? { pendingDecisionRoute } : {}),
       updatedAt: typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt) ? record.updatedAt : 0,
     }
     out.push(row)
@@ -979,6 +1021,39 @@ export function sanitizeDecisions(raw: unknown): StoredDecision[] {
     const status =
       record.status === 'resolved' ? 'resolved' : record.status === 'dismissed' ? 'dismissed' : 'open'
     const stamp = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) ? value : 0)
+    const pendingRaw =
+      record.pendingRoute && typeof record.pendingRoute === 'object'
+        ? (record.pendingRoute as Record<string, unknown>)
+        : null
+    const pendingAnswer =
+      status === 'open' && typeof pendingRaw?.answer === 'string'
+        ? truncateByCodePoints(pendingRaw.answer.trim(), DECISION_TEXT_MAX_LENGTH)
+        : ''
+    const pendingPreviousChatId =
+      typeof pendingRaw?.previousTargetChatId === 'string'
+        ? pendingRaw.previousTargetChatId.trim().slice(0, 128)
+        : ''
+    const pendingTargetBot =
+      typeof pendingRaw?.targetBot === 'string' ? pendingRaw.targetBot.trim().slice(0, 128) : ''
+    const pendingRoute =
+      pendingAnswer && pendingPreviousChatId && pendingTargetBot
+        ? {
+            answer: pendingAnswer,
+            ...(typeof pendingRaw?.messageId === 'string' && pendingRaw.messageId.trim()
+              ? { messageId: pendingRaw.messageId.trim().slice(0, 256) }
+              : {}),
+            ...(typeof pendingRaw?.requestId === 'string' && pendingRaw.requestId.trim()
+              ? { requestId: pendingRaw.requestId.trim().slice(0, 256) }
+              : {}),
+            ...(typeof pendingRaw?.routedToChatId === 'string' && pendingRaw.routedToChatId.trim()
+              ? { routedToChatId: pendingRaw.routedToChatId.trim().slice(0, 128) }
+              : {}),
+            ...(pendingRaw?.wasNewChat === true ? { wasNewChat: true } : {}),
+            previousTargetChatId: pendingPreviousChatId,
+            targetBot: pendingTargetBot,
+            sentAt: stamp(pendingRaw?.sentAt),
+          }
+        : null
     const dismissReason =
       status === 'dismissed' && typeof record.dismissReason === 'string'
         ? sanitizeDismissReasonText(record.dismissReason)
@@ -997,6 +1072,7 @@ export function sanitizeDecisions(raw: unknown): StoredDecision[] {
       ...(requestFingerprint ? { requestFingerprint } : {}),
       ...(answer ? { answer } : {}),
       ...(routedToChatId ? { routedToChatId } : {}),
+      ...(pendingRoute ? { pendingRoute } : {}),
       createdAt: stamp(record.createdAt),
       updatedAt: stamp(record.updatedAt),
       ...(status === 'resolved' ? { resolvedAt: stamp(record.resolvedAt) } : {}),
@@ -2920,6 +2996,11 @@ function mergeWatchdogState(
     if ((entry.unreachableFailures ?? 0) !== (before?.unreachableFailures ?? 0)) {
       if (entry.unreachableFailures === undefined) delete next.unreachableFailures
       else next.unreachableFailures = entry.unreachableFailures
+      changed = true
+    }
+    if (entry.relayDeliveredAt !== before?.relayDeliveredAt) {
+      if (entry.relayDeliveredAt === undefined) delete next.relayDeliveredAt
+      else next.relayDeliveredAt = entry.relayDeliveredAt
       changed = true
     }
     // v0.10.0 orphan stop-loss: consecutive hard-refusal streak and legacy-paused marker.
@@ -5891,7 +5972,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
    * `(sessionId, chatId, kind, body)` maps to the message it already sent, so a retry never double-mails.
    * FIFO-bounded; different content always mails again (never silently dropped by a time window).
    */
-  const reportSent = new Map<string, string>()
+  const reportSent = new Map<string, { messageId: string | null; redacted: boolean }>()
   const MAX_REPORT_LEDGER = 200
   /** Operation + request fingerprint -> pending request id whose host outcome is still unknown. */
   const pendingMutationRequests = new Map<string, PendingMutationRequest>()
@@ -8188,10 +8269,19 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     let bindingsConfirmedAbsent = false
     if (sessionKey) {
       const botHomePath = lastBotHomePathByName.get(bot.trim().toLowerCase()) ?? null
-      const bindingsPath = resolveBindingsPath(botHomePath)
-      if (bindingsPath && typeof client.readBindingsChecked === 'function') {
+      const actualBindingsPath = botHomePath
+        ? `${botHomePath.replace(/\/+$/, '')}/memory/session-bindings.md`
+        : null
+      const configuredBindingsPath = settings.bindingFilePath.trim()
+      // Only the target bot's own `memory/session-bindings.md` may prove absence. A global
+      // `bindingFilePath` pointing at some other file must not suppress a real unbind mail.
+      const isActualTargetFile =
+        actualBindingsPath !== null &&
+        (configuredBindingsPath.length === 0 ||
+          normalizePathForCompare(configuredBindingsPath) === normalizePathForCompare(actualBindingsPath))
+      if (isActualTargetFile && typeof client.readBindingsChecked === 'function') {
         try {
-          const probe = await client.readBindingsChecked(bindingsPath)
+          const probe = await client.readBindingsChecked(actualBindingsPath)
           if (probe.ok) {
             bindingsConfirmedAbsent = !probe.rows.some(
               (row) =>
@@ -8594,9 +8684,18 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     chatId: string,
   ): Promise<{ ok: boolean; items: RawItem[]; unknown?: boolean }> => {
     if (typeof client.botItemsForChat === 'function') {
-      return await client.botItemsForChat(botId, chatId)
+      try {
+        return await client.botItemsForChat(botId, chatId)
+      } catch {
+        return { ok: false, items: [], unknown: true }
+      }
     }
-    const raw = await client.botItems(botId, { all: true }).catch(() => [] as RawItem[])
+    let raw: RawItem[]
+    try {
+      raw = await client.botItems(botId, { all: true })
+    } catch {
+      return { ok: false, items: [], unknown: true }
+    }
     if (client.botItemsFailedBots?.().has(botId)) return { ok: false, items: [], unknown: true }
     return {
       ok: true,
@@ -10412,9 +10511,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const existingBinding = stored.bindings.find(
           (binding) =>
             binding.status === 'active' &&
-            (binding.dispatchKey === dispatchKey ||
-              binding.dispatchKey === legacyDispatchKey ||
-              binding.dispatchKey === legacyDispatchKey.slice(0, 512)) &&
+            // Legacy plaintext keys only dedup on exact full equality: a historical 512-char truncation
+            // must keep its binding but never collapse two distinct long bodies into one dispatch.
+            (binding.dispatchKey === dispatchKey || binding.dispatchKey === legacyDispatchKey) &&
             (normalizeSessionId(binding.sessionId) ?? binding.sessionId.toLowerCase()) ===
               (normalizeSessionId(input.sessionId) ?? input.sessionId.toLowerCase()) &&
             binding.targetBot.toLowerCase() === targetBot.toLowerCase() &&
@@ -10586,20 +10685,29 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const prior = reportSent.get(dedupKey)
         if (prior !== undefined) {
           await clearPendingMutationRequest('report', reportFingerprint)
-          return { ok: true, messageId: prior || null, binding: bindingProjectionOf(binding), idempotent: true }
+          return {
+            ok: true,
+            messageId: prior.messageId,
+            binding: bindingProjectionOf(binding),
+            idempotent: true,
+            ...(prior.redacted ? { redacted: true } : {}),
+          }
         }
-        // Redact the same leak class from every field that reaches the handoff or the board, not just body.
-        const sourceBot = redactLeakOrFallback(input.sourceBot?.trim() || binding.targetBot, '下游 Bot')
+        // Every display/persisted field goes through the full credential + path redactor, not only body.
+        const rawSourceBot = input.sourceBot?.trim() || binding.targetBot
+        const sourceBot = redactSensitiveText(rawSourceBot)
         // Delivery target is strictly the binding's orchestrator session; the recipient bot is resolved
         // from the session/bot data, never hardcoded.
         const targetBotName = botNameForChat(binding.sessionId) ?? orchestratorBotIdentity()?.name
         if (!targetBotName) return { ok: false, error: '无法解析编排 Bot，无法代发回传' }
         const statusLabel = REPORT_KIND_LABEL[kind]
-        const subjectTail = redactLeakOrFallback(input.subject?.trim() || statusLabel, statusLabel)
+        const rawSubjectTail = input.subject?.trim() || statusLabel
+        const subjectTail = redactSensitiveText(rawSubjectTail)
         const subject = `${REPORT_MARKER} 来自「${sourceBot}」：${subjectTail}`
         // In-place redaction preserves the report prose while removing paths / commands / secrets.
         const safeBody = redactSensitiveText(input.body)
-        const redacted = safeBody !== input.body
+        const redacted =
+          safeBody !== input.body || subjectTail !== rawSubjectTail || sourceBot !== rawSourceBot
         const body = [
           statusLabel,
           `来源 Bot：${sourceBot}`,
@@ -10647,12 +10755,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           return { ok: false, error: `代发回传失败：${sent.message}` }
         }
         const messageId = sent.messageId ?? null
-        const firstLine =
-          input.body.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim() ?? ''
-        const summary = redactLeakOrFallback(
-          input.subject?.trim() || firstLine || statusLabel,
-          statusLabel,
-        ).slice(0, 300)
+        // Summarise from the already-redacted body: never re-read raw `input.body` after redaction.
+        const firstLine = safeBody.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim() ?? ''
+        const summary = (firstLine || subjectTail || statusLabel).slice(0, 300)
         const latestRequestId = (sent.hostRequestId ?? sent.requestId ?? '').trim()
         const nextBinding = {
           ...applyReportToBinding(binding, {
@@ -10677,7 +10782,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         }
         if (sent.pendingKey) await clearPendingMutationRequestByKey(sent.pendingKey)
         // Remember only after a successful send + persist, so a failed send can always be retried.
-        reportSent.set(dedupKey, messageId ?? '')
+        reportSent.set(dedupKey, { messageId, redacted })
         while (reportSent.size > MAX_REPORT_LEDGER) {
           const oldest = reportSent.keys().next().value
           if (oldest === undefined) break
@@ -10714,6 +10819,20 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         if (!requestBinding) {
           return { ok: false, error: 'chatId 未命中该编排会话的活跃绑定，已拒绝上报决策' }
         }
+        // The active binding is authoritative: a session may only report decisions for its own bound
+        // target bot. An explicit mismatching sourceBot is a forgery signal, not a routing override.
+        const declaredSourceBot = input.sourceBot?.trim() ?? ''
+        const boundSourceBot = requestBinding.targetBot.trim()
+        if (!boundSourceBot) {
+          return { ok: false, error: '该会话的活跃绑定缺少 targetBot，无法上报决策' }
+        }
+        if (declaredSourceBot && declaredSourceBot.toLowerCase() !== boundSourceBot.toLowerCase()) {
+          return {
+            ok: false,
+            error: 'sourceBot 与该编排会话活跃绑定的 targetBot 不一致，已拒绝上报决策',
+          }
+        }
+        const sourceBot = boundSourceBot
         const safeAsk = redactSensitiveText(input.ask)
         const safeOptions = input.options.map((option) => ({
           ...option,
@@ -10758,10 +10877,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             idempotent: true,
             chatId: existing.sessionId,
           }
-        }
-        const sourceBot = input.sourceBot?.trim() || (await sourceBotForChat(input.chatId))
-        if (!sourceBot) {
-          return { ok: false, error: '无法解析来源 Bot，请传入 sourceBot' }
         }
         const stamp = now()
         const pendingDecision = pendingMutationRequests.get(
@@ -10852,6 +10967,252 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           }
         }
         const client = getCli()
+        const bindingKeyOf = (value: Pick<StoredBinding, 'sessionId' | 'targetChatId'>): string =>
+          `${(normalizeSessionId(value.sessionId) ?? value.sessionId.toLowerCase())}\u0000${(normalizeSessionId(value.targetChatId) ?? value.targetChatId.toLowerCase())}`
+        const pendingDecisionList = (
+          decisionId: string,
+          answer: string,
+          pendingRoute: NonNullable<StoredDecision['pendingRoute']>,
+          stampMs: number,
+        ): StoredDecision[] =>
+          trimDecisions(
+            stored.decisions.map((candidate) => {
+              if (candidate.decisionId !== decisionId) return candidate
+              const pendingCandidate: StoredDecision = {
+                ...candidate,
+                status: 'open' as const,
+                answer,
+                pendingRoute,
+                updatedAt: stampMs,
+              }
+              delete pendingCandidate.resolvedAt
+              delete pendingCandidate.routedToChatId
+              return pendingCandidate
+            }),
+            now(),
+          )
+        const finalizeAnswer = async (params: {
+          targetDecision: StoredDecision
+          safeAnswer: string
+          where: 'new' | 'existing'
+          routedToChatId: string
+          messageId: string | null
+          requestId?: string
+        }): Promise<ToolResult> => {
+          const stamp = now()
+          const nextDecisions = trimDecisions(
+            stored.decisions.map((candidate) => {
+              if (candidate.decisionId !== params.targetDecision.decisionId) return candidate
+              const resolvedCandidate: StoredDecision = {
+                ...candidate,
+                status: 'resolved' as const,
+                answer: params.safeAnswer,
+                routedToChatId: params.routedToChatId,
+                updatedAt: stamp,
+                resolvedAt: stamp,
+              }
+              delete resolvedCandidate.pendingRoute
+              return resolvedCandidate
+            }),
+            now(),
+          )
+          const pendingRoute: NonNullable<StoredDecision['pendingRoute']> = {
+            answer: params.safeAnswer,
+            ...(params.messageId ? { messageId: params.messageId } : {}),
+            ...(params.requestId ? { requestId: params.requestId } : {}),
+            routedToChatId: params.routedToChatId,
+            ...(params.where === 'new' ? { wasNewChat: true } : {}),
+            previousTargetChatId: params.targetDecision.targetChatId,
+            targetBot: params.targetDecision.targetBot,
+            sentAt: stamp,
+          }
+          let nextBindings = stored.bindings
+          let bindingChanged = false
+          if (params.where === 'new') {
+            const nextBindingKey = bindingKeyOf({
+              sessionId: params.targetDecision.sessionId,
+              targetChatId: params.routedToChatId,
+            })
+            const previousForPair = stored.bindings.find((candidate) => bindingKeyOf(candidate) === nextBindingKey)
+            const previousForDecision = stored.bindings.find(
+              (candidate) =>
+                (normalizeSessionId(candidate.sessionId) ?? candidate.sessionId.toLowerCase()) ===
+                  (normalizeSessionId(params.targetDecision.sessionId) ??
+                    params.targetDecision.sessionId.toLowerCase()) &&
+                (normalizeSessionId(candidate.targetChatId) ?? candidate.targetChatId.toLowerCase()) ===
+                  (normalizeSessionId(params.targetDecision.targetChatId) ??
+                    params.targetDecision.targetChatId.toLowerCase()),
+            )
+            // A duplicate receipt that lands on an existing (sessionId, targetChatId) row must not erase
+            // the dispatch round's evidence (deliveredAt/messageId/kind/dispatchKey/lastRequestId).
+            const keepEvidence = previousForPair
+              ? {
+                  ...(previousForPair.deliveredAt !== undefined
+                    ? { deliveredAt: previousForPair.deliveredAt }
+                    : {}),
+                  ...(previousForPair.deliveredMessageId
+                    ? { deliveredMessageId: previousForPair.deliveredMessageId }
+                    : {}),
+                  ...(previousForPair.deliveredKind ? { deliveredKind: previousForPair.deliveredKind } : {}),
+                  ...(previousForPair.dispatchKey ? { dispatchKey: previousForPair.dispatchKey } : {}),
+                  ...(previousForPair.lastRequestId
+                    ? { lastRequestId: previousForPair.lastRequestId }
+                    : {}),
+                }
+              : {}
+            const dispatchGeneration = previousForPair
+              ? (bindingDispatchGeneration(previousForPair) ?? 1)
+              : (bindingDispatchGeneration(previousForDecision) ?? 0) + 1
+            const binding: StoredBindingWithDispatchGeneration = {
+              ...keepEvidence,
+              sessionId: params.targetDecision.sessionId,
+              targetChatId: params.routedToChatId,
+              targetBot: params.targetDecision.targetBot,
+              status: 'active',
+              roleTopic:
+                previousForPair?.roleTopic ??
+                previousForDecision?.roleTopic ??
+                params.targetDecision.ask.slice(0, 200),
+              dispatchGeneration,
+              pendingDecisionRoute: { decisionId: params.targetDecision.decisionId, ...pendingRoute },
+              updatedAt: previousForPair?.updatedAt ?? stamp,
+            }
+            nextBindings = trimBindings([
+              ...stored.bindings.filter((candidate) => bindingKeyOf(candidate) !== bindingKeyOf(binding)),
+              binding,
+            ])
+            bindingChanged = true
+          }
+          const previousStored = stored
+          stored = {
+            ...stored,
+            decisions: nextDecisions,
+            ...(bindingChanged ? { bindings: nextBindings } : {}),
+          }
+          if (bindingChanged) {
+            // Strict ordering: bindings must be confirmed before the decision can be reported resolved.
+            const bindingsSaved = await persistShardConfirmed(['bindings'])
+            if (!bindingsSaved) {
+              // Keep the already-sent credentials and a pending (open) decision, never a fake success.
+              stored = {
+                ...previousStored,
+                decisions: pendingDecisionList(
+                  params.targetDecision.decisionId,
+                  params.safeAnswer,
+                  pendingRoute,
+                  stamp,
+                ),
+              }
+              await persistShardConfirmed(['decisions'])
+              return {
+                ok: false,
+                error: '拍板结果已送达但保存活跃绑定失败，已保留待恢复状态',
+                retryable: true,
+                pending: true,
+              }
+            }
+          }
+          // Persist the recoverable pending receipt first: if the final resolved write dies, a restart
+          // can still resume from these delivery credentials without blindly re-sending.
+          stored = {
+            ...stored,
+            decisions: pendingDecisionList(
+              params.targetDecision.decisionId,
+              params.safeAnswer,
+              pendingRoute,
+              stamp,
+            ),
+          }
+          const pendingSaved = await persistShardConfirmed(['decisions'])
+          if (!pendingSaved) {
+            return {
+              ok: false,
+              error: '拍板结果已送达但保存待恢复状态失败，请稍后重试',
+              retryable: true,
+              pending: true,
+            }
+          }
+          stored = { ...stored, decisions: nextDecisions }
+          const decisionsSaved = await persistShardConfirmed(['decisions'])
+          if (!decisionsSaved) {
+            stored = {
+              ...stored,
+              decisions: pendingDecisionList(
+                params.targetDecision.decisionId,
+                params.safeAnswer,
+                pendingRoute,
+                stamp,
+              ),
+            }
+            return {
+              ok: false,
+              error: '拍板结果已送达但保存决策状态失败，已保留待恢复状态',
+              retryable: true,
+              pending: true,
+            }
+          }
+          return {
+            ok: true,
+            decisionId: params.targetDecision.decisionId,
+            status: 'resolved',
+            answer: params.safeAnswer,
+            routedToChatId: params.routedToChatId,
+            messageId: params.messageId,
+          }
+        }
+
+        // A previous send whose receipt carried no real chat id: resume it instead of blindly resending.
+        const bindingPending = stored.bindings.find(
+          (candidate) => candidate.pendingDecisionRoute?.decisionId === decision.decisionId,
+        )?.pendingDecisionRoute
+        const effectivePending = decision.pendingRoute ?? bindingPending
+        if (effectivePending) {
+          const pending = effectivePending
+          const attemptedAnswer = redactSensitiveText(input.answer)
+          if (attemptedAnswer !== pending.answer) {
+            return {
+              ok: false,
+              error: '该决策的拍板结果已送达，正在等待新会话 ID 确认；请用原答案重试',
+              retryable: true,
+              pending: true,
+            }
+          }
+          if (pending.routedToChatId) {
+            return await finalizeAnswer({
+              targetDecision: decision,
+              safeAnswer: pending.answer,
+              where: pending.wasNewChat ? 'new' : 'existing',
+              routedToChatId: pending.routedToChatId,
+              messageId: pending.messageId ?? null,
+              requestId: pending.requestId,
+            })
+          }
+          const resolvedFromReceipt = pending.messageId
+            ? await resolveNewChatId(client, { ok: true, message: '', messageId: pending.messageId })
+            : ''
+          if (!resolvedFromReceipt) {
+            return {
+              ok: true,
+              decisionId: decision.decisionId,
+              status: 'pending',
+              pending: true,
+              alreadyResolved: false,
+              answer: pending.answer,
+              routedToChatId: null,
+              messageId: pending.messageId ?? null,
+              retryable: true,
+            }
+          }
+          return await finalizeAnswer({
+            targetDecision: decision,
+            safeAnswer: pending.answer,
+            where: 'new',
+            routedToChatId: resolvedFromReceipt,
+            messageId: pending.messageId ?? null,
+            requestId: pending.requestId,
+          })
+        }
+
         const bot = await resolveBotWithLive(decision.targetBot)
         const botName = bot?.name ?? decision.targetBot
         const botId = bot?.id ?? decision.targetBot
@@ -10900,74 +11261,65 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           const detail = containsSensitiveText(sent.message) ? '诊断信息已脱敏' : sent.message
           return { ok: false, error: `路由拍板结果失败：${detail}` }
         }
-        const routedToChatId = targetChat === 'new' ? (await resolveNewChatId(client, sent)) || 'new' : targetChat
-        const stamp = now()
-        const next = stored.decisions.map((candidate) =>
-          candidate.decisionId === decision.decisionId
-            ? {
-                ...candidate,
-                status: 'resolved' as const,
-                answer: safeAnswer,
-                routedToChatId,
-                updatedAt: stamp,
-                resolvedAt: stamp,
+        if (targetChat === 'new') {
+          const routedToChatId = await resolveNewChatId(client, sent)
+          if (!routedToChatId) {
+            // The send succeeded but the host did not expose a real chat id. Never persist literal 'new'
+            // or mark the decision resolved: keep the pending delivery credentials for a receipt retry.
+            const stamp = now()
+            const pendingRoute: NonNullable<StoredDecision['pendingRoute']> = {
+              answer: safeAnswer,
+              ...(sent.messageId ? { messageId: sent.messageId } : {}),
+              ...(sent.requestId ? { requestId: sent.requestId } : {}),
+              wasNewChat: true,
+              previousTargetChatId: decision.targetChatId,
+              targetBot: decision.targetBot,
+              sentAt: stamp,
+            }
+            const previousStored = stored
+            stored = {
+              ...stored,
+              decisions: pendingDecisionList(decision.decisionId, safeAnswer, pendingRoute, stamp),
+            }
+            const saved = await persistShardConfirmed(['decisions'])
+            if (!saved) {
+              stored = previousStored
+              return {
+                ok: false,
+                error: '拍板结果已送达但保存待确认状态失败，请稍后重试',
+                retryable: true,
+                pending: true,
               }
-            : candidate,
-        )
-        let nextBindings = stored.bindings
-        let bindingChanged = false
-        if (targetChat === 'new' && routedToChatId !== 'new') {
-          const bindingKey = (value: StoredBinding): string =>
-            `${(normalizeSessionId(value.sessionId) ?? value.sessionId.toLowerCase())}\u0000${(normalizeSessionId(value.targetChatId) ?? value.targetChatId.toLowerCase())}`
-          const nextBindingKey = bindingKey({
-            sessionId: decision.sessionId,
-            targetChatId: routedToChatId,
-            targetBot: botName,
-            status: 'active',
-            updatedAt: 0,
-          })
-          const previousForPair = stored.bindings.find((candidate) => bindingKey(candidate) === nextBindingKey)
-          const previousForDecision = stored.bindings.find(
-            (candidate) =>
-              (normalizeSessionId(candidate.sessionId) ?? candidate.sessionId.toLowerCase()) ===
-                (normalizeSessionId(decision.sessionId) ?? decision.sessionId.toLowerCase()) &&
-              (normalizeSessionId(candidate.targetChatId) ?? candidate.targetChatId.toLowerCase()) ===
-                (normalizeSessionId(decision.targetChatId) ?? decision.targetChatId.toLowerCase()),
-          )
-          const dispatchGeneration =
-            Math.max(
-              bindingDispatchGeneration(previousForPair) ?? 0,
-              bindingDispatchGeneration(previousForDecision) ?? 0,
-            ) + 1
-          const binding: StoredBindingWithDispatchGeneration = {
-            sessionId: decision.sessionId,
-            targetChatId: routedToChatId,
-            targetBot: botName,
-            status: 'active',
-            roleTopic: previousForPair?.roleTopic ?? previousForDecision?.roleTopic ?? decision.ask.slice(0, 200),
-            dispatchGeneration,
-            updatedAt: stamp,
+            }
+            return {
+              ok: true,
+              decisionId: decision.decisionId,
+              status: 'pending',
+              pending: true,
+              alreadyResolved: false,
+              answer: safeAnswer,
+              routedToChatId: null,
+              messageId: sent.messageId ?? null,
+              retryable: true,
+            }
           }
-          nextBindings = trimBindings([
-            ...stored.bindings.filter((candidate) => bindingKey(candidate) !== bindingKey(binding)),
-            binding,
-          ])
-          bindingChanged = true
+          return await finalizeAnswer({
+            targetDecision: decision,
+            safeAnswer,
+            where: 'new',
+            routedToChatId,
+            messageId: sent.messageId ?? null,
+            requestId: sent.requestId,
+          })
         }
-        stored = {
-          ...stored,
-          decisions: trimDecisions(next, now()),
-          ...(bindingChanged ? { bindings: nextBindings } : {}),
-        }
-        await persist(bindingChanged ? ['decisions', 'bindings'] : ['decisions'])
-        return {
-          ok: true,
-          decisionId: decision.decisionId,
-          status: 'resolved',
-          answer: safeAnswer,
-          routedToChatId,
+        return await finalizeAnswer({
+          targetDecision: decision,
+          safeAnswer,
+          where: 'existing',
+          routedToChatId: targetChat,
           messageId: sent.messageId ?? null,
-        }
+          requestId: sent.requestId,
+        })
       })
     },
 
@@ -11794,6 +12146,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           if (result.delivered && !result.retained && !result.deferred) {
             deliveredAlerts.add(action.alertId)
             if (result.message) orca.log(`task-flow: ${result.message}（告警 ${action.alertId}）`)
+            if (action.kind === 'relay_reply') {
+              const entry = plan.state[action.alertId]
+              if (entry) entry.relayDeliveredAt = now()
+            }
           }
           if (result.retained) {
             retainedAlerts.set(action.alertId, {

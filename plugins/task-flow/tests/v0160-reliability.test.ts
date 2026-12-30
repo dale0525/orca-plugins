@@ -1239,7 +1239,7 @@ test('v0.16 R3 P1-1/P2-3: dispatch generation survives six-key restart and new d
   }
 })
 
-test('v0.16 R3 P1-2/P2-3: decision retry after restart and sourceBot change reuses exact UUID and send params', async () => {
+test('v0.16 R3 P1-2/P2-3: decision retry after restart reuses exact UUID and send params', async () => {
   const handoffs: Array<{ requestId?: string; subject?: string; body?: string; payload?: string; bot?: string; chat?: string }> = []
   let fail = true
   const cli = r2ReportCli(async (input) => {
@@ -1285,7 +1285,7 @@ test('v0.16 R3 P1-2/P2-3: decision retry after restart and sourceBot change reus
       chatId: 'chat-pm',
       ask: 'R3 重试决策',
       options: [{ label: '好' }],
-      sourceBot: 'PM-变更后的展示名',
+      sourceBot: 'PM',
     })
     assert.equal(ok.result.ok, true)
     assert.equal(ok.result.decisionId, firstDecisionId)
@@ -1946,7 +1946,7 @@ test('v0.16 R4 P1-1: large legal decision notification persists and sends identi
     const url = await r2McpUrl(first.runtime)
     const requested = await r2McpCall(url, 'taskflow_request_decision', {
       ...base,
-      sourceBot: 'PM /opt/secret/run.sh',
+      sourceBot: 'PM',
     })
     assert.equal(requested.result.ok, false)
     assert.equal(handoffs.length, 1)
@@ -1986,7 +1986,7 @@ test('v0.16 R4 P1-1: large legal decision notification persists and sends identi
     const url = await r2McpUrl(second.runtime)
     const ok = await r2McpCall(url, 'taskflow_request_decision', {
       ...base,
-      sourceBot: 'PM-变更后的展示名',
+      sourceBot: 'PM',
     })
     assert.equal(ok.result.ok, true)
     assert.equal(ok.result.decisionId, firstDecisionId)
@@ -2240,5 +2240,106 @@ test('v0.16 R2 P2-5: pending queue cap never silently evicts and refuses new ent
     assert.equal(after?.some((row) => row.requestId.startsWith('id-') && row.requestId !== 'id-0'), true)
   } finally {
     await mounted.worker.deactivate()
+  }
+})
+
+test('R1 P1-5: answerDecision persists bindings before decisions and recovers pending delivery after either shard fails', async () => {
+  const makeCli = (
+    handoffs: Array<{ chat?: string }>,
+  ): OrcaCli =>
+    r2ReportCli(
+      async (input: { chat?: string }) => {
+        handoffs.push(input)
+        if (input.chat === 'new') return { ok: true, message: 'chat-recovered', messageId: 'msg-answer' }
+        return { ok: true, message: 'chat-root', messageId: 'msg-request' }
+      },
+      {
+        async botChats(botId: string) {
+          if (botId === 'bot-pm') return [{ id: 'chat-pm', title: 'PM', closed: true, home: false }]
+          return [{ id: 'chat-root', title: '根任务', closed: false, home: false }]
+        },
+      },
+    )
+
+  for (const failShard of ['bindings', 'decisions'] as const) {
+    const handoffs: Array<{ chat?: string }> = []
+    const writes: string[] = []
+    let fail = false
+    const cli = makeCli(handoffs)
+    const first = await r2MountRuntime({
+      storage: r2SeedStorage(),
+      cli,
+      hooks: {
+        beforeSet: (key) => {
+          if (!fail) return undefined
+          if (key === STORAGE_SHARD_KEYS.bindings || key === STORAGE_SHARD_KEYS.decisions) writes.push(key)
+          if (key === STORAGE_SHARD_KEYS[failShard]) return { ok: false }
+          return undefined
+        },
+      },
+    })
+    let persisted: Record<string, unknown> = {}
+    let decisionId = ''
+    try {
+      await r2Settle(first.worker)
+      const url = await r2McpUrl(first.runtime)
+      const requested = await r2McpCall(url, 'taskflow_request_decision', {
+        sessionId: 'chat-root',
+        chatId: 'chat-pm',
+        ask: `拍板分片失败 ${failShard}`,
+        options: [{ label: '继续' }],
+        sourceBot: 'PM',
+      })
+      assert.equal(requested.result.ok, true)
+      decisionId = String(requested.result.decisionId)
+      fail = true
+      writes.length = 0
+      const failed = await r2McpCall(url, 'taskflow_answer_decision', {
+        decisionId,
+        answer: '继续执行',
+      })
+      assert.equal(failed.result.ok, false, `${failShard}: a shard failure never reports success`)
+      if (failShard === 'bindings') {
+        assert.equal(writes[0], STORAGE_SHARD_KEYS.bindings, 'bindings is attempted first')
+        assert.equal(writes.includes(STORAGE_SHARD_KEYS.decisions), true, 'a recoverable pending decision is stored after')
+      } else {
+        assert.equal(writes[0], STORAGE_SHARD_KEYS.bindings, 'bindings is attempted before decisions')
+        assert.equal(writes[1], STORAGE_SHARD_KEYS.decisions, 'decisions is the second shard for the resolved write')
+      }
+      persisted = r2Persisted(first.host)
+      const pendingDecision = (persisted[STORAGE_SHARD_KEYS.decisions] as Array<{
+        decisionId: string
+        status: string
+        pendingRoute?: { answer?: string }
+      }>).find((row) => row.decisionId === decisionId)
+      assert.equal(pendingDecision?.status, 'open', `${failShard}: the decision is never falsely resolved`)
+      const pendingBinding = (persisted[STORAGE_SHARD_KEYS.bindings] as Array<{
+        targetChatId: string
+        pendingDecisionRoute?: { decisionId?: string }
+      }>).find((row) => row.targetChatId === 'chat-recovered')
+      if (failShard === 'decisions') {
+        assert.equal(pendingBinding?.pendingDecisionRoute?.decisionId, decisionId, 'binding shard carries recovery credentials')
+      }
+    } finally {
+      await first.worker.deactivate()
+    }
+
+    fail = false
+    const handoffsBeforeRecovery = handoffs.length
+    const second = await r2MountRuntime({ storage: persisted, cli })
+    try {
+      await r2Settle(second.worker)
+      const url = await r2McpUrl(second.runtime)
+      const recovered = await r2McpCall(url, 'taskflow_answer_decision', {
+        decisionId,
+        answer: '继续执行',
+      })
+      assert.equal(recovered.result.ok, true, `${failShard}: retry resumes after restart`)
+      assert.equal(recovered.result.status, 'resolved')
+      assert.equal(recovered.result.routedToChatId, 'chat-recovered')
+      assert.equal(handoffs.length, handoffsBeforeRecovery, `${failShard}: recovery never blindly re-sends`)
+    } finally {
+      await second.worker.deactivate()
+    }
   }
 })

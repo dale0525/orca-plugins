@@ -504,6 +504,12 @@ export type StoredBinding = {
   deliveredMessageId?: string
   /** Its normalised message type (e.g. `'reply'|'status'|'result'|'worker_done'|'merge_ready'|'handoff'`). */
   deliveredKind?: string
+  /**
+   * Internal recovery marker: an answer was delivered but its decision shard write failed, so the
+   * pending delivery credentials ride the already-confirmed bindings shard until a retry commits.
+   * Never exposed in the caller-facing binding projection.
+   */
+  pendingDecisionRoute?: PendingDecisionRoute & { decisionId: string }
   updatedAt: number
 }
 
@@ -584,6 +590,22 @@ export function truncateByCodePoints(value: string, max: number): string {
   return out
 }
 
+/** Delivery credentials kept while a decision answer awaits a newly-created chat id confirmation. */
+export type PendingDecisionRoute = {
+  /** The already-redacted answer that was sent; retry resumes this, never a fresh send. */
+  answer: string
+  /** Host message id / request id used to recover the real chat id from the receipt. */
+  messageId?: string
+  requestId?: string
+  /** Set when the delivery target was already known (existing live chat): retry needs no receipt lookup. */
+  routedToChatId?: string
+  /** True when this send created a new downstream chat, so recovery must also write the active binding. */
+  wasNewChat?: boolean
+  previousTargetChatId: string
+  targetBot: string
+  sentAt: number
+}
+
 /** One structured decision relayed from a downstream chat to the orchestrator. */
 export type StoredDecision = {
   decisionId: string
@@ -604,6 +626,8 @@ export type StoredDecision = {
   requestFingerprint?: string
   answer?: string
   routedToChatId?: string
+  /** Present only while status stays `open` because the delivery receipt has no confirmed new chat id. */
+  pendingRoute?: PendingDecisionRoute
   createdAt: number
   updatedAt: number
   resolvedAt?: number

@@ -23,6 +23,7 @@ import {
   hasCommandControlChars,
   messageIdOf,
   parseBindingTable,
+  parseBindingTableResult,
   parseCliErrorEnvelope,
   isUnsupportedCloseChatsAnswer,
   parseCloseChatOutcome,
@@ -3442,6 +3443,64 @@ test('R4 B/C paired quotes and curly quotes redact whole paths idempotently and 
     assert.equal(containsSensitiveText(once), false, `redacted text not sensitive: ${once}`)
   }
   assert.equal(redactSensitiveText(redactSensitiveText(redactSensitiveText('访问“/tmp/配置.json”'))), '访问“[路径已脱敏]”')
+})
+
+test('R1 P1-2: both redaction entry points cover PEM blocks, URL query credentials, Basic assignment and short JWTs', () => {
+  const pem = ['-----BEGIN ', 'SYNTHETIC', ' PRIVATE KEY-----', '\nMIIE_synthetic_body\n', '-----END ', 'SYNTHETIC', ' PRIVATE KEY-----'].join('')
+  const querySecret = 'SYN_QUERY_SECRET'
+  const apiSecret = 'SYN_API_SECRET'
+  const basicSecret = 'SYN_BASIC_SECRET'
+  const shortJwt = ['eyJ', 'short'].join('') + '.' + ['eyJ', 'payload'].join('') + '.' + 'sig'
+  const input = [
+    'before',
+    pem,
+    `after https://example.org/path?x=1&token=${querySecret}&api_key=${apiSecret}#frag`,
+    `authorization=Basic ${basicSecret}`,
+    `jwt ${shortJwt}`,
+  ].join('\n')
+  for (const redact of [redactSensitiveText, redactCredentialText]) {
+    const out = redact(input)
+    for (const secret of [pem, querySecret, apiSecret, basicSecret, shortJwt]) {
+      assert.equal(out.includes(secret), false, `${redact.name} must remove ${secret.slice(0, 20)}`)
+    }
+    assert.match(out, /https:\/\/example\.org\/path\?x=1&token=\[已脱敏\]&api_key=\[已脱敏\]#frag/)
+    assert.match(out, /authorization=\[已脱敏\]/)
+    assert.ok(out.includes('before') && out.includes('after'))
+  }
+  assert.equal(containsSensitiveText(input), true)
+})
+
+test('R1 P2-2: credential/redaction boundaries keep Chinese prose, recovery numbers, URLs and legitimate project paths', () => {
+  assert.equal(
+    redactSensitiveText('修复 /tmp/test.ts后完成了全部检查。'),
+    '修复 [路径已脱敏]后完成了全部检查。',
+  )
+  const command = redactSensitiveText('Command failed: orca bot chats close --json，但已恢复成功（3 次重试，exit 0）。')
+  assert.equal(command.includes('Command failed'), false)
+  assert.equal(command.includes('但已恢复成功（3 次重试，exit 0）。'), true)
+  const url = 'https://example.org/Applications/demo'
+  assert.equal(redactSensitiveText(url), url, 'a URL path is not a local Applications install path')
+  const projectPath = '/workspace/sk-exampleproject/src'
+  assert.equal(redactCredentialText(projectPath), projectPath, 'dispatch credential redaction keeps repo paths')
+  const full = redactSensitiveText(projectPath)
+  assert.equal(full, '[路径已脱敏]')
+  assert.equal(full.includes('sk-[凭据已脱敏]'), false)
+})
+
+test('R1 P1-7: checked binding parse tells a valid empty table apart from a malformed/skipped table', () => {
+  assert.deepEqual(parseBindingTableResult(''), { ok: true, rows: [] })
+  assert.equal(parseBindingTableResult('没有表格').ok, false)
+  const missingHeader = parseBindingTableResult('| chat-a | active | chat-b |\n| --- | --- | --- |')
+  assert.equal(missingHeader.ok, false)
+  const skippedRow = parseBindingTableResult(
+    '| session_id | status |\n| --- | --- |\n|  | active |\n| 随便一行文字 |',
+  )
+  assert.equal(skippedRow.ok, false)
+  const good = parseBindingTableResult(
+    '| session_id | status | target_chat_id |\n| --- | --- | --- |\n| chat-a | active | chat-b |\n',
+  )
+  assert.equal(good.ok, true)
+  assert.equal(good.rows.length, 1)
 })
 
 test('report redaction preserves prose while removing paths, secrets and failed-command lines', () => {
