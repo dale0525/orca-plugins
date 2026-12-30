@@ -13333,6 +13333,7 @@ test('retryCloseChats keeps blocked_safety minimal-cleanup evidence after an ite
     assert.equal(afterRetry?.attempts, 3)
     assert.equal(afterRetry?.cleanupSentAt, sentAt)
     assert.equal(afterRetry?.cleanupItemFingerprint, fingerprint)
+    assert.equal(afterRetry?.nextRetryAt, nextRetryAt)
     assert.deepEqual(afterRetry?.openItemIds, ['item-pm'])
   } finally {
     await worker.deactivate()
