@@ -3582,6 +3582,84 @@ test('B2 worker model reads the 1.4.326 nested launch path, falls back to legacy
       expected: 'legacy/model',
     },
     {
+      name: 'conflict priority: nested launch wins over runtime/projection/legacy',
+      detail: {
+        ...baseDetail,
+        worker: {
+          ...baseDetail.worker,
+          startOptions: {
+            launch: { effective: { agent: 'pi', model: 'provider/nested-winner' } },
+            runtime: { model: 'provider/runtime-loser' },
+          },
+        },
+        projection: { provider: { id: 'pi', model: 'provider/projection-loser' } },
+        launch: { effective: { agent: 'pi', model: 'legacy/loser' } },
+      },
+      expected: 'provider/nested-winner',
+    },
+    {
+      name: 'blank nested model falls back to runtime',
+      detail: {
+        ...baseDetail,
+        worker: {
+          ...baseDetail.worker,
+          startOptions: {
+            launch: { effective: { agent: 'pi', model: '   ' } },
+            runtime: { model: 'provider/runtime-winner' },
+          },
+        },
+      },
+      expected: 'provider/runtime-winner',
+    },
+    {
+      name: 'non-string nested model falls back to runtime',
+      detail: {
+        ...baseDetail,
+        worker: {
+          ...baseDetail.worker,
+          startOptions: {
+            launch: { effective: { agent: 'pi', model: 7 as unknown as string } },
+            runtime: { model: 'provider/runtime-winner' },
+          },
+        },
+      },
+      expected: 'provider/runtime-winner',
+    },
+    {
+      name: 'blank runtime model falls back to projection',
+      detail: {
+        ...baseDetail,
+        worker: { ...baseDetail.worker, startOptions: { runtime: { model: '  ' } } },
+        projection: { provider: { id: 'pi', model: 'provider/projection-winner' } },
+      },
+      expected: 'provider/projection-winner',
+    },
+    {
+      name: 'non-string projection model falls back to legacy launch',
+      detail: {
+        ...baseDetail,
+        projection: { provider: { id: 'pi', model: 9 as unknown as string } },
+        launch: { effective: { agent: 'pi', model: 'legacy/winner' } },
+      },
+      expected: 'legacy/winner',
+    },
+    {
+      name: 'all blank or non-string models yield null',
+      detail: {
+        ...baseDetail,
+        worker: {
+          ...baseDetail.worker,
+          startOptions: {
+            launch: { effective: { agent: 'pi', model: '   ' } },
+            runtime: { model: 7 as unknown as string },
+          },
+        },
+        projection: { provider: { id: 'pi', model: '  ' } },
+        launch: { effective: { agent: 'pi', model: 9 as unknown as string } },
+      },
+      expected: null,
+    },
+    {
       name: 'missing model',
       detail: baseDetail,
       expected: null,

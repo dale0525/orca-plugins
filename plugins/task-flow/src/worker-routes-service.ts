@@ -11,7 +11,6 @@ import {
   WORKER_ROUTE_CLI_ARGS_USAGE_NOTE,
   WORKER_ROUTE_RESOLVED_FROM_LOCAL_AGENT,
   WORKER_ROUTE_VARIANT_EFFORT_MESSAGE,
-  WORKER_ROUTES_REVISION_ABSENT,
   WORKER_ROUTES_SCHEMA_VERSION,
   buildWorkerRouteCliArgs,
   buildWorkerRouteHealth,
@@ -142,6 +141,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 type EffectiveRoutes = {
   exists: boolean
   revision: WorkerRoutesRevision
+  /** 仅当本次确实读取到当前文件（或确认不存在）时为 true；读取异常回退旧副本时为 false。 */
+  revisionConfirmed: boolean
   document?: WorkerRoutesDocument
   warnings: WorkerRouteWarning[]
   /** 原件（存在时）完整通过校验；损坏 / 结构非法 / 未知高版本一律 false → 禁止写入。 */
@@ -353,6 +354,7 @@ export function createWorkerRoutesService(input: {
       return {
         exists: true,
         revision: lastValid?.revision ?? 'absent',
+        revisionConfirmed: false,
         document: lastValid?.document,
         warnings,
         originValid: false,
@@ -368,6 +370,7 @@ export function createWorkerRoutesService(input: {
       effective = {
         exists: false,
         revision: read.revision,
+        revisionConfirmed: true,
         document: undefined,
         warnings,
         originValid: true,
@@ -378,6 +381,7 @@ export function createWorkerRoutesService(input: {
       effective = {
         exists: true,
         revision: read.revision,
+        revisionConfirmed: true,
         document: lastValid?.document,
         warnings,
         originValid: false,
@@ -388,6 +392,7 @@ export function createWorkerRoutesService(input: {
       effective = {
         exists: true,
         revision: read.revision,
+        revisionConfirmed: true,
         document: lastValid?.document,
         warnings,
         originValid: false,
@@ -398,6 +403,7 @@ export function createWorkerRoutesService(input: {
       effective = {
         exists: true,
         revision: read.revision,
+        revisionConfirmed: true,
         document: read.document,
         warnings,
         originValid: true,
@@ -689,7 +695,6 @@ export function createWorkerRoutesService(input: {
         profile: requested,
         resolvedFrom: '',
         cliArgs: [],
-        revision: WORKER_ROUTES_REVISION_ABSENT,
         warnings,
       }
     }
@@ -703,7 +708,6 @@ export function createWorkerRoutesService(input: {
         profile,
         resolvedFrom: '',
         cliArgs: [],
-        revision: WORKER_ROUTES_REVISION_ABSENT,
         warnings,
       }
     }
@@ -718,7 +722,7 @@ export function createWorkerRoutesService(input: {
         profile,
         resolvedFrom: WORKER_ROUTE_RESOLVED_FROM_LOCAL_AGENT,
         cliArgs: [],
-        revision: effective.revision,
+        ...(effective.revisionConfirmed ? { revision: effective.revision } : {}),
         warnings,
       }
     }
@@ -787,7 +791,7 @@ export function createWorkerRoutesService(input: {
             ...(cached.model ? { model: cached.model } : {}),
             ...(cached.effort ? { effort: cached.effort } : {}),
           }),
-          revision: effective.revision,
+          ...(effective.revisionConfirmed ? { revision: effective.revision } : {}),
           usageNote: WORKER_ROUTE_CLI_ARGS_USAGE_NOTE,
           warnings,
         }
@@ -798,7 +802,7 @@ export function createWorkerRoutesService(input: {
         profile,
         resolvedFrom: WORKER_ROUTE_RESOLVED_FROM_LOCAL_AGENT,
         cliArgs: [],
-        revision: effective.revision,
+        ...(effective.revisionConfirmed ? { revision: effective.revision } : {}),
         warnings,
       }
     }
@@ -837,7 +841,7 @@ export function createWorkerRoutesService(input: {
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
       }),
-      revision: effective.revision,
+      ...(effective.revisionConfirmed ? { revision: effective.revision } : {}),
       usageNote: WORKER_ROUTE_CLI_ARGS_USAGE_NOTE,
       warnings,
     }

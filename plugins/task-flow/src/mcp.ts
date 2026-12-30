@@ -575,7 +575,7 @@ export function validateWorkerRouteResolveInput(raw: unknown): ValidationResult<
 
 /** 列出路由的可选 worktree 作用域与 resolve 同款校验；空参保持 `{}`。 */
 export function validateWorkerRouteListInput(raw: unknown): ValidationResult<WorkerRouteListInput> {
-  if (raw === undefined || raw === null) return { ok: true, value: {} }
+  if (raw === undefined) return { ok: true, value: {} }
   if (!isRecord(raw)) return { ok: false, error: '入参必须是 JSON 对象' }
   const unknown = rejectUnknownKeys(raw, ['worktree'])
   if (unknown) return { ok: false, error: unknown }

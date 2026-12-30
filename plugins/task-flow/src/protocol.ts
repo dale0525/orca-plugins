@@ -2453,8 +2453,12 @@ export type WorkerRouteResolveResult = {
   effort?: string
   /** 固定白名单扁平数组，例如 `['--agent=example','--model=provider/model','--effort=high']`。 */
   cliArgs: string[]
-  /** 当前 worker-routes.json 内容的 SHA-256（缺失时为 `absent`），便于调用方检测配置变更。 */
-  revision: WorkerRoutesRevision
+  /**
+   * 仅在确认当前文件时给出：成功读取到文件内容时为该内容的 SHA-256；仅确认文件不存在时为 `absent`。
+   * 未读取文件（非法入参早退）或读取异常无法确认当前文件时省略；调用方仅在存在且匹配时才可复用缓存，
+   * 缺省时不得视为已确认缺失或缓存命中。
+   */
+  revision?: WorkerRoutesRevision
   /** 使用提醒：cliArgs 仅用于新建 Worker，不可与 --terminal 复用参数同传。 */
   usageNote?: string
   warnings: WorkerRouteWarning[]
@@ -2596,14 +2600,14 @@ export const WORKER_ROUTE_WORKTREE_MAX_LENGTH = 512
 export type WorkerRouteWorktreeProblem = 'not_string' | 'empty' | 'edge_whitespace' | 'too_long' | 'control_char' | 'option_disguise'
 
 /**
- * worktree 作用域参数校验：只允许非空字符串、无首尾空白、无控制字符、不以 - 开头、长度受限。
- * 合法值原样交给 CLI；返回 null 表示合法。
+ * worktree 作用域参数校验：只允许非空字符串、无首尾空白、无控制字符、不以 - 开头、长度受限（按
+ * Unicode 码点计数）。合法值原样交给 CLI；返回 null 表示合法。
  */
 export function validateWorkerRouteWorktree(value: unknown): WorkerRouteWorktreeProblem | null {
   if (typeof value !== 'string') return 'not_string'
   if (value.length === 0 || value.trim().length === 0) return 'empty'
   if (value !== value.trim()) return 'edge_whitespace'
-  if (value.length > WORKER_ROUTE_WORKTREE_MAX_LENGTH) return 'too_long'
+  if (Array.from(value).length > WORKER_ROUTE_WORKTREE_MAX_LENGTH) return 'too_long'
   if (/[\u0000-\u001f\u007f-\u009f]/.test(value)) return 'control_char'
   if (value.startsWith('-')) return 'option_disguise'
   return null

@@ -98,7 +98,7 @@ test('gateway degrades to safe fallbacks when the runtime is unavailable or time
   const resolved = await unavailable.resolveWorkerRoute({ profile: 'default' })
   assert.equal(resolved.ok, false)
   assert.equal(resolved.profile, 'default')
-  assert.equal(resolved.revision, 'absent')
+  assert.equal('revision' in resolved, false, 'unavailable service never fabricates revision')
   assert.equal(resolved.warnings[0]?.code, 'no_trusted_agent')
   const listed = await unavailable.listWorkerRoutes()
   assert.equal(listed.ok, false)
@@ -181,7 +181,7 @@ test('gateway forwards optional worktree scope and rejects malformed selectors',
 
   const invalid = await gateway.resolveWorkerRoute({ profile: 'default', worktree: '--flag' })
   assert.equal(invalid.ok, false)
-  assert.equal(invalid.revision, 'absent')
+  assert.equal('revision' in invalid, false, 'invalid worktree never reads or fabricates revision')
   assert.equal(invalid.warnings[0]?.code, 'invalid_worktree')
   const invalidList = await gateway.listWorkerRoutes({ worktree: 'a\nb' })
   assert.equal(invalidList.ok, false)

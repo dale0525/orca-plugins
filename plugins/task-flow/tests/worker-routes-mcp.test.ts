@@ -175,10 +175,14 @@ test('both route tools reject malformed input without reaching the service', asy
     { name: 'taskflow_resolve_worker_route', args: { profile: '--flag' } },
     { name: 'taskflow_resolve_worker_route', args: { profile: 'a/b' } },
     { name: 'taskflow_list_worker_routes', args: { profile: 'review' } },
+    { name: 'taskflow_list_worker_routes', args: null },
     { name: 'taskflow_list_worker_routes', args: { worktree: '' } },
     { name: 'taskflow_list_worker_routes', args: { worktree: ' current' } },
     { name: 'taskflow_list_worker_routes', args: { worktree: '--flag' } },
+    { name: 'taskflow_list_worker_routes', args: { worktree: null } },
+    { name: 'taskflow_list_worker_routes', args: { worktree: 7 } },
     { name: 'taskflow_list_worker_routes', args: { worktree: 'x'.repeat(513) } },
+    { name: 'taskflow_list_worker_routes', args: { worktree: '😀'.repeat(513) } },
     { name: 'taskflow_list_worker_routes', args: 'not-an-object' },
   ]
   for (const entry of invalid) {
@@ -191,9 +195,13 @@ test('both route tools reject malformed input without reaching the service', asy
   assert.equal(validateWorkerRouteResolveInput({ profile: 'default' }).ok, true)
   assert.equal(validateWorkerRouteListInput(undefined).ok, true)
   assert.equal(validateWorkerRouteListInput({}).ok, true)
+  assert.equal(validateWorkerRouteListInput(null).ok, false, 'explicit null is not omitted input')
   const listedScope = validateWorkerRouteListInput({ worktree: 'path:/repo/wt' })
   assert.equal(listedScope.ok, true)
   if (listedScope.ok) assert.equal(listedScope.value.worktree, 'path:/repo/wt')
+  const astral300 = '😀'.repeat(300)
+  assert.equal(validateWorkerRouteListInput({ worktree: astral300 }).ok, true, '300 astral chars = 300 code points')
+  assert.equal(validateWorkerRouteResolveInput({ profile: 'default', worktree: astral300 }).ok, true)
 })
 
 test('the read-only route tools never touch a dispatching tool', async () => {
@@ -337,6 +345,7 @@ test('resolve accepts an optional validated worktree scope and forwards it verba
     { profile: 'default', worktree: '--flag' },
     { profile: 'default', worktree: 'a\nb' },
     { profile: 'default', worktree: 7 },
+    { profile: 'default', worktree: null },
     { profile: 'default', worktree: 'x'.repeat(513) },
   ]
   const before = calls.length
