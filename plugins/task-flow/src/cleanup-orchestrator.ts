@@ -7,6 +7,7 @@ import {
   CLEANUP_MARKER,
   CLEANUP_PROGRESS_ITEMS_LIMIT,
   CLOSED_ITEM_STATUSES,
+  normalizeOrphanCleanupSentAt,
   isConfirmedNonGit,
   type CardConvergenceTarget,
   type ChatCloseReadiness,
@@ -69,20 +70,6 @@ export const CLOSEOUT_TIMEOUT_MS: Record<CloseoutTier, number> = { A: 600_000, B
  * again. The persisted `(rootSessionId, targetChatId)` marker suppresses retries/restarts inside it.
  */
 export const ORPHAN_CLEANUP_RETRY_BACKOFF_MS = 15 * 60_000
-const MAX_ORPHAN_CLEANUP_MARKERS = 16
-
-function compactOrphanCleanupSentAt(
-  raw: Record<string, number> | undefined,
-): Record<string, number> {
-  const entries: [string, number][] = []
-  for (const [key, value] of Object.entries(raw ?? {})) {
-    const normalized = normalizeSessionId(key) ?? key.trim()
-    if (normalized.length === 0 || typeof value !== 'number' || !Number.isFinite(value) || value <= 0) continue
-    entries.push([normalized, value])
-  }
-  entries.sort((a, b) => b[1] - a[1])
-  return Object.fromEntries(entries.slice(0, MAX_ORPHAN_CLEANUP_MARKERS))
-}
 
 const CLEANUP_HINT =
   '部分会话可能正停留在前台标签页，请切离该标签页以触发 Orca 自动回收'
@@ -501,7 +488,7 @@ function cleanupStateOf(
   targets?: Record<string, CleanupTargetRecord>,
   orphanCleanupSentAt?: Record<string, number>,
 ): NonNullable<StoredCardState['cleanup']> {
-  const orphanMarkers = compactOrphanCleanupSentAt(orphanCleanupSentAt)
+  const orphanMarkers = normalizeOrphanCleanupSentAt(orphanCleanupSentAt)
   return {
     state,
     mode: request.mode,
@@ -530,7 +517,7 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
   const { request, tree, inspection, io } = input
   const now = io.now()
   const warnings: string[] = []
-  let orphanCleanupSentAt = compactOrphanCleanupSentAt(input.previousOrphanCleanupSentAt)
+  let orphanCleanupSentAt = normalizeOrphanCleanupSentAt(input.previousOrphanCleanupSentAt)
 
   if (request.mode === 'delegate_closeout_then_clean') {
     // 0-worktree guard (A5): a closeout only makes sense when there is a Git worktree to clean. When
@@ -665,7 +652,7 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
           orphanCleanupSentAt[orphanId] = now
         }
       }
-      orphanCleanupSentAt = compactOrphanCleanupSentAt(orphanCleanupSentAt)
+      orphanCleanupSentAt = normalizeOrphanCleanupSentAt(orphanCleanupSentAt)
       return {
         cardId: request.cardId,
         cleanupState: 'closing_out',

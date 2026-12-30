@@ -75,6 +75,27 @@ test('精准关项：0 worker / 无 needs-you 且仍有开放 Item → send_mini
   assert.deepEqual(action, { action: 'send_minimal_cleanup', itemIds: ['item-1', 'item-2'] })
 })
 
+test('精准关项：历史 attempts=0 但带已发送时间时不立即盲发，先等退避窗口', () => {
+  const pending = readiness({ openItemsCount: 1, openItemIds: ['item-9'] })
+  const waiting = decideTargetAction({
+    readiness: pending,
+    attempts: 0,
+    cleanupSentAt: NOW,
+    now: NOW + 1_000,
+    startedAt: NOW,
+  })
+  assert.equal(waiting.action, 'wait_items')
+  assert.equal(waiting.action === 'wait_items' ? waiting.nextCheckAt : 0, NOW + 5 * 60_000)
+  const resend = decideTargetAction({
+    readiness: pending,
+    attempts: 0,
+    cleanupSentAt: NOW,
+    now: NOW + 5 * 60_000,
+    startedAt: NOW,
+  })
+  assert.deepEqual(resend, { action: 'send_minimal_cleanup', itemIds: ['item-9'] })
+})
+
 test('精准关项：同 itemIds 60s 内不重发，5 分钟退避期满才允许第 2 次发送', () => {
   const pending = readiness({ openItemsCount: 1, openItemIds: ['item-9'] })
   const fingerprint = minimalCleanupFingerprint(['item-9'])

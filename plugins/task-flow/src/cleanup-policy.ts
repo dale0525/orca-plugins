@@ -380,7 +380,9 @@ export function decideTargetAction(input: DecideTargetActionInput): TargetAction
     if (refusal?.category === 'looking' || refusal?.category === 'temporary') {
       return retryOrQuarantine(refusal.category, attempts, now)
     }
-    if (attempts === 0) return { action: 'send_minimal_cleanup', itemIds }
+    if (attempts === 0 && input.cleanupSentAt === undefined && input.cleanupItemFingerprint === undefined) {
+      return { action: 'send_minimal_cleanup', itemIds }
+    }
     const fingerprint = minimalCleanupFingerprint(itemIds)
     const itemSetChanged =
       input.cleanupItemFingerprint !== undefined &&

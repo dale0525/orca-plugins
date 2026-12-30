@@ -2051,6 +2051,53 @@ function bareChatId(handle: string): string {
 /** Public alias of {@link bareChatId} for WP1/WP2 reuse; behaviour unchanged. */
 export const normalizeChatHandle = bareChatId
 
+/** Maximum persisted per-card orphan-cleanup sent markers kept by the shared normalizer/budget pass. */
+export const MAX_ORPHAN_CLEANUP_MARKERS = 16
+const ORPHAN_CLEANUP_FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+/**
+ * The single shared normalizer for `cleanup.orphanCleanupSentAt` markers (load sanitizer, cleanup
+ * orchestrator, and cards-shard budget trimming). It rejects dangerous keys / path-like or overlong
+ * keys, folds chat handles to their canonical id, keeps the newest timestamp for duplicates, and
+ * retains at most the newest {@link MAX_ORPHAN_CLEANUP_MARKERS} entries.
+ */
+export function normalizeOrphanCleanupSentAt(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const newest = new Map<string, number>()
+  for (const [rawKey, rawValue] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof rawKey !== 'string') continue
+    const trimmed = rawKey.trim()
+    const lower = trimmed.toLowerCase()
+    if (
+      trimmed.length === 0 ||
+      trimmed.length > 256 ||
+      ORPHAN_CLEANUP_FORBIDDEN_KEYS.has(lower) ||
+      /[\\/\s]/.test(trimmed)
+    ) {
+      continue
+    }
+    const key = normalizeChatHandle(trimmed)
+    if (
+      key.length === 0 ||
+      key.length > 256 ||
+      ORPHAN_CLEANUP_FORBIDDEN_KEYS.has(key) ||
+      /[\\/\s]/.test(key)
+    ) {
+      continue
+    }
+    if (typeof rawValue !== 'number' || !Number.isFinite(rawValue)) continue
+    const sentAt = Math.floor(rawValue)
+    if (sentAt <= 0) continue
+    const previous = newest.get(key)
+    if (previous === undefined || sentAt > previous) newest.set(key, sentAt)
+  }
+  return Object.fromEntries(
+    [...newest.entries()]
+      .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
+      .slice(0, MAX_ORPHAN_CLEANUP_MARKERS),
+  )
+}
+
 /** The minimum shape a message must expose to be judged a directional return handoff. */
 type ReturnHandoffLike = {
   type?: string | null
@@ -2083,7 +2130,10 @@ export function buildReturnCommand(sessionId: string): string {
   return `orca orchestration send --to orca_session_id:${target} --type handoff --subject '<结论>' --body '<正文>'`
 }
 
-/** Hard total-body cap for dispatch/answerDecision MCP handoffs (Chinese chars/UTF-16 length). */
+/**
+ * Hard total-body cap for dispatch/answerDecision MCP handoffs, measured in UTF-16 code units
+ * (`String.length`), consistent with the Orca handoff payload contract and existing MCP field caps.
+ */
 export const MAX_HANDOFF_BODY_CHARS = 8000
 
 /**

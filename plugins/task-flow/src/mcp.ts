@@ -394,7 +394,7 @@ export function validateReportInput(raw: unknown): ValidationResult<ReportInput>
   if (!subject.ok) return subject
   const sourceBot = textField(raw, 'sourceBot', { max: 128 })
   if (!sourceBot.ok) return sourceBot
-  if (raw.notify !== undefined && raw.notify !== null && typeof raw.notify !== 'boolean') {
+  if (raw.notify !== undefined && typeof raw.notify !== 'boolean') {
     return { ok: false, error: 'notify 必须是布尔值' }
   }
   let kind: ReportKind = 'final'

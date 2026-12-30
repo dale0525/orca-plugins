@@ -71,6 +71,7 @@ import {
   DECISION_TEXT_MAX_LENGTH,
   DOWNGRADE_MARKER,
   MAX_HANDOFF_BODY_CHARS,
+  normalizeOrphanCleanupSentAt,
   truncateByCodePoints,
   codePointLength,
   OWNER_ANSWER_MARKER,
@@ -569,10 +570,84 @@ type StoredState = {
 }
 
 /** UTF-8 size of the complete wrapped cards shard, including every pending request row. */
-function cardsShardBytesWithPending(state: StoredState, rows: readonly PendingMutationRequest[]): number {
-  const payload: Record<string, unknown> = { cards: state.cards, todos: state.todos }
+function cardsShardPayloadBytes(
+  cards: Record<string, StoredCardState>,
+  todos: StoredState['todos'],
+  rows: readonly PendingMutationRequest[],
+): number {
+  const payload: Record<string, unknown> = { cards, todos }
   if (rows.length > 0) payload.pendingRequests = trimPendingMutationRequests(rows)
   return Buffer.byteLength(JSON.stringify({ [STORAGE_SHARD_KEYS.cards]: payload }), 'utf8')
+}
+
+/**
+ * Fits the wrapped cards shard into its 256 KiB UTF-8 budget by dropping the oldest
+ * `cleanup.orphanCleanupSentAt` markers first (globally across cards). Pending mutation rows and all
+ * other card/todo state are strictly preserved. Returns the fitted cards snapshot and its byte size.
+ */
+function fitCardsShardToBudget(
+  cards: Record<string, StoredCardState>,
+  todos: StoredState['todos'],
+  rows: readonly PendingMutationRequest[],
+): { cards: Record<string, StoredCardState>; bytes: number; trimmed: boolean } {
+  const initialBytes = cardsShardPayloadBytes(cards, todos, rows)
+  if (initialBytes <= MAX_CARDS_SHARD_BYTES) {
+    return { cards, bytes: initialBytes, trimmed: false }
+  }
+  type MarkerRef = { cardId: string; key: string; sentAt: number }
+  const refs: MarkerRef[] = []
+  for (const [cardId, card] of Object.entries(cards)) {
+    const markers = card.cleanup?.orphanCleanupSentAt
+    if (!markers) continue
+    for (const [key, sentAt] of Object.entries(markers)) {
+      refs.push({ cardId, key, sentAt })
+    }
+  }
+  if (refs.length === 0) return { cards, bytes: initialBytes, trimmed: false }
+  refs.sort(
+    (left, right) =>
+      left.sentAt - right.sentAt ||
+      left.cardId.localeCompare(right.cardId) ||
+      left.key.localeCompare(right.key),
+  )
+  const cardsWithoutOldest = (removeCount: number): Record<string, StoredCardState> => {
+    if (removeCount <= 0) return cards
+    const removals = new Map<string, Set<string>>()
+    for (let index = 0; index < removeCount; index += 1) {
+      const ref = refs[index]!
+      const keys = removals.get(ref.cardId) ?? new Set<string>()
+      keys.add(ref.key)
+      removals.set(ref.cardId, keys)
+    }
+    const nextCards: Record<string, StoredCardState> = { ...cards }
+    for (const [cardId, keys] of removals) {
+      const card = nextCards[cardId]
+      const cleanup = card?.cleanup
+      if (!cleanup?.orphanCleanupSentAt) continue
+      const markers = { ...cleanup.orphanCleanupSentAt }
+      for (const key of keys) delete markers[key]
+      const nextCleanup = { ...cleanup }
+      if (Object.keys(markers).length > 0) nextCleanup.orphanCleanupSentAt = markers
+      else delete nextCleanup.orphanCleanupSentAt
+      nextCards[cardId] = { ...card, cleanup: nextCleanup }
+    }
+    return nextCards
+  }
+  const allMarkersRemoved = cardsWithoutOldest(refs.length)
+  const allRemovedBytes = cardsShardPayloadBytes(allMarkersRemoved, todos, rows)
+  if (allRemovedBytes > MAX_CARDS_SHARD_BYTES) {
+    return { cards: allMarkersRemoved, bytes: allRemovedBytes, trimmed: true }
+  }
+  let low = 1
+  let high = refs.length
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2)
+    const candidate = cardsWithoutOldest(mid)
+    if (cardsShardPayloadBytes(candidate, todos, rows) <= MAX_CARDS_SHARD_BYTES) high = mid
+    else low = mid + 1
+  }
+  const fittedCards = cardsWithoutOldest(low)
+  return { cards: fittedCards, bytes: cardsShardPayloadBytes(fittedCards, todos, rows), trimmed: true }
 }
 
 /**
@@ -1930,19 +2005,9 @@ function sanitizeCardCleanup(raw: Record<string, unknown>): NonNullable<StoredCa
   if (closeIssues !== undefined && closeIssues.length > 0) cleanup.closeIssues = closeIssues
   else delete cleanup.closeIssues
 
-  if (isPlainRecord(raw.orphanCleanupSentAt)) {
-    const entries: [string, number][] = []
-    for (const [key, value] of Object.entries(raw.orphanCleanupSentAt)) {
-      const chatId = cardTextOf(key)
-      const sentAt = cardStampOf(value)
-      if (!isSafeTargetKey(chatId) || sentAt === null || sentAt <= 0) continue
-      entries.push([chatId, sentAt])
-    }
-    entries.sort((a, b) => b[1] - a[1])
-    const markers = Object.fromEntries(entries.slice(0, 16))
-    if (Object.keys(markers).length > 0) cleanup.orphanCleanupSentAt = markers
-    else delete cleanup.orphanCleanupSentAt
-  } else delete cleanup.orphanCleanupSentAt
+  const orphanMarkers = normalizeOrphanCleanupSentAt(raw.orphanCleanupSentAt)
+  if (Object.keys(orphanMarkers).length > 0) cleanup.orphanCleanupSentAt = orphanMarkers
+  else delete cleanup.orphanCleanupSentAt
 
   if (isPlainRecord(raw.targets)) {
     const targets: Record<string, CleanupTargetRecord> = {}
@@ -6329,7 +6394,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const candidateMap = new Map(pendingMutationRequests)
     candidateMap.delete(key)
     candidateMap.set(key, nextRow)
-    if (cardsShardBytesWithPending(stored, [...candidateMap.values()]) > MAX_CARDS_SHARD_BYTES) {
+    const fitted = fitCardsShardToBudget(stored.cards, stored.todos, [...candidateMap.values()])
+    if (fitted.bytes > MAX_CARDS_SHARD_BYTES) {
       // Fail closed before mutating memory/storage: never evict an unresolved row or leave a placeholder.
       throw new PendingMutationBudgetError()
     }
@@ -6893,14 +6959,18 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           onboardingOpened: snapshot.onboardingOpened === true,
           ...(migratedFromLegacyAt !== undefined ? { migratedFromLegacyAt } : {}),
         }
-      case 'cards':
+      case 'cards': {
+        const rows =
+          snapshot.pendingRequests && snapshot.pendingRequests.length > 0
+            ? trimPendingMutationRequests(snapshot.pendingRequests)
+            : []
+        const fitted = fitCardsShardToBudget(snapshot.cards, snapshot.todos, rows)
         return {
-          cards: snapshot.cards,
+          cards: fitted.cards,
           todos: snapshot.todos,
-          ...(snapshot.pendingRequests && snapshot.pendingRequests.length > 0
-            ? { pendingRequests: trimPendingMutationRequests(snapshot.pendingRequests) }
-            : {}),
+          ...(rows.length > 0 ? { pendingRequests: rows } : {}),
         }
+      }
       case 'bindings':
         return trimBindings(snapshot.bindings)
       case 'edges':
@@ -10613,6 +10683,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           input.body,
         ])
         const dispatchBody = `${buildReturnCommandHint(input.sessionId)}\n\n${safeBody}`
+        // Total final body is measured in UTF-16 code units (`String.length`).
         if (dispatchBody.length > MAX_HANDOFF_BODY_CHARS) {
           return {
             ok: false,
@@ -10723,27 +10794,27 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         // progress stays silent by default (board summary + binding evidence only); final/blocked
         // always wake the orchestrator, so an explicit notify:false can never mute final delivery.
         const shouldNotify = kind !== 'progress' || input.notify === true
-        const notifyToken = shouldNotify ? 'notify' : 'silent'
         // Round-isolated dedup: the generation is persisted with the binding, so an identical body
         // after a restart stays in the same round while a re-dispatch in a new round mints a fresh id.
         const generation =
           bindingDispatchGeneration(binding) ??
           reportGeneration.get(reportGenerationKey(sessionKey, chatKey)) ??
           0
+        // All real sends keep the exact 0.17.2 pending fingerprint (no notifyToken) so an upgrade
+        // still reuses any pre-persisted request id. Silent progress never accesses the pending queue.
         const reportFingerprint = shortFingerprint([
           'report',
           sessionKey,
           chatKey,
           generation,
           kind,
-          notifyToken,
           input.subject ?? '',
           input.body,
         ])
         const dedupKey = JSON.stringify([sessionKey, chatKey, generation, kind, shouldNotify, input.body])
         const prior = reportSent.get(dedupKey)
         if (prior !== undefined) {
-          await clearPendingMutationRequest('report', reportFingerprint)
+          if (shouldNotify) await clearPendingMutationRequest('report', reportFingerprint)
           return {
             ok: true,
             ...(prior.notified ? { messageId: prior.messageId, notified: true } : { notified: false }),
@@ -11347,14 +11418,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             ? [`原下游会话 ${decision.targetChatId} 已关闭或不存在，本会话为新建承接会话；背景：${safeContext ?? '（无）'}`]
             : []),
         ].join('\n')
-        if (body.length > MAX_HANDOFF_BODY_CHARS) {
-          return {
-            ok: false,
-            error: `拍板结果正文总长度超过安全投递上限（${MAX_HANDOFF_BODY_CHARS} 字），请压缩正文或落盘后引用文件路径`,
-          }
-        }
-        const answerFingerprint = decisionAnswerFingerprint(decision.decisionId, safeAnswer)
-        const sent = await sendHandoffReliable(redactHandoffNotification({
+        const answerHandoff = redactHandoffNotification({
           bot: botName,
           chat: targetChat,
           subject: `${DECISION_MARKER} 拍板结果：${safeAsk.slice(0, 60)}`,
@@ -11366,7 +11430,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             sessionId: decision.sessionId,
             targetChatId: decision.targetChatId,
           }),
-        }), {
+        })
+        // Measure the final post-redaction body (UTF-16 code units, `String.length`) so replacement
+        // text can never push the actual outbound payload past the safe delivery limit.
+        if (answerHandoff.body.length > MAX_HANDOFF_BODY_CHARS) {
+          return {
+            ok: false,
+            error: `拍板结果正文总长度超过安全投递上限（${MAX_HANDOFF_BODY_CHARS} 字），请压缩正文或落盘后引用文件路径`,
+          }
+        }
+        const answerFingerprint = decisionAnswerFingerprint(decision.decisionId, safeAnswer)
+        const sent = await sendHandoffReliable(answerHandoff, {
           operation: decisionAnswerOperation,
           fingerprint: answerFingerprint,
           deferClear: true,
@@ -15352,11 +15426,19 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       for (const chatId of targetIds) {
         const record = targets[chatId] ?? { chatId, state: 'pending' as const }
         if (record.state === 'closed') continue
+        // A target that already received minimal-cleanup instructions and still has open items keeps
+        // its send count/time/fingerprint; one-click retry only resets genuine close-refusal counters,
+        // otherwise it would mint a 4th send past MAX_CLEANUP_ATTEMPTS.
+        const hasMinimalCleanupSend =
+          record.cleanupSentAt !== undefined || record.cleanupItemFingerprint !== undefined
+        const preserveMinimalCleanup =
+          hasMinimalCleanupSend &&
+          (record.state === 'waiting_items' || (record.openItemIds?.length ?? 0) > 0)
         const nextRecord: CleanupTargetRecord = {
           ...record,
           chatId,
-          state: 'pending',
-          attempts: 0,
+          state: preserveMinimalCleanup ? record.state : 'pending',
+          attempts: preserveMinimalCleanup ? record.attempts : 0,
           ...(record.botName ? { botName: record.botName } : {}),
           ...(record.title ? { title: record.title } : {}),
         }
@@ -15364,7 +15446,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         delete nextRecord.quarantinedAt
         delete nextRecord.lastReasonKind
         delete nextRecord.lastReasonText
-        delete nextRecord.openItemIds
+        if (!preserveMinimalCleanup) {
+          delete nextRecord.openItemIds
+          delete nextRecord.cleanupItemFingerprint
+          delete nextRecord.cleanupSentAt
+        }
         targets[chatId] = nextRecord
       }
       const pendingChatIds = Object.values(targets)

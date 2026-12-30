@@ -232,6 +232,11 @@ test('report validation enforces required fields, kind enum, length caps and con
     false,
     'notify must be a boolean',
   )
+  assert.equal(
+    validateReportInput({ sessionId: 'chat-root', chatId: 'chat-pm', body: 'x', notify: null }).ok,
+    false,
+    'notify:null is rejected like multi is, not coerced to undefined',
+  )
   const progressNotify = validateReportInput({
     sessionId: 'chat-root',
     chatId: 'chat-pm',
