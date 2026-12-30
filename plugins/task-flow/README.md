@@ -6,6 +6,14 @@
 
 0.7.0 落地 **设置抽屉双 Tab 的 Agent CLI 管理器（视图 F）**。0.8.0 新增 **手机网页版看板（PWA）**：默认关闭的局域网/Tailscale 免密直连服务、固定端口自动顺延、桌面设置抽屉手机分区（地址/复制/纯地址二维码）、移动端单列 5 泳道全功能操控（待办、看对话与追问、拍板、完成收尾、巡检转交）与离线壳/PWA 资产。0.8.1 把手机网页版聊天升级为**安全 Markdown 渲染**：纯 JS 渲染器只放行 http/https/mailto 链接（`target=_blank rel=noopener noreferrer`）、XSS fail-closed，代码块/表格内部横向滚动、气泡 `min-width:0`，明暗主题 token，PWA/SW 登记 `markdown.js`。0.8.3 修复看板交付态被 0-Item 协助子会话拖累与清理指令卡死发送方关闭的问题。
 
+## 0.17.2 · 通信与绑定 7 项确定性修复
+
+- **报告原位脱敏**：`taskflow_report` 的展示与持久化字段全部原位脱敏，保留正文与恢复结论；派发凭据脱敏不再误抹合法仓库路径。
+- **决策归属与绑定**：`taskflow_request_decision` 校验会话活跃绑定归属（拒绝伪造/串会话），`taskflow_answer_decision` 新开会话时自动补写活跃绑定。
+- **回信与发信出口**：巡检补传回信 `relay_reply` 改用正式 `handoff`；插件统一发信出口 `sendHandoff` 幂等补 `NO_REPLY_HINT`。
+- **指纹与解绑**：`dispatchKey` 改为定长 SHA-256 指纹、不存正文并随投影剥离；解绑通知按需双探测，确认不存在才跳过，否则保守照发。
+- **兼容性与权限**：零新增权限（维持原 `capabilities`）、零存储结构变更。
+
 ## 0.17.1 · Worker 路由终端互斥提醒、模型字段修复与工作区/版本回显
 
 - **终端互斥提醒（B1）**：`taskflow_resolve_worker_route` 工具描述与成功结果 `usageNote` 明确 `cliArgs` 仅用于新建 Worker，`--agent`/`--model`/`--effort` 不可与 `--terminal` 复用参数同传；不污染 `warnings` 零告警契约。

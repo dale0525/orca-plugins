@@ -268,7 +268,7 @@ test('the cleanup handoff carries the marker and the close-out instructions', ()
   assert.ok(body.includes('[task-flow:cleanup]'))
   assert.match(body, /orca bot item done/)
   assert.match(body, /结束本轮/)
-  assert.match(body, /请勿调用 `orca orchestration reply` 回复发起方/)
+  assert.doesNotMatch(body, /orca orchestration reply/, 'the central send layer owns the no-reply hint')
   assert.match(body, /清理由 task-flow 看板统一发起/)
   assert.doesNotMatch(body, /orca orchestration reply --id/)
 })
@@ -700,7 +700,7 @@ test('the closeout request asks for a chat reply, never an orca orchestration re
     false,
     'the old instruction to reply to the plugin sender is gone',
   )
-  assert.match(body, /请勿调用 `orca orchestration reply` 回复发起方/)
+  assert.doesNotMatch(body, /orca orchestration reply/)
   assert.match(body, /直接在本会话输出最终结果消息/)
   assert.match(body, /清理由 task-flow 看板统一发起/)
   assert.match(body, /插件会自动观测/, 'the bot is told how the board notices it finished')

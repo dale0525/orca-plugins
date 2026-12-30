@@ -9,6 +9,7 @@ import {
   ConcurrencyLimiter,
   containsSensitiveText,
   createOrcaCli,
+  redactCredentialText,
   redactSensitiveText,
   CLOSE_CHATS_BATCH_SIZE,
   DEFAULT_MAX_CONCURRENT_CLI,
@@ -17,9 +18,12 @@ import {
   escapeCmdArgument,
   escapeCmdCommand,
   hasAmbiguousUnquotedPathBoundary,
+  hasNoReplyHint,
+  withNoReplyHint,
   hasCommandControlChars,
   messageIdOf,
   parseBindingTable,
+  parseBindingTableResult,
   parseCliErrorEnvelope,
   isUnsupportedCloseChatsAnswer,
   parseCloseChatOutcome,
@@ -34,7 +38,7 @@ import {
   type ExecFileResult,
 } from '../src/orca-cli.ts'
 import type { WorkerReleaseResult } from '../src/protocol.ts'
-import { buildReturnCommandHint, workerModelOf } from '../src/protocol.ts'
+import { NO_REPLY_HINT, buildReturnCommandHint, workerModelOf } from '../src/protocol.ts'
 
 type CallOptions = { timeoutMs: number; maxBuffer?: number; env?: Record<string, string | undefined> }
 type Call = { file: string; args: string[]; options: CallOptions }
@@ -159,7 +163,7 @@ test('a multi-line handoff body travels through a temporary --body-file that is 
     const result = await cli.sendHandoff({ bot: 'Bot Name', chat: 'new', subject: '主题', body, type: 'handoff' })
     assert.equal(result.ok, true)
     assert.equal(result.message, 'chat-new')
-    assert.equal(bodySeen, body)
+    assert.equal(bodySeen, `${body}\n\n${NO_REPLY_HINT}`)
     assert.equal(bodyMode, 0o600, 'the temporary body file is owner-only')
     assert.ok(existsSync(bodyPath) === false, 'the temporary body file is removed')
     const args = calls[0]?.args ?? []
@@ -1397,6 +1401,8 @@ test('the 1:N binding table parses its new header and normalises waiting_bot to 
 test('a missing binding file is skipped safely', async () => {
   const cli = createOrcaCli({ execFile: fakeExec(() => ok('')).execFile })
   assert.deepEqual(await cli.readBindings('/definitely/not/here/session-bindings.md'), [])
+  const checked = await cli.readBindingsChecked?.('/definitely/not/here/session-bindings.md')
+  assert.equal(checked?.ok, false, 'a missing file is a failed probe, not an empty table')
 })
 
 test('a real binding file is read read-only', async () => {
@@ -1411,6 +1417,9 @@ test('a real binding file is read read-only', async () => {
     const cli = createOrcaCli({ execFile: fakeExec(() => ok('')).execFile })
     const rows = await cli.readBindings(path)
     assert.deepEqual(rows, [{ sessionId: 'chat-a', status: 'active', targetChatId: 'chat-b' }])
+    const checked = await cli.readBindingsChecked?.(path)
+    assert.equal(checked?.ok, true)
+    assert.deepEqual(checked?.rows, rows)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -3436,6 +3445,144 @@ test('R4 B/C paired quotes and curly quotes redact whole paths idempotently and 
   assert.equal(redactSensitiveText(redactSensitiveText(redactSensitiveText('访问“/tmp/配置.json”'))), '访问“[路径已脱敏]”')
 })
 
+test('R1 P1-2: both redaction entry points cover PEM blocks, URL query credentials, Basic assignment and short JWTs', () => {
+  const pem = ['-----BEGIN ', 'SYNTHETIC', ' PRIVATE KEY-----', '\nMIIE_synthetic_body\n', '-----END ', 'SYNTHETIC', ' PRIVATE KEY-----'].join('')
+  const querySecret = 'SYN_QUERY_SECRET'
+  const apiSecret = 'SYN_API_SECRET'
+  const basicSecret = 'SYN_BASIC_SECRET'
+  const shortJwt = ['eyJ', 'short'].join('') + '.' + ['eyJ', 'payload'].join('') + '.' + 'sig'
+  const input = [
+    'before',
+    pem,
+    `after https://example.org/path?x=1&token=${querySecret}&api_key=${apiSecret}#frag`,
+    `authorization=Basic ${basicSecret}`,
+    `jwt ${shortJwt}`,
+  ].join('\n')
+  for (const redact of [redactSensitiveText, redactCredentialText]) {
+    const out = redact(input)
+    for (const secret of [pem, querySecret, apiSecret, basicSecret, shortJwt]) {
+      assert.equal(out.includes(secret), false, `${redact.name} must remove ${secret.slice(0, 20)}`)
+    }
+    assert.match(out, /https:\/\/example\.org\/path\?x=1&token=\[已脱敏\]&api_key=\[已脱敏\]#frag/)
+    assert.match(out, /authorization=\[已脱敏\]/)
+    assert.ok(out.includes('before') && out.includes('after'))
+  }
+  assert.equal(containsSensitiveText(input), true)
+})
+
+test('R1 P2-2: credential/redaction boundaries keep Chinese prose, recovery numbers, URLs and legitimate project paths', () => {
+  assert.equal(
+    redactSensitiveText('修复 /tmp/test.ts后完成了全部检查。'),
+    '修复 [路径已脱敏]后完成了全部检查。',
+  )
+  const command = redactSensitiveText('Command failed: orca bot chats close --json，但已恢复成功（3 次重试，exit 0）。')
+  assert.equal(command.includes('Command failed'), false)
+  assert.equal(command.includes('但已恢复成功（3 次重试，exit 0）。'), true)
+  const url = 'https://example.org/Applications/demo'
+  assert.equal(redactSensitiveText(url), url, 'a URL path is not a local Applications install path')
+  const projectPath = '/workspace/sk-exampleproject/src'
+  assert.equal(redactCredentialText(projectPath), projectPath, 'dispatch credential redaction keeps repo paths')
+  const full = redactSensitiveText(projectPath)
+  assert.equal(full, '[路径已脱敏]')
+  assert.equal(full.includes('sk-[凭据已脱敏]'), false)
+})
+
+test('R1 P1-7: checked binding parse tells a valid empty table apart from a malformed/skipped table', () => {
+  assert.deepEqual(parseBindingTableResult(''), { ok: true, rows: [] })
+  assert.equal(parseBindingTableResult('没有表格').ok, false)
+  const missingHeader = parseBindingTableResult('| chat-a | active | chat-b |\n| --- | --- | --- |')
+  assert.equal(missingHeader.ok, false)
+  const skippedRow = parseBindingTableResult(
+    '| session_id | status |\n| --- | --- |\n|  | active |\n| 随便一行文字 |',
+  )
+  assert.equal(skippedRow.ok, false)
+  const good = parseBindingTableResult(
+    '| session_id | status | target_chat_id |\n| --- | --- | --- |\n| chat-a | active | chat-b |\n',
+  )
+  assert.equal(good.ok, true)
+  assert.equal(good.rows.length, 1)
+})
+
+test('report redaction preserves prose while removing paths, secrets and failed-command lines', () => {
+  const input = [
+    '任务主体：接口已修复，详见 /workspace/orca-plugins/plugins/task-flow。',
+    '配置 token=SENSITIVE_TOKEN_VALUE 密码：SYN_PW_VALUE',
+    'Command failed: orca bot chats close --json /Applications/Orca.app/Contents/MacOS/orca',
+    '裸目录 /Applications 也需要脱敏',
+    '结尾：请继续验收。',
+  ].join('\n')
+  const redacted = redactSensitiveText(input)
+  assert.ok(redacted.includes('任务主体：接口已修复'), 'prose survives in-place redaction')
+  assert.ok(redacted.includes('结尾：请继续验收。'))
+  for (const secret of [
+    'SENSITIVE_TOKEN_VALUE',
+    'SYN_PW_VALUE',
+    '/workspace/orca-plugins',
+    '/Applications',
+    'Command failed',
+  ]) {
+    assert.equal(redacted.includes(secret), false, `redaction removes ${secret}`)
+  }
+  assert.match(redacted, /\[路径已脱敏\]/)
+  assert.match(redacted, /\[命令已脱敏\]/)
+  assert.equal(containsSensitiveText(redacted), false)
+  assert.equal(redactSensitiveText(redacted), redacted, 'redaction is idempotent')
+})
+
+test('dispatch credential redaction never erases legitimate repository paths', () => {
+  const body =
+    '请在 /workspace/orca-plugins 修复，路径：/Users/alice/private/repo；token=DISPATCH_SECRET，Authorization: Bearer BEARER_SECRET，{"password":"JSON_SECRET"}'
+  const redacted = redactCredentialText(body)
+  assert.ok(redacted.includes('/workspace/orca-plugins'), 'legal project path is preserved')
+  assert.ok(redacted.includes('/Users/alice/private/repo'), 'path key-value is preserved for dispatch')
+  for (const secret of ['DISPATCH_SECRET', 'BEARER_SECRET', 'JSON_SECRET']) {
+    assert.equal(redacted.includes(secret), false, `credential ${secret} is redacted`)
+  }
+  assert.equal(redactCredentialText(redacted), redacted, 'credential redaction is idempotent')
+  assert.ok(
+    redactSensitiveText(body).includes('路径已脱敏'),
+    'full redaction still removes paths for person-facing surfaces',
+  )
+})
+
+test('sendHandoff appends NO_REPLY_HINT idempotently only to plugin handoffs', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-cli-hint-'))
+  const bodies: string[] = []
+  const { execFile, calls } = fakeExec((_file, args) => {
+    const index = args.indexOf('--body-file')
+    if (index >= 0) bodies.push(readFileSync(args[index + 1] ?? '', 'utf8'))
+    const textIndex = args.indexOf('--text')
+    if (textIndex >= 0) bodies.push(args[textIndex + 1] ?? '')
+    return ok(JSON.stringify({ ok: true, result: { chatId: 'chat-pm' } }))
+  })
+  const cli = createOrcaCli({ execFile, tmpDir: root })
+  try {
+    await cli.sendHandoff({ bot: 'PM', chat: 'chat-pm', subject: 's', body: '普通正文', type: 'handoff' })
+    assert.equal(bodies[0], `普通正文\n\n${NO_REPLY_HINT}`)
+
+    await cli.sendHandoff({ bot: 'PM', chat: 'chat-pm', subject: 's', body: `已有\n\n${NO_REPLY_HINT}` })
+    assert.equal(bodies[1], `已有\n\n${NO_REPLY_HINT}`, 'canonical hint is never duplicated')
+
+    const dispatchBody = `做调研\n\n${buildReturnCommandHint('orca_session_id:CHAT-ROOT')}`
+    await cli.sendHandoff({ bot: 'PM', chat: 'chat-pm', subject: 's', body: dispatchBody })
+    assert.equal(bodies[2], dispatchBody, 'equivalent dispatch guidance is left untouched')
+    assert.ok(hasNoReplyHint(dispatchBody))
+    assert.equal(withNoReplyHint(withNoReplyHint('正文')), withNoReplyHint('正文'))
+
+    const sent = await cli.agentSend('chat-pm', '普通 Bot 间消息')
+    assert.equal(sent.ok, true)
+    assert.equal(
+      calls.every((call) =>
+        call.args.every((arg) => !arg.includes('请勿对本来信') && !arg.includes(NO_REPLY_HINT)),
+      ),
+      true,
+      'ordinary bot-to-bot mail never gets the plugin no-reply hint',
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('R4 E botListChecked validates strict bots array rows', async () => {
   const valid = createOrcaCli({
     execFile: fakeExec(() =>
@@ -3492,4 +3639,145 @@ test('#70 botChatsChecked distinguishes a failed query from a genuinely empty ch
     assert.equal(checked?.ok, false, `malformed chats ${JSON.stringify(malformed)} must be query_failed`)
     assert.deepEqual(await cli.botChats('b1'), [])
   }
+})
+
+test('R2 P2-1: unquoted credential values stop at Chinese punctuation and keep trailing prose/numbers', () => {
+  for (const redact of [redactSensitiveText, redactCredentialText]) {
+    assert.equal(redact('token=DEMO。已验证完成'), 'token=[已脱敏]。已验证完成')
+    assert.equal(
+      redact('https://example.org/path?x=1&token=DEMO，已完成 42 项'),
+      'https://example.org/path?x=1&token=[已脱敏]，已完成 42 项',
+    )
+    assert.equal(
+      redact('authorization=Basic DEMO，已完成 42 项'),
+      'authorization=[已脱敏]，已完成 42 项',
+    )
+    assert.equal(
+      redact(`Authorization: Bearer DEMO，已完成 42 项`),
+      'Authorization: [已脱敏]，已完成 42 项',
+    )
+  }
+})
+
+test('R2 P1-3/P1-4: ordinary read keeps rows from a Markdown-titled table while checked rejects malformed shapes', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-bindings-r2-'))
+  try {
+    const path = join(root, 'session-bindings.md')
+    writeFileSync(
+      path,
+      [
+        '# 绑定表',
+        '',
+        '| session_id | status | target_chat_id |',
+        '| --- | --- | --- |',
+        '| chat-root | active | chat-pm |',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    const cli = createOrcaCli({ execFile: fakeExec(() => ok('')).execFile })
+    const rows = await cli.readBindings(path)
+    assert.equal(rows.length, 1, 'ordinary read stays tolerant of a Markdown heading')
+    assert.equal(rows[0]?.sessionId, 'chat-root')
+    const checked = await cli.readBindingsChecked?.(path)
+    assert.equal(checked?.ok, false, 'checked refuses the titled file as untrusted')
+    assert.equal(checked?.rows[0]?.sessionId, 'chat-root', 'checked still returns the partial rows for diagnostics')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('R3 P1-2: checked binding parse rejects EOF-truncated header and a second misaligned table', () => {
+  const headerOnly = parseBindingTableResult('| session_id | status |')
+  assert.equal(headerOnly.ok, false, 'EOF while still expecting the separator is untrusted')
+  assert.equal(headerOnly.rows.length, 0)
+  const secondTable = parseBindingTableResult(
+    [
+      '| session_id | status |',
+      '| --- | --- |',
+      '| chat-a | active |',
+      '| status | session_id |',
+      '| --- | --- |',
+      '| active | chat-root |',
+    ].join('\n'),
+  )
+  assert.equal(secondTable.ok, false, 'a second table/header in the data region is untrusted')
+  assert.equal(parseBindingTable('| session_id | status |').length, 0, 'ordinary read stays tolerant')
+})
+
+test('R2 P1-4: checked binding parse rejects truncated rows, wrong-width rows, duplicate columns and missing separator', () => {
+  const truncated = parseBindingTableResult(
+    '| session_id | status |\n| --- | --- |\n| chat-ro',
+  )
+  assert.equal(truncated.ok, false)
+  const misaligned = parseBindingTableResult(
+    '| session_id | status |\n| --- | --- |\n| active | chat-root | extra |',
+  )
+  assert.equal(misaligned.ok, false)
+  const duplicate = parseBindingTableResult(
+    '| session_id | session |\n| --- | --- |\n| chat-a | chat-b |',
+  )
+  assert.equal(duplicate.ok, false)
+  const missingSeparator = parseBindingTableResult(
+    '| session_id | status |\n| chat-a | active |',
+  )
+  assert.equal(missingSeparator.ok, false)
+  assert.equal(parseBindingTable('| session_id | status |\n| --- | --- |\n| chat-ro').length, 1, 'ordinary parse stays tolerant')
+})
+
+test('R2 P1-2: chatIdOf rejects routing placeholders and request-show full receipt can expose a real chat id', async () => {
+  assert.equal(chatIdOf({ chat: 'new' }), '')
+  assert.equal(chatIdOf({ chatId: 'orca_session_id:new' }), '')
+  assert.equal(chatIdOf({ chatId: 'orca_session_id:chat:new' }), '')
+  assert.equal(chatIdOf({ chatId: 'chat-real' }), 'chat-real')
+  const { execFile, calls } = fakeExec((_file, args) => {
+    if (args[0] === 'orchestration' && args[1] === 'request-show') {
+      return ok(
+        JSON.stringify({
+          ok: true,
+          result: { requestId: 'req-1', state: 'completed', interpretation: 'done', result: { chatId: 'chat-real' } },
+        }),
+      )
+    }
+    return fail('unexpected')
+  })
+  const cli = createOrcaCli({ execFile })
+  const shown = await cli.orchestrationRequestShow('req-1')
+  assert.equal(shown.chatId, 'chat-real')
+  assert.ok(calls[0]?.args.includes('--full'))
+})
+
+
+test('R3 P1-1: request-show exposes a chat id only for the exact completed request', async () => {
+  const reply = (payload: Record<string, unknown>) =>
+    fakeExec((_file, args) => {
+      if (args[0] === 'orchestration' && args[1] === 'request-show') {
+        return ok(JSON.stringify({ ok: true, result: payload }))
+      }
+      return fail('unexpected')
+    })
+  const completed = reply({
+    requestId: 'req-123',
+    state: 'completed',
+    interpretation: 'done',
+    receipt: { chatId: 'chat-real' },
+  })
+  const shownCompleted = await createOrcaCli({ execFile: completed.execFile }).orchestrationRequestShow('req-123')
+  assert.equal(shownCompleted.chatId, 'chat-real')
+  const pending = reply({
+    requestId: 'req-123',
+    state: 'pending',
+    interpretation: 'working',
+    receipt: { chatId: 'chat-pending' },
+  })
+  const shownPending = await createOrcaCli({ execFile: pending.execFile }).orchestrationRequestShow('req-123')
+  assert.equal(shownPending.chatId, undefined, 'a pending receipt never names a real chat')
+  const wrongId = reply({
+    requestId: 'req-other',
+    state: 'completed',
+    interpretation: 'done',
+    receipt: { chatId: 'chat-other' },
+  })
+  const shownWrong = await createOrcaCli({ execFile: wrongId.execFile }).orchestrationRequestShow('req-123')
+  assert.equal(shownWrong.chatId, undefined, 'a different request id is not this receipt')
 })

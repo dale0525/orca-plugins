@@ -36,7 +36,7 @@ import type {
   WorkerReleaseResult,
   WorkerRoutesProbeError,
 } from './protocol.ts'
-import { validateWorkerRouteWorktree } from './protocol.ts'
+import { NO_REPLY_HINT, validateWorkerRouteWorktree } from './protocol.ts'
 
 export type ExecFileResult = { stdout: string; stderr: string; code: number; timedOut?: boolean }
 export type ExecFileFn = (
@@ -600,6 +600,8 @@ export type OrchestrationRequestShowResult = {
   requestId: string | null
   state: string | null
   interpretation: string | null
+  /** Real target chat id when the full receipt exposes one; never a `new` placeholder. */
+  chatId?: string | null
   error?: string
   errorCode?: string
   errorObject?: CliErrorEnvelope
@@ -746,6 +748,8 @@ export type OrcaCli = {
   terminalListVisualLayouts(): Promise<RawTerminalTopology | null>
   gitProbe(path: string): Promise<GitProbe>
   readBindings(path: string): Promise<BindingRow[]>
+  /** Same read, but distinguishes a successful read from a missing/unreadable file. */
+  readBindingsChecked?(path: string): Promise<{ ok: boolean; rows: BindingRow[] }>
   stopWorker(dispatchId: string, options?: WorkerMutationOptions): Promise<boolean>
   /**
    * `orca orchestration worker-release --json`: the CLI's own answer, not just an exit code. A
@@ -1124,26 +1128,45 @@ export function isUnsupportedCloseChatsAnswer(input: {
   return false
 }
 
-const SENSITIVE_KEY_NAMES =
-  'api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|secret|password|passwd|pass|token|credential(?:s)?|authorization|proxy-authorization|bearer|key|path|路径|密钥|令牌|密码|口令|凭据|凭证|授权|私钥'
+const CREDENTIAL_KEY_NAMES =
+  'api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|secret|password|passwd|pass|token|credential(?:s)?|authorization|proxy-authorization|bearer|key|密钥|令牌|密码|口令|凭据|凭证|授权|私钥'
+const SENSITIVE_KEY_NAMES = `${CREDENTIAL_KEY_NAMES}|path|路径`
+/** Multi-line PEM private-key blocks are removed before any line-based rule can split them. */
+const PRIVATE_KEY_BLOCK_PATTERN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/i
+const PRIVATE_KEY_BLOCK_GLOBAL = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi
 /** Complete authorization headers first, so a generic key:value rule never leaves the token behind. */
 const AUTHORIZATION_HEADER_PATTERN =
-  /\b((?:Proxy-)?Authorization)\s*[:：]\s*(?!(?:\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]|(?:Bearer|Basic|Token)\s+\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]))(?:(?:Bearer|Basic|Token)\s+)?(?:"[^"\\\r\n]*"|'[^'\\\r\n]*'|[^\s,;，；)）\]}"']+)/i
+  /\b((?:Proxy-)?Authorization)\s*[:：]\s*(?!(?:\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]|(?:Bearer|Basic|Token)\s+\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]))(?:(?:Bearer|Basic|Token)\s+)?(?:"[^"\\\r\n]*"|'[^'\\\r\n]*'|[^\s,;，；、。：！？)）\]】」』"']+)/i
 const AUTHORIZATION_HEADER_GLOBAL =
-  /\b((?:Proxy-)?Authorization)\s*[:：]\s*(?!(?:\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]|(?:Bearer|Basic|Token)\s+\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]))(?:(?:Bearer|Basic|Token)\s+)?(?:"[^"\\\r\n]*"|'[^'\\\r\n]*'|[^\s,;，；)）\]}"']+)/gi
+  /\b((?:Proxy-)?Authorization)\s*[:：]\s*(?!(?:\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]|(?:Bearer|Basic|Token)\s+\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]))(?:(?:Bearer|Basic|Token)\s+)?(?:"[^"\\\r\n]*"|'[^'\\\r\n]*'|[^\s,;，；、。：！？)）\]】」』"']+)/gi
+/** `authorization=Basic ...` / `authorization=Bearer ...` carry the scheme inside one value. */
+const AUTHORIZATION_ASSIGN_PATTERN = /\b((?:proxy-)?authorization)\s*=\s*(?:(?:bearer|basic|token)\s+)?(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&，。；：！？、）】」』]+)/i
+const AUTHORIZATION_ASSIGN_GLOBAL = /\b((?:proxy-)?authorization)\s*=\s*(?:(?:bearer|basic|token)\s+)?(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&，。；：！？、）】」』]+)/gi
 const PLACEHOLDER_GUARD_SOURCE = `(?!\\[(?:已脱敏|路径已脱敏|凭据已脱敏)\\])`
 const SENSITIVE_JSON_KEY_VALUE_SOURCE = `(["'](?:${SENSITIVE_KEY_NAMES})["']\\s*[:：]\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、)）\\]}]+)`
 const SENSITIVE_JSON_KEY_VALUE_PATTERN = new RegExp(SENSITIVE_JSON_KEY_VALUE_SOURCE, 'i')
 const SENSITIVE_JSON_KEY_VALUE_GLOBAL = new RegExp(SENSITIVE_JSON_KEY_VALUE_SOURCE, 'gi')
-const SENSITIVE_KEY_VALUE_SOURCE = `(^|[\\s,;，；、|"'\`(\\[（{:=：\\u4e00-\\u9fff])((?:${SENSITIVE_KEY_NAMES})\\s*(?:=|:|：)\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、)）\\]}"']+)`
+const SENSITIVE_KEY_VALUE_SOURCE = `(^|[\\s,;，；、|"'\`(\\[（{:=：\\u4e00-\\u9fff])((?:${SENSITIVE_KEY_NAMES})\\s*(?:=|:|：)\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、。：！？)）\\]】」』"']+)`
 const SENSITIVE_KEY_VALUE_PATTERN = new RegExp(SENSITIVE_KEY_VALUE_SOURCE, 'i')
 const SENSITIVE_KEY_VALUE_GLOBAL = new RegExp(SENSITIVE_KEY_VALUE_SOURCE, 'gi')
-const CREDENTIAL_TOKEN_PATTERN = /\b(?:sk|ghp|gho|ghs|ghu|glpat|xox[baprs])[-_][A-Za-z0-9_-]{8,}\b/i
-const CREDENTIAL_TOKEN_GLOBAL = /\b(?:sk|ghp|gho|ghs|ghu|glpat|xox[baprs])[-_][A-Za-z0-9_-]{8,}\b/gi
-const BEARER_TOKEN_PATTERN = /\bBearer\s+[A-Za-z0-9._~+\/=-]{4,}/i
-const BEARER_TOKEN_GLOBAL = /\bBearer\s+[A-Za-z0-9._~+\/=-]{4,}/gi
-const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/i
-const JWT_GLOBAL = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/gi
+const CREDENTIAL_JSON_KEY_VALUE_SOURCE = `(["'](?:${CREDENTIAL_KEY_NAMES})["']\\s*[:：]\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、)）\\]}]+)`
+const CREDENTIAL_JSON_KEY_VALUE_GLOBAL = new RegExp(CREDENTIAL_JSON_KEY_VALUE_SOURCE, 'gi')
+const CREDENTIAL_KEY_VALUE_SOURCE = `(^|[\\s,;，；、|"'\`(\\[（{:=：\\u4e00-\\u9fff])((?:${CREDENTIAL_KEY_NAMES})\\s*(?:=|:|：)\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、。：！？)）\\]】」』"']+)`
+const CREDENTIAL_KEY_VALUE_GLOBAL = new RegExp(CREDENTIAL_KEY_VALUE_SOURCE, 'gi')
+/** URL query credentials: keep the URL and non-sensitive parameters, redact only the value. */
+const URL_CREDENTIAL_PATTERN = new RegExp(`([?&](?:${CREDENTIAL_KEY_NAMES})=)(?!\\[(?:已脱敏|路径已脱敏|凭据已脱敏)\\])[^&#\\s"'<>，。；：！？、）】」』]+`, 'i')
+const URL_CREDENTIAL_GLOBAL = new RegExp(`([?&](?:${CREDENTIAL_KEY_NAMES})=)(?!\\[(?:已脱敏|路径已脱敏|凭据已脱敏)\\])[^&#\\s"'<>，。；：！？、）】」』]+`, 'gi')
+/** Redact only the failed-command segment, never a Chinese conclusion or numbers after punctuation. */
+const COMMAND_FAILED_GLOBAL = /\bcommand failed\b[^\r\n，。；;！？!?]*/gi
+/** `/Applications` at a real boundary; a URL host segment (`https://example.org/Applications`) stays intact. */
+const APPLICATIONS_PATH_PATTERN = /(^|[^A-Za-z0-9_./:-])(\/Applications\b[^\s"'`<>|，。；？！、（）【】「」,;!?():：]*)/i
+const APPLICATIONS_PATH_GLOBAL = /(^|[^A-Za-z0-9_./:-])(\/Applications\b[^\s"'`<>|，。；？！、（）【】「」,;!?():：]*)/gi
+const CREDENTIAL_TOKEN_PATTERN = /(?<![A-Za-z0-9_/.-])(?:sk|ghp|gho|ghs|ghu|glpat|xox[baprs])[-_][A-Za-z0-9_-]{8,}\b/i
+const CREDENTIAL_TOKEN_GLOBAL = /(?<![A-Za-z0-9_/.-])(?:sk|ghp|gho|ghs|ghu|glpat|xox[baprs])[-_][A-Za-z0-9_-]{8,}\b/gi
+const BEARER_TOKEN_PATTERN = /\bBearer\s+(?:"[^"\r\n]+"|'[^'\r\n]+'|[A-Za-z0-9._~+\/=-]{4,})/i
+const BEARER_TOKEN_GLOBAL = /\bBearer\s+(?:"[^"\r\n]+"|'[^'\r\n]+'|[A-Za-z0-9._~+\/=-]{4,})/gi
+const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/i
+const JWT_GLOBAL = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/gi
 /** Paired quotes around a path (ASCII or Chinese curly quotes), handled before unquoted paths. */
 const QUOTED_PATH_PATTERN =
   /(?:"((?:\/|~\/|[A-Za-z]:[\\/])[^"\r\n]*)"|'((?:\/|~\/|[A-Za-z]:[\\/])[^'\r\n]*)'|“((?:\/|~\/|[A-Za-z]:[\\/])[^”\r\n]*)”|‘((?:\/|~\/|[A-Za-z]:[\\/])[^’\r\n]*)’)/i
@@ -1152,6 +1175,8 @@ const QUOTED_PATH_GLOBAL =
 /** An unquoted path ending in a common extension immediately followed by Chinese instruction text. */
 const AMBIGUOUS_UNQUOTED_PATH_PATTERN =
   /(^|[\s"'`(\[=:,，;；、|（{：。？！【】「」]|(?:路径|文件|目录|文件夹|位置)(?:为|是|\s*[:：=\s]))((?:\/|~\/|[A-Za-z]:[\\/])(?:[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+\/)*[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]*\.[A-Za-z0-9]{1,10})[\u4e00-\u9fff]/
+const AMBIGUOUS_UNQUOTED_PATH_REDACT_GLOBAL =
+  /(^|[\s"'`(\[=:,，;；、|（{：。？！【】「」]|(?:路径|文件|目录|文件夹|位置)(?:为|是|\s*[:：=\s]))((?:\/|~\/|[A-Za-z]:[\\/])(?:[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+\/)*[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]*\.[A-Za-z0-9]{1,10})(?=[\u4e00-\u9fff])/gi
 
 /**
  * Absolute paths at an explicit boundary or after a Chinese path label. Segments accept full
@@ -1163,12 +1188,38 @@ const SENSITIVE_PATH_PATTERN =
 const SENSITIVE_PATH_GLOBAL =
   /(^|[\s"'`(\[=:,，;；、|（{：。？！【】「」]|(?:路径|文件|目录|文件夹|位置)(?:为|是|\s*[:：=]\s*))(\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+(?:\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+)+|~\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+(?:\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+)*|[A-Za-z]:[\\/][^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+(?:[\\/][^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+)*)/gi
 
+/** Shared credential pass used by both entry points; only the key-name set differs for path fields. */
+function applyCredentialRedactions(
+  text: string,
+  jsonKeyValue: RegExp,
+  keyValue: RegExp,
+): string {
+  let out = String(text ?? '')
+  if (!out) return out
+  out = out.replace(PRIVATE_KEY_BLOCK_GLOBAL, '[凭据已脱敏]')
+  out = out.replace(AUTHORIZATION_HEADER_GLOBAL, (_match, header: string) => `${header}: [已脱敏]`)
+  out = out.replace(AUTHORIZATION_ASSIGN_GLOBAL, (_match, label: string) => `${label}=[已脱敏]`)
+  out = out.replace(BEARER_TOKEN_GLOBAL, 'Bearer [已脱敏]')
+  out = out.replace(URL_CREDENTIAL_GLOBAL, (_match, prefix: string) => `${prefix}[已脱敏]`)
+  out = out.replace(jsonKeyValue, (_match, prefix: string, value: string) => {
+    const quote = value.startsWith('"') ? '"' : value.startsWith("'") ? "'" : ''
+    return `${prefix}${quote}[已脱敏]${quote}`
+  })
+  out = out.replace(keyValue, (_match, prefix: string, label: string) => `${prefix}${label}[已脱敏]`)
+  out = out.replace(CREDENTIAL_TOKEN_GLOBAL, '[凭据已脱敏]')
+  out = out.replace(JWT_GLOBAL, '[凭据已脱敏]')
+  return out
+}
+
 /** True when a string carries a credential field, token, or local path — never shown raw to a person. */
 export function containsSensitiveText(text: string): boolean {
   if (leaksInternalPathOrCommand(text)) return true
+  if (PRIVATE_KEY_BLOCK_PATTERN.test(text)) return true
   if (AUTHORIZATION_HEADER_PATTERN.test(text)) return true
+  if (AUTHORIZATION_ASSIGN_PATTERN.test(text)) return true
   if (SENSITIVE_JSON_KEY_VALUE_PATTERN.test(text)) return true
   if (SENSITIVE_KEY_VALUE_PATTERN.test(text)) return true
+  if (URL_CREDENTIAL_PATTERN.test(text)) return true
   if (CREDENTIAL_TOKEN_PATTERN.test(text)) return true
   if (BEARER_TOKEN_PATTERN.test(text)) return true
   if (JWT_PATTERN.test(text)) return true
@@ -1180,17 +1231,8 @@ export function containsSensitiveText(text: string): boolean {
  * prose readable. Use this for notification subjects, bodies and audit reasons.
  */
 export function redactSensitiveText(text: string): string {
-  let out = String(text ?? '')
+  let out = applyCredentialRedactions(text, SENSITIVE_JSON_KEY_VALUE_GLOBAL, SENSITIVE_KEY_VALUE_GLOBAL)
   if (!out) return out
-  out = out.replace(AUTHORIZATION_HEADER_GLOBAL, (_match, header: string) => `${header}: [已脱敏]`)
-  out = out.replace(BEARER_TOKEN_GLOBAL, 'Bearer [已脱敏]')
-  out = out.replace(SENSITIVE_JSON_KEY_VALUE_GLOBAL, (_match, prefix: string, value: string) => {
-    const quote = value.startsWith('"') ? '"' : value.startsWith("'") ? "'" : ''
-    return `${prefix}${quote}[已脱敏]${quote}`
-  })
-  out = out.replace(SENSITIVE_KEY_VALUE_GLOBAL, (_match, prefix: string, label: string) => `${prefix}${label}[已脱敏]`)
-  out = out.replace(CREDENTIAL_TOKEN_GLOBAL, '[凭据已脱敏]')
-  out = out.replace(JWT_GLOBAL, '[凭据已脱敏]')
   out = out.replace(
     QUOTED_PATH_GLOBAL,
     (
@@ -1207,8 +1249,20 @@ export function redactSensitiveText(text: string): string {
       return '‘[路径已脱敏]’'
     },
   )
+  out = out.replace(AMBIGUOUS_UNQUOTED_PATH_REDACT_GLOBAL, (_match, prefix: string) => `${prefix}[路径已脱敏]`)
   out = out.replace(SENSITIVE_PATH_GLOBAL, (_match, prefix: string) => `${prefix}[路径已脱敏]`)
+  out = out.replace(APPLICATIONS_PATH_GLOBAL, (_match, prefix: string) => `${prefix}[路径已脱敏]`)
+  out = out.replace(COMMAND_FAILED_GLOBAL, '[命令已脱敏]')
   return out
+}
+
+/**
+ * Redacts only credentials / secret key-values / tokens, leaving local repository paths untouched.
+ * Dispatch bodies legitimately name project paths such as `/workspace/...`; treating those as secrets
+ * would corrupt the task the downstream bot must execute.
+ */
+export function redactCredentialText(text: string): string {
+  return applyCredentialRedactions(text, CREDENTIAL_JSON_KEY_VALUE_GLOBAL, CREDENTIAL_KEY_VALUE_GLOBAL)
 }
 
 /** True when a string leaks an absolute path or a raw command line — never shown to a person. */
@@ -1220,6 +1274,21 @@ export function leaksInternalPathOrCommand(text: string): boolean {
   if (SENSITIVE_JSON_KEY_VALUE_PATTERN.test(text)) return true
   if (SENSITIVE_KEY_VALUE_PATTERN.test(text)) return true
   return false
+}
+
+/** True when a plugin handoff body already carries a no-reply hint (canonical or equivalent). */
+export function hasNoReplyHint(body: string): boolean {
+  const text = String(body ?? '')
+  if (text.includes(NO_REPLY_HINT)) return true
+  if (/请勿(?:对本来信)?调用\s*`?orca orchestration reply`?/i.test(text)) return true
+  if (/勿对\s*plugin:task-flow\s*回复/i.test(text)) return true
+  return false
+}
+
+/** Appends the canonical no-inbox no-reply hint exactly once to a plugin handoff body. */
+export function withNoReplyHint(body: string): string {
+  if (hasNoReplyHint(body)) return body
+  return body.length > 0 ? `${body}\n\n${NO_REPLY_HINT}` : NO_REPLY_HINT
 }
 
 /**
@@ -1358,6 +1427,34 @@ function workerOf(value: unknown): RawWorker | null {
   }
 }
 
+const PLACEHOLDER_CHAT_IDS = new Set([
+  'new',
+  'pending',
+  'unknown',
+  'none',
+  'null',
+  'undefined',
+  'auto',
+  'latest',
+  'current',
+  'default',
+  'placeholder',
+])
+
+/** Route placeholders such as `--chat new` are never real downstream chat ids. */
+export function isPlaceholderChatId(value: string | null | undefined): boolean {
+  let bare = String(value ?? '').trim().toLowerCase()
+  if (!bare) return true
+  // Fully unwrap every known session prefix first: `orca_session_id:chat:new` would otherwise pass
+  // the placeholder check after one peel and later normalize down to the literal `new`.
+  let previous = ''
+  while (bare !== previous) {
+    previous = bare
+    bare = bare.replace(/^(?:orca_session_id:|session:|chat:)/, '').trim()
+  }
+  return bare.length === 0 || PLACEHOLDER_CHAT_IDS.has(bare)
+}
+
 /**
  * The chat an `orca orchestration send --json` landed in. The field name has moved around, so every
  * spelling the CLI has used is read, including a nested `chat` record.
@@ -1367,12 +1464,12 @@ export function chatIdOf(value: unknown): string {
   const record = value as Record<string, unknown>
   for (const key of ['chatId', 'chat_id', 'targetChatId', 'chat']) {
     const raw = record[key]
-    if (typeof raw === 'string' && raw.trim().length > 0) return raw.trim()
+    if (typeof raw === 'string' && raw.trim().length > 0 && !isPlaceholderChatId(raw)) return raw.trim()
   }
   const chat = record.chat
   if (chat && typeof chat === 'object') {
     const id = (chat as Record<string, unknown>).id
-    if (typeof id === 'string' && id.trim().length > 0) return id.trim()
+    if (typeof id === 'string' && id.trim().length > 0 && !isPlaceholderChatId(id)) return id.trim()
   }
   return ''
 }
@@ -1514,30 +1611,92 @@ function isSeparatorRow(cells: string[]): boolean {
   return cells.length > 0 && cells.every((cell) => /^:?-{2,}:?$/.test(cell))
 }
 
+export type BindingTableParseResult = {
+  /** True only for a well-formed table (or a genuinely empty file), never for a half-parsed one. */
+  ok: boolean
+  rows: BindingRow[]
+  /** Why a checked read is untrusted; used only for logs, never shown to a person. */
+  reason?: string
+}
+
 /**
  * Reads an orchestrator bot's `session-bindings.md` style table. A file that is absent, unreadable
  * or shaped differently yields no rows: the board then relies on Orca's own data alone.
+ *
+ * `ok` deliberately separates "valid empty table" from "I skipped something non-empty": callers that
+ * make irreversible decisions (the unbind probe) must never treat a corrupted/truncated file as proof
+ * that a binding is gone.
  */
-export function parseBindingTable(markdown: string): BindingRow[] {
+export function parseBindingTableResult(markdown: string): BindingTableParseResult {
   const lines = markdown.split('\n')
   let header: (keyof BindingRow)[] | null = null
   const rows: BindingRow[] = []
+  let sawTableLine = false
+  let expectSeparator = false
+  let ok = true
+  let reason: string | undefined
+  const markUnknown = (why: string): void => {
+    ok = false
+    reason ??= why
+  }
   for (const line of lines) {
-    if (!line.trim().startsWith('|')) continue
-    const cells = cellsOf(line)
-    if (isSeparatorRow(cells)) continue
-    if (!header) {
-      const mapped = cells.map((cell) => BINDING_COLUMNS[cell.toLowerCase().replace(/\s+/g, '_')])
-      if (mapped.includes('sessionId')) header = mapped as (keyof BindingRow)[]
+    const trimmed = line.trim()
+    if (trimmed.length === 0) continue
+    if (!trimmed.startsWith('|')) {
+      markUnknown('非表格行')
       continue
     }
+    sawTableLine = true
+    const cells = cellsOf(line)
+    if (isSeparatorRow(cells)) {
+      if (!header) continue
+      if (expectSeparator) {
+        if (cells.length !== header.length) markUnknown('分隔行宽度与表头不一致')
+        expectSeparator = false
+      } else {
+        markUnknown('数据区出现额外分隔行')
+      }
+      continue
+    }
+    if (!header) {
+      const mapped = cells.map((cell) => BINDING_COLUMNS[cell.toLowerCase().replace(/\s+/g, '_')])
+      if (mapped.includes('sessionId')) {
+        const seenColumns = new Set<keyof BindingRow>()
+        let duplicateColumn = false
+        for (const column of mapped) {
+          if (!column) continue
+          if (seenColumns.has(column)) duplicateColumn = true
+          seenColumns.add(column)
+        }
+        if (duplicateColumn) markUnknown('表头存在重复或歧义列名')
+        header = mapped as (keyof BindingRow)[]
+        expectSeparator = true
+      } else {
+        markUnknown('表头缺少 session_id')
+      }
+      continue
+    }
+    if (expectSeparator) {
+      markUnknown('表头后缺少分隔行')
+      expectSeparator = false
+    }
+    const mappedRow = cells.map((cell) => BINDING_COLUMNS[cell.toLowerCase().replace(/\s+/g, '_')])
+    if (mappedRow.includes('sessionId') && mappedRow.filter(Boolean).length >= 2) {
+      markUnknown('数据区出现第二个表头')
+    }
+    if (cells.length !== header.length) markUnknown('行宽与表头不一致')
     const row: Partial<Record<keyof BindingRow, string>> = {}
     cells.forEach((cell, index) => {
       const column = header?.[index]
       if (column && cell.length > 0 && cell !== '-') row[column] = cell
     })
     const sessionId = row.sessionId
-    if (!sessionId) continue
+    if (!sessionId) {
+      // A table row with no session id is skipped by the tolerant path; a checked path must not
+      // mistake that for an empty file.
+      markUnknown('绑定行缺少 session_id')
+      continue
+    }
     const focus = parseFocus(row.isActiveFocus)
     const status = normalizeBindingStatus(row.status)
     rows.push({
@@ -1554,8 +1713,16 @@ export function parseBindingTable(markdown: string): BindingRow[] {
       ...(focus !== undefined ? { isActiveFocus: focus } : {}),
     })
   }
-  return rows
+  if (expectSeparator) markUnknown('表头后缺少分隔行')
+  if (!header && sawTableLine) markUnknown('缺少表头')
+  return { ok, rows, ...(reason ? { reason } : {}) }
 }
+
+export function parseBindingTable(markdown: string): BindingRow[] {
+  return parseBindingTableResult(markdown).rows
+}
+
+type BindingsReadResult = { ok: boolean; rows: BindingRow[] }
 
 export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
   const execFile = options.execFile ?? createExecFile(options.platform, options.env)
@@ -1581,7 +1748,39 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
    * Parsed `session-bindings.md` keyed by path + mtime + size: the 15s poll reads this file every
    * round, and an unchanged file never needs to be re-read or re-parsed.
    */
-  let bindingsCache: { path: string; mtimeMs: number; size: number; rows: BindingRow[] } | null = null
+  let bindingsCache: { path: string; mtimeMs: number; size: number; rows: BindingRow[]; ok: boolean } | null = null
+  const readBindingsResult = async (path: string): Promise<BindingsReadResult> => {
+    try {
+      // A `stat` first keeps a huge or special file from being read at all, and lets an unchanged
+      // file reuse the parsed rows without touching disk.
+      const info = await stat(path)
+      if (!info.isFile() || info.size > MAX_BINDING_FILE_BYTES) {
+        bindingsCache = null
+        return { ok: false, rows: [] }
+      }
+      if (
+        bindingsCache &&
+        bindingsCache.path === path &&
+        bindingsCache.mtimeMs === info.mtimeMs &&
+        bindingsCache.size === info.size
+      ) {
+        // Hand out shallow copies, so a caller mutating a row never poisons the cache. `ok` keeps the
+        // checked caller's "valid empty" vs "parse unknown" distinction across cache hits.
+        return { ok: bindingsCache.ok, rows: bindingsCache.rows.map((row) => ({ ...row })) }
+      }
+      const text = await readFile(path, 'utf8')
+      if (Buffer.byteLength(text, 'utf8') > MAX_BINDING_FILE_BYTES) {
+        bindingsCache = null
+        return { ok: false, rows: [] }
+      }
+      const parsed = parseBindingTableResult(text)
+      bindingsCache = { path, mtimeMs: info.mtimeMs, size: info.size, rows: parsed.rows, ok: parsed.ok }
+      return { ok: parsed.ok, rows: parsed.rows.map((row) => ({ ...row })) }
+    } catch {
+      bindingsCache = null
+      return { ok: false, rows: [] }
+    }
+  }
   /** The last outcome of each read-only probe (see `OrcaCli.probeFailures`). */
   const probeFailed = { workerList: false, inbox: false, worktreePs: false }
   /** Cached after the first「unknown command」answer: an older Orca has no `bot chats close`. */
@@ -2057,7 +2256,7 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
         return { ok: false, requestId: null, state: null, interpretation: null, error: '缺少请求 id' }
       }
       const result = await run(
-        ['orchestration', 'request-show', '--request', request, '--json'],
+        ['orchestration', 'request-show', '--request', request, '--json', '--full'],
         timeoutMs,
         'background',
       )
@@ -2075,11 +2274,30 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
           error: 'orca orchestration request-show 没有返回可解析的 JSON',
         }
       }
+      const state = stringOf(payload.state)
+      const receiptRequestId = stringOf(payload.requestId)
+      // Only a completed receipt for this exact request may name the created chat. A pending receipt
+      // proves the mutation is still in flight; the request params object is input, never a target.
+      const chatIdFrom = (value: unknown): string => {
+        const direct = chatIdOf(value)
+        if (direct) return direct
+        if (!value || typeof value !== 'object') return ''
+        const record = value as Record<string, unknown>
+        return chatIdOf(record.result) || chatIdOf(record.data) || chatIdOf(record.response)
+      }
+      const rawChatId =
+        state?.toLowerCase() === 'completed' && receiptRequestId === request
+          ? chatIdFrom(payload) ||
+            chatIdFrom(payload.receipt) ||
+            chatIdFrom(payload.result) ||
+            chatIdFrom(payload.response)
+          : ''
       return {
         ok: true,
-        requestId: stringOf(payload.requestId) ?? request,
-        state: stringOf(payload.state),
+        requestId: receiptRequestId ?? request,
+        state,
         interpretation: stringOf(payload.interpretation),
+        ...(rawChatId ? { chatId: rawChatId } : {}),
       }
     },
     async agentList(agentOptions) {
@@ -2404,35 +2622,11 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       return limiter.run('background', () => probeGit(execFile, path, Math.min(timeoutMs, GIT_TIMEOUT_MS)))
     },
     async readBindings(path) {
-      try {
-        // A `stat` first keeps a huge or special file from being read at all, and lets an unchanged
-        // file reuse the parsed rows without touching disk.
-        const info = await stat(path)
-        if (!info.isFile() || info.size > MAX_BINDING_FILE_BYTES) {
-          bindingsCache = null
-          return []
-        }
-        if (
-          bindingsCache &&
-          bindingsCache.path === path &&
-          bindingsCache.mtimeMs === info.mtimeMs &&
-          bindingsCache.size === info.size
-        ) {
-          // Hand out shallow copies, so a caller mutating a row never poisons the cache.
-          return bindingsCache.rows.map((row) => ({ ...row }))
-        }
-        const text = await readFile(path, 'utf8')
-        if (Buffer.byteLength(text, 'utf8') > MAX_BINDING_FILE_BYTES) {
-          bindingsCache = null
-          return []
-        }
-        const rows = parseBindingTable(text)
-        bindingsCache = { path, mtimeMs: info.mtimeMs, size: info.size, rows }
-        return rows.map((row) => ({ ...row }))
-      } catch {
-        bindingsCache = null
-        return []
-      }
+      const result = await readBindingsResult(path)
+      return result.rows
+    },
+    async readBindingsChecked(path) {
+      return await readBindingsResult(path)
     },
     async stopWorker(dispatchId, mutationOptions) {
       assertWorkerPayloadSupported('worker-stop', mutationOptions)
@@ -2499,7 +2693,11 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       const dir = await mkdtemp(join(options.tmpDir ?? tmpdir(), 'task-flow-body-'))
       const bodyPath = join(dir, 'body.md')
       try {
-        await writeFile(bodyPath, input.body, { encoding: 'utf8', mode: 0o600 })
+        // `sendHandoff` is the plugin identity (`plugin:task-flow`, no inbox): every handoff it sends
+        // must tell the recipient not to `orca orchestration reply`, appended centrally and idempotently.
+        const body =
+          (input.type ?? 'handoff') === 'handoff' ? withNoReplyHint(input.body) : input.body
+        await writeFile(bodyPath, body, { encoding: 'utf8', mode: 0o600 })
         const args = [
           'orchestration',
           'send',

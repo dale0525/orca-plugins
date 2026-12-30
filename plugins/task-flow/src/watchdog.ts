@@ -5,7 +5,6 @@
 // effects live in the runtime, which executes the actions this module plans.
 import {
   CLOSED_ITEM_STATUSES,
-  NO_REPLY_HINT,
   WATCHDOG_ESCALATE_MARKER,
   WATCHDOG_MARKER,
   isConfirmedNonGit,
@@ -291,6 +290,8 @@ export type WatchdogAlertState = {
   realFailures?: number
   /** Structured permanent target-unreachable failures, counted separately from the 2-strike breaker. */
   unreachableFailures?: number
+  /** Set once a `reply_arrived_unrelayed` handoff was delivered: the same unread mail never re-wakes. */
+  relayDeliveredAt?: number
   /** Consecutive same-reason hard refusals of `auto_close_chat` (looking / temporary busy never count). */
   hardRefusalCount?: number
   /** The refusal signature the current `hardRefusalCount` streak belongs to. */
@@ -440,7 +441,7 @@ export type WatchdogAction =
     }
   /** Silently release a binding that still points at a closed chat (plugin-owned storage, no mail). */
   | { kind: 'release_binding'; alertId: string; targetChatId: string; sessionId: string; targetBot: string }
-  /** Silently relay an arrived-but-unrelayed downstream reply to the orchestrator as a quiet note. */
+  /** Relay an arrived-but-unrelayed downstream reply to the orchestrator as a formal handoff. */
   | {
       kind: 'relay_reply'
       alertId: string
@@ -2782,10 +2783,7 @@ export function buildDelegationToOrchestrator(
 ): { subject: string; body: string } {
   const mode = options.mode ?? 'manual'
   const draft = delegationDraft(alert, mode)
-  // The board sends as `plugin:task-flow`, which has no inbox. Orca still auto-attaches a
-  // `[Reply: orca orchestration reply --id …]` hint to such mail, and a bot that follows it only
-  // produces an "unreachable sender" error the owner then sees — so every delegation says not to.
-  return { subject: draft.subject, body: `${draft.body}\n\n${NO_REPLY_HINT}` }
+  return { subject: draft.subject, body: draft.body }
 }
 
 /** The pure orchestration-layer boundary shared by every delegation branch. */
@@ -2851,6 +2849,11 @@ function stateEntry(alert: WatchdogAlert, previous: WatchdogAlertState | undefin
   // across a shape change so `applyWatchdogState` can compare it against the new state signature.
   if (previous?.permanentlyIgnoredSignature !== undefined) {
     next.permanentlyIgnoredSignature = previous.permanentlyIgnoredSignature
+  }
+  // The alert id already pins the exact unread message; a change in unrelated root state must not
+  // forget that this same message was delivered and re-wake it again.
+  if (previous?.relayDeliveredAt !== undefined) {
+    next.relayDeliveredAt = previous.relayDeliveredAt
   }
   return next
 }
@@ -3066,9 +3069,6 @@ function watchdogHandoff(alert: WatchdogAlert, orchestrator: { botName: string; 
       '',
       '自治处置成功请静默闭环，无需打扰 owner；仅遇风险或无法处置时才升级。',
       `（第 ${attempt}/${alert.maxAttempts} 次自动催办；同一告警 15 分钟内不重复发送。）`,
-      '',
-      // The sender is `plugin:task-flow`, which has no inbox: replying only yields an error the owner sees.
-      NO_REPLY_HINT,
     ].join('\n'),
     type: 'handoff',
   }
@@ -3097,9 +3097,6 @@ function escalationHandoff(alert: WatchdogAlert, orchestrator: { botName: string
       '',
       reason,
       '请人工核实并给出结论；插件已同时提醒 owner。',
-      '',
-      // The escalation is sent as `plugin:task-flow`, which has no inbox of its own.
-      NO_REPLY_HINT,
     ].join('\n'),
     type: 'handoff',
   }
@@ -3234,6 +3231,15 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
         alerts.push(next)
         continue
       }
+      if (alert.subKind === 'reply_arrived_unrelayed' && entry.relayDeliveredAt !== undefined) {
+        // The mail is still unread, but this exact message was already relayed successfully. Re-waking
+        // every cooldown forever would spam the orchestrator; the alert stays settled and hidden.
+        next.status = 'auto_dispatched'
+        next.autoHandled = true
+        next.lastActionAt = entry.relayDeliveredAt
+        alerts.push(next)
+        continue
+      }
       const lookingHint = entry.softHint === 'looking'
       const cooling =
         entry.lastDispatchedAt !== undefined && input.now - entry.lastDispatchedAt < WATCHDOG_COOLDOWN_MS
@@ -3360,7 +3366,7 @@ export function planWatchdogActions(input: WatchdogPlanInput): WatchdogPlan {
           bot: orchestrator.botName,
           chat,
           subject: `回信待转达：${alert.title}`,
-          body: `${alert.detail}\n\n补传步骤：把下游会话 ${alert.sourceChatId ?? alert.targetChatId ?? ''} 的回信补传给 owner，转达后静默结束本轮。\n\n${NO_REPLY_HINT}`,
+          body: `${alert.detail}\n\n补传步骤：把下游会话 ${alert.sourceChatId ?? alert.targetChatId ?? ''} 的回信补传给 owner，转达后静默结束本轮。`,
         })
         alerts.push(next)
         continue
