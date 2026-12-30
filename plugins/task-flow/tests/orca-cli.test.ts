@@ -3687,6 +3687,24 @@ test('R2 P1-3/P1-4: ordinary read keeps rows from a Markdown-titled table while 
   }
 })
 
+test('R3 P1-2: checked binding parse rejects EOF-truncated header and a second misaligned table', () => {
+  const headerOnly = parseBindingTableResult('| session_id | status |')
+  assert.equal(headerOnly.ok, false, 'EOF while still expecting the separator is untrusted')
+  assert.equal(headerOnly.rows.length, 0)
+  const secondTable = parseBindingTableResult(
+    [
+      '| session_id | status |',
+      '| --- | --- |',
+      '| chat-a | active |',
+      '| status | session_id |',
+      '| --- | --- |',
+      '| active | chat-root |',
+    ].join('\n'),
+  )
+  assert.equal(secondTable.ok, false, 'a second table/header in the data region is untrusted')
+  assert.equal(parseBindingTable('| session_id | status |').length, 0, 'ordinary read stays tolerant')
+})
+
 test('R2 P1-4: checked binding parse rejects truncated rows, wrong-width rows, duplicate columns and missing separator', () => {
   const truncated = parseBindingTableResult(
     '| session_id | status |\n| --- | --- |\n| chat-ro',
@@ -3710,6 +3728,7 @@ test('R2 P1-4: checked binding parse rejects truncated rows, wrong-width rows, d
 test('R2 P1-2: chatIdOf rejects routing placeholders and request-show full receipt can expose a real chat id', async () => {
   assert.equal(chatIdOf({ chat: 'new' }), '')
   assert.equal(chatIdOf({ chatId: 'orca_session_id:new' }), '')
+  assert.equal(chatIdOf({ chatId: 'orca_session_id:chat:new' }), '')
   assert.equal(chatIdOf({ chatId: 'chat-real' }), 'chat-real')
   const { execFile, calls } = fakeExec((_file, args) => {
     if (args[0] === 'orchestration' && args[1] === 'request-show') {
@@ -3726,4 +3745,39 @@ test('R2 P1-2: chatIdOf rejects routing placeholders and request-show full recei
   const shown = await cli.orchestrationRequestShow('req-1')
   assert.equal(shown.chatId, 'chat-real')
   assert.ok(calls[0]?.args.includes('--full'))
+})
+
+
+test('R3 P1-1: request-show exposes a chat id only for the exact completed request', async () => {
+  const reply = (payload: Record<string, unknown>) =>
+    fakeExec((_file, args) => {
+      if (args[0] === 'orchestration' && args[1] === 'request-show') {
+        return ok(JSON.stringify({ ok: true, result: payload }))
+      }
+      return fail('unexpected')
+    })
+  const completed = reply({
+    requestId: 'req-123',
+    state: 'completed',
+    interpretation: 'done',
+    receipt: { chatId: 'chat-real' },
+  })
+  const shownCompleted = await createOrcaCli({ execFile: completed.execFile }).orchestrationRequestShow('req-123')
+  assert.equal(shownCompleted.chatId, 'chat-real')
+  const pending = reply({
+    requestId: 'req-123',
+    state: 'pending',
+    interpretation: 'working',
+    receipt: { chatId: 'chat-pending' },
+  })
+  const shownPending = await createOrcaCli({ execFile: pending.execFile }).orchestrationRequestShow('req-123')
+  assert.equal(shownPending.chatId, undefined, 'a pending receipt never names a real chat')
+  const wrongId = reply({
+    requestId: 'req-other',
+    state: 'completed',
+    interpretation: 'done',
+    receipt: { chatId: 'chat-other' },
+  })
+  const shownWrong = await createOrcaCli({ execFile: wrongId.execFile }).orchestrationRequestShow('req-123')
+  assert.equal(shownWrong.chatId, undefined, 'a different request id is not this receipt')
 })

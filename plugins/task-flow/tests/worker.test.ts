@@ -12745,6 +12745,42 @@ test('R1 P1-6: a historical 512-char truncated dispatchKey never dedups a change
 })
 
 
+test('R3 P1-1: requestId lookup ignores fuzzy inbox payloads/run ids and only accepts completed exact receipts', async () => {
+  const fuzzyInbox = {
+    async orchestrationInbox() {
+      return [
+        {
+          id: 'msg-unrelated',
+          to_handle: 'orca_session_id:chat-other',
+          run_id: 'req-123',
+          payload: { note: 'see req-1234' },
+        },
+      ]
+    },
+    async orchestrationRequestShow(requestId: string) {
+      return { ok: true, requestId, state: 'completed', interpretation: '', chatId: 'chat-real' }
+    },
+  } as unknown as OrcaCli
+  assert.equal(
+    await resolveNewChatId(fuzzyInbox, { ok: true, message: '', requestId: 'req-123' } as never),
+    'chat-real',
+    'unrelated payload text and run_id never override the exact completed receipt',
+  )
+  const pendingShow = {
+    async orchestrationInbox() {
+      return []
+    },
+    async orchestrationRequestShow(requestId: string) {
+      return { ok: true, requestId, state: 'pending', interpretation: '', chatId: 'chat-pending' }
+    },
+  } as unknown as OrcaCli
+  assert.equal(
+    await resolveNewChatId(pendingShow, { ok: true, message: '', requestId: 'req-123' } as never),
+    '',
+    'a pending receipt with a chatId is not accepted',
+  )
+})
+
 test('R2 P1-2: resolveNewChatId rejects placeholders and resolves from requestId request-show chatId', async () => {
   const inboxCli = {
     async orchestrationInbox() {
@@ -12752,6 +12788,7 @@ test('R2 P1-2: resolveNewChatId rejects placeholders and resolves from requestId
     },
   } as unknown as OrcaCli
   assert.equal(await resolveNewChatId(inboxCli, { ok: true, message: 'new' }), '')
+  assert.equal(await resolveNewChatId(inboxCli, { ok: true, message: 'orca_session_id:chat:new' }), '')
   assert.equal(
     await resolveNewChatId(inboxCli, { ok: true, message: 'orca_session_id:new', messageId: 'msg-inbox' }),
     '',

@@ -780,25 +780,12 @@ export async function resolveNewChatId(cli: OrcaCli, sent: HandoffResult): Promi
   if (printed) return printed
   const messageId = String(sent.messageId ?? '').trim()
   const requestId = String((sent as HandoffResult & { requestId?: string }).requestId ?? '').trim()
-  if ((messageId || requestId) && typeof cli.orchestrationInbox === 'function') {
+  if (messageId && typeof cli.orchestrationInbox === 'function') {
     try {
       const inbox = await cli.orchestrationInbox(60)
-      const byMessage = messageId ? inbox.find((message) => message.id === messageId) : undefined
+      const byMessage = inbox.find((message) => message.id === messageId)
       const fromMessage = realChatIdOf(byMessage?.to_handle)
       if (fromMessage) return fromMessage
-      if (requestId) {
-        const byRequest = inbox.find((message) => {
-          if (message.id === requestId || message.run_id === requestId) return true
-          if (message.payload === undefined) return false
-          try {
-            return JSON.stringify(message.payload).includes(requestId)
-          } catch {
-            return false
-          }
-        })
-        const fromRequest = realChatIdOf(byRequest?.to_handle)
-        if (fromRequest) return fromRequest
-      }
     } catch {
       // fall through to request-show; unresolved stays pending/manual per caller
     }
@@ -806,16 +793,24 @@ export async function resolveNewChatId(cli: OrcaCli, sent: HandoffResult): Promi
   if (requestId && typeof cli.orchestrationRequestShow === 'function') {
     try {
       const shown = await cli.orchestrationRequestShow(requestId)
-      if (shown.ok) {
-        const shownRecord = shown as unknown as Record<string, unknown>
+      const shownRecord = shown as unknown as Record<string, unknown>
+      const shownRequestId = String(shown.requestId ?? '').trim()
+      // Only the exact request whose receipt is explicitly completed can name a real chat. Pending
+      // or absent receipts, unrelated inbox text, run ids and request params are never evidence.
+      if (shown.ok && shownRequestId === requestId && (shown.state ?? '').toLowerCase() === 'completed') {
+        const chatIdFrom = (value: unknown): string => {
+          const direct = chatIdOf(value)
+          if (direct) return direct
+          if (!value || typeof value !== 'object') return ''
+          const record = value as Record<string, unknown>
+          return chatIdOf(record.result) || chatIdOf(record.data) || chatIdOf(record.response)
+        }
         const fromShow =
-          realChatIdOf(shown.chatId ?? '') ||
-          realChatIdOf(chatIdOf(shownRecord)) ||
-          realChatIdOf(chatIdOf(shownRecord.result)) ||
-          realChatIdOf(chatIdOf(shownRecord.request)) ||
-          realChatIdOf(chatIdOf(shownRecord.receipt)) ||
-          realChatIdOf(chatIdOf(shownRecord.response))
-        if (fromShow) return fromShow
+          chatIdFrom(shownRecord) ||
+          chatIdFrom(shownRecord.receipt) ||
+          chatIdFrom(shownRecord.result) ||
+          chatIdFrom(shownRecord.response)
+        if (fromShow) return realChatIdOf(fromShow)
       }
     } catch {
       // unresolved
@@ -10613,8 +10608,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           { operation: 'dispatch', fingerprint: dispatchFingerprint, deferClear: true },
         )
         if (!sent.ok) return { ok: false, error: sent.message }
-        let chatId = resolvedChat === 'new' ? await resolveNewChatId(client, sent) : resolvedChat
-        if (!chatId && resolvedChat === 'new') chatId = normalizeSessionId(sent.message) ?? ''
+        const chatId = resolvedChat === 'new' ? await resolveNewChatId(client, sent) : resolvedChat
         const messageId = sent.messageId ?? null
         if (!chatId) {
           if (sent.pendingKey) await clearPendingMutationRequestByKey(sent.pendingKey)

@@ -1443,9 +1443,15 @@ const PLACEHOLDER_CHAT_IDS = new Set([
 
 /** Route placeholders such as `--chat new` are never real downstream chat ids. */
 export function isPlaceholderChatId(value: string | null | undefined): boolean {
-  const text = String(value ?? '').trim().toLowerCase()
-  if (!text) return true
-  const bare = text.replace(/^(?:orca_session_id:|session:|chat:)/, '').trim()
+  let bare = String(value ?? '').trim().toLowerCase()
+  if (!bare) return true
+  // Fully unwrap every known session prefix first: `orca_session_id:chat:new` would otherwise pass
+  // the placeholder check after one peel and later normalize down to the literal `new`.
+  let previous = ''
+  while (bare !== previous) {
+    previous = bare
+    bare = bare.replace(/^(?:orca_session_id:|session:|chat:)/, '').trim()
+  }
   return bare.length === 0 || PLACEHOLDER_CHAT_IDS.has(bare)
 }
 
@@ -1643,8 +1649,13 @@ export function parseBindingTableResult(markdown: string): BindingTableParseResu
     sawTableLine = true
     const cells = cellsOf(line)
     if (isSeparatorRow(cells)) {
-      if (header && cells.length !== header.length) markUnknown('分隔行宽度与表头不一致')
-      expectSeparator = false
+      if (!header) continue
+      if (expectSeparator) {
+        if (cells.length !== header.length) markUnknown('分隔行宽度与表头不一致')
+        expectSeparator = false
+      } else {
+        markUnknown('数据区出现额外分隔行')
+      }
       continue
     }
     if (!header) {
@@ -1668,6 +1679,10 @@ export function parseBindingTableResult(markdown: string): BindingTableParseResu
     if (expectSeparator) {
       markUnknown('表头后缺少分隔行')
       expectSeparator = false
+    }
+    const mappedRow = cells.map((cell) => BINDING_COLUMNS[cell.toLowerCase().replace(/\s+/g, '_')])
+    if (mappedRow.includes('sessionId') && mappedRow.filter(Boolean).length >= 2) {
+      markUnknown('数据区出现第二个表头')
     }
     if (cells.length !== header.length) markUnknown('行宽与表头不一致')
     const row: Partial<Record<keyof BindingRow, string>> = {}
@@ -1698,6 +1713,7 @@ export function parseBindingTableResult(markdown: string): BindingTableParseResu
       ...(focus !== undefined ? { isActiveFocus: focus } : {}),
     })
   }
+  if (expectSeparator) markUnknown('表头后缺少分隔行')
   if (!header && sawTableLine) markUnknown('缺少表头')
   return { ok, rows, ...(reason ? { reason } : {}) }
 }
@@ -2258,16 +2274,28 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
           error: 'orca orchestration request-show 没有返回可解析的 JSON',
         }
       }
+      const state = stringOf(payload.state)
+      const receiptRequestId = stringOf(payload.requestId)
+      // Only a completed receipt for this exact request may name the created chat. A pending receipt
+      // proves the mutation is still in flight; the request params object is input, never a target.
+      const chatIdFrom = (value: unknown): string => {
+        const direct = chatIdOf(value)
+        if (direct) return direct
+        if (!value || typeof value !== 'object') return ''
+        const record = value as Record<string, unknown>
+        return chatIdOf(record.result) || chatIdOf(record.data) || chatIdOf(record.response)
+      }
       const rawChatId =
-        chatIdOf(payload) ||
-        chatIdOf(payload.result) ||
-        chatIdOf(payload.request) ||
-        chatIdOf(payload.receipt) ||
-        chatIdOf(payload.response)
+        state?.toLowerCase() === 'completed' && receiptRequestId === request
+          ? chatIdFrom(payload) ||
+            chatIdFrom(payload.receipt) ||
+            chatIdFrom(payload.result) ||
+            chatIdFrom(payload.response)
+          : ''
       return {
         ok: true,
-        requestId: stringOf(payload.requestId) ?? request,
-        state: stringOf(payload.state),
+        requestId: receiptRequestId ?? request,
+        state,
         interpretation: stringOf(payload.interpretation),
         ...(rawChatId ? { chatId: rawChatId } : {}),
       }
