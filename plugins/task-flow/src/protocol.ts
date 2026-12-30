@@ -1225,7 +1225,16 @@ export type RawWorkerShow = {
     agentTerminalHandle?: string | null
     effects?: { kind?: string; sessionId?: string | null; id?: string | null }[] | null
     /** The worker's own launch parameters, including the repo it was created against. */
-    startOptions?: { repo?: string | null; resolvedWorktreeId?: string | null } | null
+    startOptions?: {
+      repo?: string | null
+      resolvedWorktreeId?: string | null
+      /** Orca 1.4.326+ carries the resolved agent/model/effort here. */
+      launch?: {
+        effective?: { agent?: string | null; model?: string | null; effort?: string | null } | null
+      } | null
+      /** Orca's admitted runtime summary, another real carrier of the model/effort. */
+      runtime?: { source?: string | null; model?: string | null; effort?: string | null } | null
+    } | null
   }
   /**
    * Orca's read-only projection. A succeeded worker whose terminal a follow-up dispatch took over
@@ -1234,6 +1243,8 @@ export type RawWorkerShow = {
    * dispatch that left `worker-list` still runs in.
    */
   projection?: {
+    /** The provider/model Orca projects for the dispatch; null for terminal-reusing dispatches. */
+    provider?: { id?: string | null; model?: string | null } | null
     workspace?: { id?: string | null } | null
     liveness?: { verdict?: string | null; reason?: string | null; observedAt?: string | number | null } | null
     resource?: { state?: string | null; terminalState?: string | null } | null
@@ -1243,7 +1254,7 @@ export type RawWorkerShow = {
   } | null
   /** The terminal resource, whose `worktreeId` names the worktree the worker runs in. */
   terminalResource?: { worktreeId?: string | null } | null
-  /** The launch block carries the resolved agent and model the worker runs with. */
+  /** Legacy pre-1.4.326 shape: the launch block carried the resolved agent and model. */
   launch?: {
     effective?: { agent?: string | null; model?: string | null }
   } | null
@@ -1256,6 +1267,25 @@ export type RawWorkerShow = {
     addressable?: boolean | null
     agentWait?: unknown
   } | null
+}
+
+/**
+ * Resolve the model a `worker-show --full` detail reports. Orca 1.4.326 nests it at
+ * `worker.startOptions.launch.effective.model`; older CLIs used the top-level
+ * `launch.effective.model`, and terminal-reusing dispatches may only carry
+ * `worker.startOptions.runtime.model` or `projection.provider.model`.
+ */
+export function workerModelOf(detail: RawWorkerShow | null | undefined): string | null {
+  const candidates = [
+    detail?.worker?.startOptions?.launch?.effective?.model,
+    detail?.worker?.startOptions?.runtime?.model,
+    detail?.projection?.provider?.model,
+    detail?.launch?.effective?.model,
+  ]
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) return candidate.trim()
+  }
+  return null
 }
 
 export type RawAgent = {
@@ -1953,7 +1983,7 @@ export const OWNER_ANSWER_MARKER = '[task-flow:owner-answer]'
 /** The idempotency marker of the protocol block appended to owner-answer messages. */
 export const OWNER_ANSWER_PROTOCOL_MARKER = '[task-flow:owner-answer-protocol:v1]'
 /** The plugin release version used for static asset version substitution. */
-export const TASK_FLOW_VERSION = '0.17.0'
+export const TASK_FLOW_VERSION = '0.17.1'
 
 export const PROTOCOL_MARKER = '[task-flow-protocol:v1]'
 export const CLEANUP_MARKER = '[task-flow:cleanup]'
@@ -2409,6 +2439,9 @@ export const WORKER_ROUTE_RESOLVED_FROM_LOCAL_AGENT = '__local_default_agent__'
  * `taskflow_resolve_worker_route(profile)` 的返回：扁平 `cliArgs`（白名单，防 shell 注入），
  * 只读、不触发任何派发动作。
  */
+export const WORKER_ROUTE_CLI_ARGS_USAGE_NOTE =
+  'cliArgs 仅用于新建 Worker，不可与 --terminal 复用参数同传（--agent/--model/--effort 与 --terminal 互斥）。'
+
 export type WorkerRouteResolveResult = {
   ok: boolean
   /** 调用方请求的 profile 名（原样回显）。 */
@@ -2420,11 +2453,21 @@ export type WorkerRouteResolveResult = {
   effort?: string
   /** 固定白名单扁平数组，例如 `['--agent=example','--model=provider/model','--effort=high']`。 */
   cliArgs: string[]
+  /**
+   * 仅在确认当前文件时给出：成功读取到文件内容时为该内容的 SHA-256；仅确认文件不存在时为 `absent`。
+   * 未读取文件（非法入参早退）或读取异常无法确认当前文件时省略；调用方仅在存在且匹配时才可复用缓存，
+   * 缺省时不得视为已确认缺失或缓存命中。
+   */
+  revision?: WorkerRoutesRevision
+  /** 使用提醒：cliArgs 仅用于新建 Worker，不可与 --terminal 复用参数同传。 */
+  usageNote?: string
   warnings: WorkerRouteWarning[]
 }
 
 /** 一只只读 MCP 工具的输入；`worktree` 为可选工作区选择器（如 current / path:...）。 */
 export type WorkerRouteResolveInput = { profile: string; worktree?: string }
+/** `taskflow_list_worker_routes` 的可选工作区作用域输入。 */
+export type WorkerRouteListInput = { worktree?: string }
 
 /** 由已解析路由生成扁平 `cliArgs`：`effort` 仅在 `model` 存在时出现；每项都是不可再拆的单一 token。 */
 export function buildWorkerRouteCliArgs(route: { agent: string; model?: string; effort?: string }): string[] {
@@ -2557,14 +2600,14 @@ export const WORKER_ROUTE_WORKTREE_MAX_LENGTH = 512
 export type WorkerRouteWorktreeProblem = 'not_string' | 'empty' | 'edge_whitespace' | 'too_long' | 'control_char' | 'option_disguise'
 
 /**
- * worktree 作用域参数校验：只允许非空字符串、无首尾空白、无控制字符、不以 - 开头、长度受限。
- * 合法值原样交给 CLI；返回 null 表示合法。
+ * worktree 作用域参数校验：只允许非空字符串、无首尾空白、无控制字符、不以 - 开头、长度受限（按
+ * Unicode 码点计数）。合法值原样交给 CLI；返回 null 表示合法。
  */
 export function validateWorkerRouteWorktree(value: unknown): WorkerRouteWorktreeProblem | null {
   if (typeof value !== 'string') return 'not_string'
   if (value.length === 0 || value.trim().length === 0) return 'empty'
   if (value !== value.trim()) return 'edge_whitespace'
-  if (value.length > WORKER_ROUTE_WORKTREE_MAX_LENGTH) return 'too_long'
+  if (Array.from(value).length > WORKER_ROUTE_WORKTREE_MAX_LENGTH) return 'too_long'
   if (/[\u0000-\u001f\u007f-\u009f]/.test(value)) return 'control_char'
   if (value.startsWith('-')) return 'option_disguise'
   return null

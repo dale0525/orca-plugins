@@ -65,6 +65,7 @@ function fakeService(overrides: Partial<WorkerRoutesServiceLike> = {}): WorkerRo
         model: 'provider/model',
         effort: 'high',
         cliArgs: ['--agent=example', '--model=provider/model', '--effort=high'],
+        revision: 'abc',
         warnings: [],
       }
     },

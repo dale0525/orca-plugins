@@ -87,6 +87,7 @@ import {
   WORKER_ROUTES_FILE_NAME,
   WORKER_ROUTES_REVISION_ABSENT,
   applyReportToBinding,
+  workerModelOf,
   snapshotSignature,
   type ReportKind,
   type WorkerApprovalResponse,
@@ -225,6 +226,7 @@ import type {
   WatchdogView,
   WorkerTranscriptResponse,
   WorkerRouteHealth,
+  WorkerRouteListInput,
   WorkerRouteListResult,
   WorkerRouteResolveInput,
   WorkerRouteResolveResult,
@@ -11136,9 +11138,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         return { ok: false, error: 'Worker 路由查询失败' }
       }
     },
-    async listWorkerRoutes(): Promise<ToolResult> {
+    async listWorkerRoutes(input: WorkerRouteListInput): Promise<ToolResult> {
       try {
-        return (await workerRoutesGateway.listWorkerRoutes()) as unknown as ToolResult
+        return (await workerRoutesGateway.listWorkerRoutes(
+          typeof input?.worktree === 'string' ? { worktree: input.worktree } : undefined,
+        )) as unknown as ToolResult
       } catch {
         return { ok: false, error: 'Worker 路由查询失败' }
       }
@@ -14166,6 +14170,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         truncated = true
       }
       if (sanitizedTitle?.truncated) truncated = true
+      const model = workerModelOf(detail)
       return {
         dispatchId: id,
         ...(title.length > 0 ? { title } : {}),
@@ -14176,7 +14181,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           active: state === 'working' || state === 'waiting',
           ...(rawWorker?.startedAt ? { elapsedMs: Math.max(0, now() - rawWorker.startedAt) } : {}),
           ...(rawWorker?.agent ? { agent: rawWorker.agent } : {}),
-          ...(detail?.launch?.effective?.model ? { model: detail.launch.effective.model } : {}),
+          ...(model ? { model } : {}),
         },
         entries: limitedEntries,
         truncated,

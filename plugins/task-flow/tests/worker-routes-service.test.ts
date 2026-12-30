@@ -5,7 +5,7 @@
 // nothing here touches the real userData directory or a real CLI.
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { utimes, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { utimes, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -133,6 +133,8 @@ test('cold start with no trusted agent reports ok:false and never invents argume
   assert.equal(resolved.ok, false)
   assert.deepEqual(resolved.cliArgs, [])
   assert.equal(resolved.agent, undefined)
+  assert.equal(resolved.revision, WORKER_ROUTES_REVISION_ABSENT)
+  assert.equal('usageNote' in resolved, false, 'failed resolve carries no usage note')
   assert.ok(resolved.warnings.some((warning) => warning.code === 'no_trusted_agent'))
   const listed = await service.listWorkerRoutes()
   assert.equal(listed.ok, false)
@@ -159,6 +161,8 @@ test('an exact profile hit returns resolvedFrom plus a flat argv with a slash mo
   assert.equal(resolved.model, 'provider/model')
   assert.equal(resolved.effort, 'high')
   assert.deepEqual(resolved.cliArgs, ['--agent=example', '--model=provider/model', '--effort=high'])
+  assert.equal(resolved.revision, WORKER_ROUTES_V1_EXAMPLE_REVISION, 'resolve echoes the current file revision')
+  assert.match(resolved.usageNote ?? '', /--terminal/)
   assert.ok(
     resolved.cliArgs.every((arg) => /^--[a-z]+=[^ ]+$/.test(arg)),
     'every argv item is a single token, never a shell fragment',
@@ -194,6 +198,35 @@ test('a missed profile falls back to default, and an unreadable file falls back 
   assert.equal(degraded.model, undefined)
   assert.deepEqual(degraded.cliArgs, ['--agent=alpha'])
   assert.ok(degraded.warnings.some((warning) => warning.code === 'corrupt_fallback'))
+})
+
+test('resolve omits revision when input is invalid before reading or when a read fails', async () => {
+  const path = await tempRoutesPath()
+  const valid = canonical(routesDocument({ default: { agent: 'alpha' } }))
+  await writeFile(path, valid, 'utf8')
+  const service = createWorkerRoutesService({ path, probe: fakeProbe({ defaultAgent: 'alpha' }) })
+
+  const badWorktree = await service.resolveWorkerRoute({ profile: 'default', worktree: '--flag' })
+  assert.equal(badWorktree.ok, false)
+  assert.equal('revision' in badWorktree, false, 'invalid worktree must not report absent for an existing file')
+  assert.equal('usageNote' in badWorktree, false)
+
+  const badProfile = await service.resolveWorkerRoute({ profile: '--flag' })
+  assert.equal(badProfile.ok, false)
+  assert.equal('revision' in badProfile, false, 'invalid profile must not report absent for an existing file')
+
+  const good = await service.resolveWorkerRoute({ profile: 'default' })
+  assert.equal(good.ok, true)
+  assert.equal(good.revision, revisionOf(valid))
+
+  // Replace the real file with a directory: the current read throws and falls back to lastValid.
+  await rm(path)
+  await mkdir(path)
+  const degraded = await service.resolveWorkerRoute({ profile: 'default' })
+  assert.equal(degraded.ok, true)
+  assert.ok(degraded.warnings.some((warning) => warning.code === 'corrupt_fallback'))
+  assert.equal('revision' in degraded, false, 'read failure must not leak the old digest or fabricate absent')
+  assert.match(degraded.usageNote ?? '', /--terminal/)
 })
 
 test('a hot replacement with an unchanged mtime is visible on the very next read', async () => {
@@ -1241,6 +1274,11 @@ test('dataDir is passed through to the file layer so an out-of-root path is refu
 
   const read = await service.getWorkerRoutes()
   assert.ok(read.warnings.some((warning) => warning.code === 'corrupt_fallback'), 'the out-of-root read is not trusted')
+
+  const resolved = await service.resolveWorkerRoute({ profile: 'default' })
+  assert.equal(resolved.ok, true)
+  assert.ok(resolved.warnings.some((warning) => warning.code === 'corrupt_fallback'))
+  assert.equal('revision' in resolved, false, 'read failure with no lastValid must not report unconfirmed absent')
 
   const preview = await service.previewWorkerRoutes({ document: routesDocument({ default: { agent: 'alpha' } }) })
   assert.equal(preview.readOnly, true)

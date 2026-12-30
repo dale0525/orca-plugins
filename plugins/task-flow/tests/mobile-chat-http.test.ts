@@ -1394,6 +1394,14 @@ test('#28 answerNeedsYou 双端共用 CAS：版本冲突 item_changed、已拍�
 
 test('#28 Worker transcript 端点脱敏截断并附所属 Bot 与 ownerChatId', async () => {
   const { worker, port } = await mountChatRuntime({
+    prepareState(t) {
+      t.workerDetails.ctx_pm = {
+        worker: {
+          effects: [{ kind: 'terminal', sessionId: 'chat-pm' }],
+          startOptions: { launch: { effective: { agent: 'pi', model: 'provider/model', effort: 'high' } } },
+        },
+      }
+    },
     workerRead: async () => ({
       ok: true,
       title: '示例进展',
@@ -1413,13 +1421,14 @@ test('#28 Worker transcript 端点脱敏截断并附所属 Bot 与 ownerChatId',
       dispatchId: string
       ownerBotName?: string
       ownerChatId?: string
-      status: { active: boolean }
+      status: { active: boolean; model?: string }
       entries: { kind: string; text?: string; label?: string }[]
     }
     assert.equal(body.dispatchId, 'ctx_pm')
     assert.equal(body.ownerChatId, 'chat-pm')
     assert.equal(body.ownerBotName, 'PM')
     assert.equal(body.status.active, true)
+    assert.equal(body.status.model, 'provider/model', 'nested 1.4.326 launch model reaches transcript status')
     assert.equal(JSON.stringify(body.entries).includes('[task-flow'), false, '协议标记已脱敏')
     assert.ok(body.entries.some((entry) => entry.kind === 'tool'))
   } finally {

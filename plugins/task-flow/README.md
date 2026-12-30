@@ -6,6 +6,13 @@
 
 0.7.0 落地 **设置抽屉双 Tab 的 Agent CLI 管理器（视图 F）**。0.8.0 新增 **手机网页版看板（PWA）**：默认关闭的局域网/Tailscale 免密直连服务、固定端口自动顺延、桌面设置抽屉手机分区（地址/复制/纯地址二维码）、移动端单列 5 泳道全功能操控（待办、看对话与追问、拍板、完成收尾、巡检转交）与离线壳/PWA 资产。0.8.1 把手机网页版聊天升级为**安全 Markdown 渲染**：纯 JS 渲染器只放行 http/https/mailto 链接（`target=_blank rel=noopener noreferrer`）、XSS fail-closed，代码块/表格内部横向滚动、气泡 `min-width:0`，明暗主题 token，PWA/SW 登记 `markdown.js`。0.8.3 修复看板交付态被 0-Item 协助子会话拖累与清理指令卡死发送方关闭的问题。
 
+## 0.17.1 · Worker 路由终端互斥提醒、模型字段修复与工作区/版本回显
+
+- **终端互斥提醒（B1）**：`taskflow_resolve_worker_route` 工具描述与成功结果 `usageNote` 明确 `cliArgs` 仅用于新建 Worker，`--agent`/`--model`/`--effort` 不可与 `--terminal` 复用参数同传；不污染 `warnings` 零告警契约。
+- **看板模型字段修复（B2）**：按 Orca 1.4.326 `worker-show --full` 真实路径 `worker.startOptions.launch.effective.model` 读取 Worker 模型，并兼容 `runtime` / `projection.provider` 及旧顶层 `launch.effective` 兜底。
+- **工作区作用域与 revision 回显（B3/R1）**：`taskflow_list_worker_routes` 支持可选 `worktree`（同款校验、按 Unicode 码点计数、仅 `undefined` 视为空参）；resolve 结果新增可选 `revision`（仅成功读取当前文件返回 SHA-256、确认缺失返回 `absent`，未读或读取异常时省略）。
+- **兼容性与权限**：零新增权限（维持原 6 项 `capabilities`）、零存储结构与快照协议变更。
+
 ## 0.17.0 · 编排说明摘要、已交付收尾摘要与双端追问（#85）
 
 - **结构化编排简报（`OrchestratorBrief`）**：`GET /api/chat/:chatId/needs-you-context` 新增可选 `includeOrchestratorBrief` / `includeEarlier` / `earlierBeforeIndex` / `earlierLimit`（钳制 1–50），与既有 `explanation` 复用同一次 `agent read` 窗口（首读 60，必要时扩读一次至 100），不再额外并行读取。简报按「真实用户边界」切分最新回复突发 `latestBurst` 与等待态（`waitingForReply` / `latestUserMarkdown`），内部 Bot / 插件 / Worker / Run 来信不截断连续回复、不误触等待态；窗口内无真实用户时回退末尾连续 assistant，全不可读时 `emptyReason: no_readable_messages`；`windowLimited` 如实透传 `limited`，`earlierEntries` 按需分页不重不漏。

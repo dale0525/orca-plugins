@@ -8,6 +8,7 @@
 // 0600 原子替换。dataDir 为宿主给定的可信 userData，原样透传给文件层的读写 options 做逐级受信根校验。
 import { createHash } from 'node:crypto'
 import {
+  WORKER_ROUTE_CLI_ARGS_USAGE_NOTE,
   WORKER_ROUTE_RESOLVED_FROM_LOCAL_AGENT,
   WORKER_ROUTE_VARIANT_EFFORT_MESSAGE,
   WORKER_ROUTES_SCHEMA_VERSION,
@@ -140,6 +141,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 type EffectiveRoutes = {
   exists: boolean
   revision: WorkerRoutesRevision
+  /** 仅当本次确实读取到当前文件（或确认不存在）时为 true；读取异常回退旧副本时为 false。 */
+  revisionConfirmed: boolean
   document?: WorkerRoutesDocument
   warnings: WorkerRouteWarning[]
   /** 原件（存在时）完整通过校验；损坏 / 结构非法 / 未知高版本一律 false → 禁止写入。 */
@@ -351,6 +354,7 @@ export function createWorkerRoutesService(input: {
       return {
         exists: true,
         revision: lastValid?.revision ?? 'absent',
+        revisionConfirmed: false,
         document: lastValid?.document,
         warnings,
         originValid: false,
@@ -366,6 +370,7 @@ export function createWorkerRoutesService(input: {
       effective = {
         exists: false,
         revision: read.revision,
+        revisionConfirmed: true,
         document: undefined,
         warnings,
         originValid: true,
@@ -376,6 +381,7 @@ export function createWorkerRoutesService(input: {
       effective = {
         exists: true,
         revision: read.revision,
+        revisionConfirmed: true,
         document: lastValid?.document,
         warnings,
         originValid: false,
@@ -386,6 +392,7 @@ export function createWorkerRoutesService(input: {
       effective = {
         exists: true,
         revision: read.revision,
+        revisionConfirmed: true,
         document: lastValid?.document,
         warnings,
         originValid: false,
@@ -396,6 +403,7 @@ export function createWorkerRoutesService(input: {
       effective = {
         exists: true,
         revision: read.revision,
+        revisionConfirmed: true,
         document: read.document,
         warnings,
         originValid: true,
@@ -682,14 +690,26 @@ export function createWorkerRoutesService(input: {
     // 入参不再 trim：首尾空白永远无法与文档键精确命中，直接拒绝。
     if (validateWorkerRouteProfileName(requested) !== null) {
       warn(warnings, 'invalid_profile')
-      return { ok: false, profile: requested, resolvedFrom: '', cliArgs: [], warnings }
+      return {
+        ok: false,
+        profile: requested,
+        resolvedFrom: '',
+        cliArgs: [],
+        warnings,
+      }
     }
     const profile = requested
     const rawWorktree = routeInput?.worktree !== undefined ? routeInput.worktree : ctx.worktree
     const worktreeCheck = normalizedWorktree(rawWorktree)
     if (!worktreeCheck.ok) {
       warn(warnings, 'invalid_worktree')
-      return { ok: false, profile, resolvedFrom: '', cliArgs: [], warnings }
+      return {
+        ok: false,
+        profile,
+        resolvedFrom: '',
+        cliArgs: [],
+        warnings,
+      }
     }
     const effectiveCtx: WorkerRoutesContext = worktreeCheck.worktree ? { worktree: worktreeCheck.worktree } : {}
     const effective = await readEffective()
@@ -702,6 +722,7 @@ export function createWorkerRoutesService(input: {
         profile,
         resolvedFrom: WORKER_ROUTE_RESOLVED_FROM_LOCAL_AGENT,
         cliArgs: [],
+        ...(effective.revisionConfirmed ? { revision: effective.revision } : {}),
         warnings,
       }
     }
@@ -770,6 +791,8 @@ export function createWorkerRoutesService(input: {
             ...(cached.model ? { model: cached.model } : {}),
             ...(cached.effort ? { effort: cached.effort } : {}),
           }),
+          ...(effective.revisionConfirmed ? { revision: effective.revision } : {}),
+          usageNote: WORKER_ROUTE_CLI_ARGS_USAGE_NOTE,
           warnings,
         }
       }
@@ -779,6 +802,7 @@ export function createWorkerRoutesService(input: {
         profile,
         resolvedFrom: WORKER_ROUTE_RESOLVED_FROM_LOCAL_AGENT,
         cliArgs: [],
+        ...(effective.revisionConfirmed ? { revision: effective.revision } : {}),
         warnings,
       }
     }
@@ -817,6 +841,8 @@ export function createWorkerRoutesService(input: {
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
       }),
+      ...(effective.revisionConfirmed ? { revision: effective.revision } : {}),
+      usageNote: WORKER_ROUTE_CLI_ARGS_USAGE_NOTE,
       warnings,
     }
   }

@@ -4,6 +4,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import {
   DECISION_TEXT_MAX_LENGTH,
+  WORKER_ROUTE_CLI_ARGS_USAGE_NOTE,
   WORKER_ROUTE_PROFILE_NAME_MAX_LENGTH,
   WORKER_ROUTE_WORKTREE_MAX_LENGTH,
   codePointLength,
@@ -13,6 +14,7 @@ import {
   type DecisionOption,
   type RawItemQuestion,
   type ReportKind,
+  type WorkerRouteListInput,
   type WorkerRouteProfileNameProblem,
   type WorkerRouteResolveInput,
   type WorkerRouteWorktreeProblem,
@@ -103,7 +105,7 @@ export type TaskFlowMcpTools = {
   dismissDecision?(input: DismissDecisionInput): Promise<ToolResult>
   // 两只只读路由工具：查表本身绝不触发派发 / 写盘，未接线时明确报错而不是隐式成功。
   resolveWorkerRoute?(input: WorkerRouteResolveInput): Promise<ToolResult>
-  listWorkerRoutes?(): Promise<ToolResult>
+  listWorkerRoutes?(input: WorkerRouteListInput): Promise<ToolResult>
 }
 
 export type ValidationResult<T> = { ok: true; value: T } | { ok: false; error: string }
@@ -244,7 +246,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'taskflow_resolve_worker_route',
     description:
-      '只读查表：按 profile 解析 Worker 派发路由（精确命中 → 有效 default → 已确认本机默认 Agent），返回固定白名单扁平 cliArgs 数组（可直接逐项作为 argv，勿拼 shell 字符串）与 warnings。缺失 profile 会逐级回退并在 warnings 说明；Agent 已卸载或模型失效会回退并告警，仅思考强度失效时省略强度；无可信可用 Agent 时返回 ok:false 且不给参数。本工具不派发任何任务、不写任何文件。',
+      `只读查表：按 profile 解析 Worker 派发路由（精确命中 → 有效 default → 已确认本机默认 Agent），返回固定白名单扁平 cliArgs 数组（可直接逐项作为 argv，勿拼 shell 字符串）、当前 revision 与 warnings。${WORKER_ROUTE_CLI_ARGS_USAGE_NOTE}缺失 profile 会逐级回退并在 warnings 说明；Agent 已卸载或模型失效会回退并告警，仅思考强度失效时省略强度；无可信可用 Agent 时返回 ok:false 且不给参数。本工具不派发任何任务、不写任何文件。`,
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -268,11 +270,18 @@ const TOOL_DEFINITIONS = [
   {
     name: 'taskflow_list_worker_routes',
     description:
-      '只读查表：列出当前 Worker 集中路由的全部规则（profile / agent / model / effort）、逐条本机有效性、当前 revision 与 warnings。用于确认某个 profile 是否存在、某条规则在本机是否可用；不派发、不写盘、不返回任何路径或原始探针错误。',
+      '只读查表：列出当前 Worker 集中路由的全部规则（profile / agent / model / effort）、逐条本机有效性、当前 revision 与 warnings。可选 worktree 参数按工作区隔离模型能力探测；用于确认某个 profile 是否存在、某条规则在本机是否可用；不派发、不写盘、不返回任何路径或原始探针错误。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
-      properties: {},
+      properties: {
+        worktree: {
+          type: 'string',
+          minLength: 1,
+          maxLength: WORKER_ROUTE_WORKTREE_MAX_LENGTH,
+          description: '可选：工作区选择器（如 current / path:...）；用于按工作区隔离模型能力探测',
+        },
+      },
     },
   },
 ] as const
@@ -564,13 +573,19 @@ export function validateWorkerRouteResolveInput(raw: unknown): ValidationResult<
   return { ok: true, value: { profile, ...(worktree !== undefined ? { worktree } : {}) } }
 }
 
-/** 列出路由无需任何入参；显式拒绝未知字段，保持 read-only 工具的入参面最小。 */
-export function validateWorkerRouteListInput(raw: unknown): ValidationResult<Record<string, never>> {
-  if (raw === undefined || raw === null) return { ok: true, value: {} }
+/** 列出路由的可选 worktree 作用域与 resolve 同款校验；空参保持 `{}`。 */
+export function validateWorkerRouteListInput(raw: unknown): ValidationResult<WorkerRouteListInput> {
+  if (raw === undefined) return { ok: true, value: {} }
   if (!isRecord(raw)) return { ok: false, error: '入参必须是 JSON 对象' }
-  const unknown = rejectUnknownKeys(raw, [])
+  const unknown = rejectUnknownKeys(raw, ['worktree'])
   if (unknown) return { ok: false, error: unknown }
-  return { ok: true, value: {} }
+  let worktree: string | undefined
+  if (raw.worktree !== undefined) {
+    const problem = validateWorkerRouteWorktree(raw.worktree)
+    if (problem) return { ok: false, error: WORKTREE_ERRORS[problem] }
+    worktree = raw.worktree as string
+  }
+  return { ok: true, value: { ...(worktree !== undefined ? { worktree } : {}) } }
 }
 
 /**
@@ -745,7 +760,7 @@ export function createMcpMessageHandler(input: {
             else if (!tools.listWorkerRoutes) result = { ok: false, error: 'Worker 路由服务未接线' }
             else {
               try {
-                result = await tools.listWorkerRoutes()
+                result = await tools.listWorkerRoutes(valid.value)
               } catch {
                 input.log?.('Worker 路由列表失败')
                 result = { ok: false, error: 'Worker 路由列表失败' }

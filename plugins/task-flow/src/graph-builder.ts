@@ -7,6 +7,7 @@ import {
   CLOSED_ITEM_STATUSES,
   isReturnHandoffMessage,
   isFinishedParkedWorker,
+  workerModelOf,
   type AvatarInfo,
   type BindingRow,
   type BoardCard,
@@ -2284,8 +2285,8 @@ export function buildGraph(input: GraphInput): GraphResult {
   /** The resolved model a bot node runs with, when a dispatched worker's launch block names one. */
   const botModelOf = (node: SessionNode): string | null => {
     for (const worker of node.workers) {
-      const model = input.workerDetails[worker.dispatchId]?.launch?.effective?.model
-      if (model && model.trim().length > 0) return model.trim()
+      const model = workerModelOf(input.workerDetails[worker.dispatchId])
+      if (model) return model
     }
     return null
   }
@@ -2373,13 +2374,14 @@ export function buildGraph(input: GraphInput): GraphResult {
     const terminalId = worker.chatId ? `orca_session_id:${worker.chatId}` : worker.terminalId
     const focusBotId = owner?.botId ?? ownerNode?.botId ?? undefined
     const focusBotName = owner?.botName ?? ownerNode?.botName ?? undefined
+    const model = workerModelOf(detail)
     return {
       dispatchId: worker.dispatchId,
       title,
       state: worker.state === 'waiting' ? 'waiting' : 'working',
       elapsedMs: worker.elapsedMs,
       agent: worker.agent,
-      ...(detail?.launch?.effective?.model ? { model: detail.launch.effective.model } : {}),
+      ...(model ? { model } : {}),
       ...(focusBotName ? { ownerBotName: focusBotName } : {}),
       focusTarget: {
         kind: 'worker',
@@ -2689,7 +2691,7 @@ export function buildGraph(input: GraphInput): GraphResult {
           botName: worker.agent,
           title: workerTitle,
           agent: worker.agent !== 'unknown' ? worker.agent : null,
-          model: detail?.launch?.effective?.model ?? null,
+          model: workerModelOf(detail),
           startedAt: worker.elapsedMs > 0 ? input.now - worker.elapsedMs : null,
           lastActivityAt: worker.elapsedMs > 0 ? input.now - worker.elapsedMs : null,
           status: flowStatusOfWorkState(worker.state),

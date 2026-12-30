@@ -34,7 +34,7 @@ import {
   type ExecFileResult,
 } from '../src/orca-cli.ts'
 import type { WorkerReleaseResult } from '../src/protocol.ts'
-import { buildReturnCommandHint } from '../src/protocol.ts'
+import { buildReturnCommandHint, workerModelOf } from '../src/protocol.ts'
 
 type CallOptions = { timeoutMs: number; maxBuffer?: number; env?: Record<string, string | undefined> }
 type Call = { file: string; args: string[]; options: CallOptions }
@@ -2502,6 +2502,30 @@ test('worker-list --full --json extracts runId, workerState, retention and the p
   assert.equal(worker.projection?.evidence?.liveStatus, 'unavailable')
   assert.deepEqual(worker.projection?.attention?.categories, ['root_completion'])
   assert.equal(cli.probeFailures().workerList, false)
+})
+
+test('worker-show --full --json preserves the 1.4.326 nested launch fields for model reading', async () => {
+  const { execFile } = fakeExec(() =>
+    ok(
+      JSON.stringify({
+        ok: true,
+        result: {
+          dispatch: { id: 'ctx_show' },
+          worker: {
+            dispatchId: 'ctx_show',
+            startOptions: {
+              launch: { effective: { agent: 'pi', model: 'provider/model', effort: 'high' } },
+              runtime: { source: 'admitted', model: 'provider/model', effort: 'high' },
+            },
+          },
+          projection: { provider: { id: 'pi', model: 'provider/model' } },
+        },
+      }),
+    ),
+  )
+  const detail = await createOrcaCli({ execFile }).orchestrationWorkerShow('ctx_show')
+  assert.equal(detail?.worker?.startOptions?.launch?.effective?.model, 'provider/model')
+  assert.equal(workerModelOf(detail), 'provider/model')
 })
 
 test('worker-list nested fallbacks fill retention and timestamps without a top-level field', async () => {
