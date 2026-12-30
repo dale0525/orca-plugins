@@ -70,6 +70,7 @@ import {
   DECISION_MARKER,
   DECISION_TEXT_MAX_LENGTH,
   DOWNGRADE_MARKER,
+  MAX_HANDOFF_BODY_CHARS,
   truncateByCodePoints,
   codePointLength,
   OWNER_ANSWER_MARKER,
@@ -1843,6 +1844,12 @@ function sanitizeCleanupTarget(
   }
   const openItemIds = cardStringListOf(raw.openItemIds)
   if (openItemIds !== null) record.openItemIds = openItemIds
+  const cleanupItemFingerprint = cardTextOf(raw.cleanupItemFingerprint)
+  if (/^[0-9a-f]{40}$/.test(cleanupItemFingerprint)) {
+    record.cleanupItemFingerprint = cleanupItemFingerprint
+  }
+  const cleanupSentAt = cardStampOf(raw.cleanupSentAt)
+  if (cleanupSentAt !== null) record.cleanupSentAt = cleanupSentAt
   return record
 }
 
@@ -1922,6 +1929,20 @@ function sanitizeCardCleanup(raw: Record<string, unknown>): NonNullable<StoredCa
   const closeIssues = sanitizeCloseIssues(raw.closeIssues)
   if (closeIssues !== undefined && closeIssues.length > 0) cleanup.closeIssues = closeIssues
   else delete cleanup.closeIssues
+
+  if (isPlainRecord(raw.orphanCleanupSentAt)) {
+    const entries: [string, number][] = []
+    for (const [key, value] of Object.entries(raw.orphanCleanupSentAt)) {
+      const chatId = cardTextOf(key)
+      const sentAt = cardStampOf(value)
+      if (!isSafeTargetKey(chatId) || sentAt === null || sentAt <= 0) continue
+      entries.push([chatId, sentAt])
+    }
+    entries.sort((a, b) => b[1] - a[1])
+    const markers = Object.fromEntries(entries.slice(0, 16))
+    if (Object.keys(markers).length > 0) cleanup.orphanCleanupSentAt = markers
+    else delete cleanup.orphanCleanupSentAt
+  } else delete cleanup.orphanCleanupSentAt
 
   if (isPlainRecord(raw.targets)) {
     const targets: Record<string, CleanupTargetRecord> = {}
@@ -6015,7 +6036,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
    * `(sessionId, chatId, kind, body)` maps to the message it already sent, so a retry never double-mails.
    * FIFO-bounded; different content always mails again (never silently dropped by a time window).
    */
-  const reportSent = new Map<string, { messageId: string | null; redacted: boolean }>()
+  const reportSent = new Map<string, { messageId: string | null; redacted: boolean; notified: boolean }>()
   const MAX_REPORT_LEDGER = 200
   /** Operation + request fingerprint -> pending request id whose host outcome is still unknown. */
   const pendingMutationRequests = new Map<string, PendingMutationRequest>()
@@ -9097,6 +9118,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               closeoutBot: closeoutTarget,
               fallbackChat: firstLevelChat(card, snapshot),
               extraChats: orphanCloseoutChats(card.cardId, snapshot),
+              previousOrphanCleanupSentAt: state.cleanup.orphanCleanupSentAt,
               io: cleanupIo(),
             })
             invalidateGitProbes(treeWorktreePaths(tree))
@@ -10590,12 +10612,19 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           input.subject ?? '',
           input.body,
         ])
+        const dispatchBody = `${buildReturnCommandHint(input.sessionId)}\n\n${safeBody}`
+        if (dispatchBody.length > MAX_HANDOFF_BODY_CHARS) {
+          return {
+            ok: false,
+            error: `派发正文总长度超过安全投递上限（${MAX_HANDOFF_BODY_CHARS} 字），请压缩正文或落盘后引用文件路径`,
+          }
+        }
         const sent = await sendHandoffReliable(
           {
             bot: targetBot,
             chat: resolvedChat,
             subject: safeSubject ?? `[task-flow:dispatch] ${safeRoleTopic}`,
-            body: `${safeBody}\n\n${buildReturnCommandHint(input.sessionId)}`,
+            body: dispatchBody,
             type: 'handoff',
             payload: JSON.stringify({
               kind: 'dispatch',
@@ -10691,6 +10720,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           return { ok: false, error: 'chatId 未命中该编排会话的活跃绑定，已拒绝回传' }
         }
         const kind: ReportKind = input.kind
+        // progress stays silent by default (board summary + binding evidence only); final/blocked
+        // always wake the orchestrator, so an explicit notify:false can never mute final delivery.
+        const shouldNotify = kind !== 'progress' || input.notify === true
+        const notifyToken = shouldNotify ? 'notify' : 'silent'
         // Round-isolated dedup: the generation is persisted with the binding, so an identical body
         // after a restart stays in the same round while a re-dispatch in a new round mints a fresh id.
         const generation =
@@ -10703,16 +10736,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           chatKey,
           generation,
           kind,
+          notifyToken,
           input.subject ?? '',
           input.body,
         ])
-        const dedupKey = JSON.stringify([sessionKey, chatKey, generation, kind, input.body])
+        const dedupKey = JSON.stringify([sessionKey, chatKey, generation, kind, shouldNotify, input.body])
         const prior = reportSent.get(dedupKey)
         if (prior !== undefined) {
           await clearPendingMutationRequest('report', reportFingerprint)
           return {
             ok: true,
-            messageId: prior.messageId,
+            ...(prior.notified ? { messageId: prior.messageId, notified: true } : { notified: false }),
             binding: bindingProjectionOf(binding),
             idempotent: true,
             ...(prior.redacted ? { redacted: true } : {}),
@@ -10721,10 +10755,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         // Every display/persisted field goes through the full credential + path redactor, not only body.
         const rawSourceBot = input.sourceBot?.trim() || binding.targetBot
         const sourceBot = redactSensitiveText(rawSourceBot)
-        // Delivery target is strictly the binding's orchestrator session; the recipient bot is resolved
-        // from the session/bot data, never hardcoded.
-        const targetBotName = botNameForChat(binding.sessionId) ?? orchestratorBotIdentity()?.name
-        if (!targetBotName) return { ok: false, error: '无法解析编排 Bot，无法代发回传' }
         const statusLabel = REPORT_KIND_LABEL[kind]
         const rawSubjectTail = input.subject?.trim() || statusLabel
         const subjectTail = redactSensitiveText(rawSubjectTail)
@@ -10733,57 +10763,67 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const safeBody = redactSensitiveText(input.body)
         const redacted =
           safeBody !== input.body || subjectTail !== rawSubjectTail || sourceBot !== rawSourceBot
-        const body = [
-          statusLabel,
-          `来源 Bot：${sourceBot}`,
-          '',
-          safeBody,
-          ...(redacted ? ['', '注：部分路径或敏感字段已原位脱敏。'] : []),
-          '',
-          '（本消息由 task-flow 以 plugin:task-flow 身份代下游 Bot 发出，请直接忠实转达 owner；勿重复派单。）',
-        ].join('\n')
-        const bindingKey = (value: StoredBinding): string =>
-          `${(normalizeSessionId(value.sessionId) ?? value.sessionId.toLowerCase())}\u0000${(normalizeSessionId(value.targetChatId) ?? value.targetChatId.toLowerCase())}`
-        const reportBindingKey = bindingKey(binding)
-        const sent = await sendHandoffReliable(
-          {
-            bot: targetBotName,
-            chat: binding.sessionId,
-            subject,
-            body,
-            type: 'handoff',
-            payload: JSON.stringify({
-              kind: 'report',
-              reportKind: kind,
-              sourceBot,
-              sessionId: input.sessionId,
-              chatId: input.chatId,
-            }),
-          },
-          { operation: 'report', fingerprint: reportFingerprint, deferClear: true },
-        )
-        if (!sent.ok) {
-          if (sent.requestId && isUnknownMutationFailure(sent)) {
-            // Persist the pending request id for restart safety, but never advance `updatedAt` on failure.
-            const pendingBinding: StoredBinding = {
-              ...binding,
-              lastRequestId: sent.requestId,
-            }
-            const pendingBindings = trimBindings(
-              stored.bindings.map((candidate) =>
-                bindingKey(candidate) === reportBindingKey ? pendingBinding : candidate,
-              ),
-            )
-            stored = { ...stored, bindings: pendingBindings }
-            await persist(['bindings'])
-          }
-          return { ok: false, error: `代发回传失败：${sent.message}` }
-        }
-        const messageId = sent.messageId ?? null
         // Summarise from the already-redacted body: never re-read raw `input.body` after redaction.
         const firstLine = safeBody.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim() ?? ''
         const summary = (firstLine || subjectTail || statusLabel).slice(0, 300)
-        const latestRequestId = (sent.hostRequestId ?? sent.requestId ?? '').trim()
+        const bindingKey = (value: StoredBinding): string =>
+          `${(normalizeSessionId(value.sessionId) ?? value.sessionId.toLowerCase())}\u0000${(normalizeSessionId(value.targetChatId) ?? value.targetChatId.toLowerCase())}`
+        const reportBindingKey = bindingKey(binding)
+        let messageId: string | null = null
+        let latestRequestId = ''
+        let pendingKey: string | undefined
+        if (shouldNotify) {
+          // Delivery target is strictly the binding's orchestrator session; the recipient bot is resolved
+          // from the session/bot data, never hardcoded.
+          const targetBotName = botNameForChat(binding.sessionId) ?? orchestratorBotIdentity()?.name
+          if (!targetBotName) return { ok: false, error: '无法解析编排 Bot，无法代发回传' }
+          const body = [
+            statusLabel,
+            `来源 Bot：${sourceBot}`,
+            '',
+            safeBody,
+            ...(redacted ? ['', '注：部分路径或敏感字段已原位脱敏。'] : []),
+            '',
+            '（本消息由 task-flow 以 plugin:task-flow 身份代下游 Bot 发出，请直接忠实转达 owner；勿重复派单。）',
+          ].join('\n')
+          const sent = await sendHandoffReliable(
+            {
+              bot: targetBotName,
+              chat: binding.sessionId,
+              subject,
+              body,
+              type: 'handoff',
+              payload: JSON.stringify({
+                kind: 'report',
+                reportKind: kind,
+                sourceBot,
+                sessionId: input.sessionId,
+                chatId: input.chatId,
+              }),
+            },
+            { operation: 'report', fingerprint: reportFingerprint, deferClear: true },
+          )
+          if (!sent.ok) {
+            if (sent.requestId && isUnknownMutationFailure(sent)) {
+              // Persist the pending request id for restart safety, but never advance `updatedAt` on failure.
+              const pendingBinding: StoredBinding = {
+                ...binding,
+                lastRequestId: sent.requestId,
+              }
+              const pendingBindings = trimBindings(
+                stored.bindings.map((candidate) =>
+                  bindingKey(candidate) === reportBindingKey ? pendingBinding : candidate,
+                ),
+              )
+              stored = { ...stored, bindings: pendingBindings }
+              await persist(['bindings'])
+            }
+            return { ok: false, error: `代发回传失败：${sent.message}` }
+          }
+          messageId = sent.messageId ?? null
+          latestRequestId = (sent.hostRequestId ?? sent.requestId ?? '').trim()
+          pendingKey = sent.pendingKey
+        }
         const nextBinding = {
           ...applyReportToBinding(binding, {
             kind,
@@ -10803,11 +10843,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const saved = await persistShardConfirmed(['bindings'])
         if (!saved) {
           stored = previousStored
-          return { ok: false, error: '回传已送达但保存绑定失败，已保留原请求以便重试' }
+          if (shouldNotify) {
+            return { ok: false, error: '回传已送达但保存绑定失败，已保留原请求以便重试' }
+          }
+          return { ok: false, error: '回传摘要已生成但保存绑定失败，请稍后重试' }
         }
-        if (sent.pendingKey) await clearPendingMutationRequestByKey(sent.pendingKey)
+        if (pendingKey) await clearPendingMutationRequestByKey(pendingKey)
         // Remember only after a successful send + persist, so a failed send can always be retried.
-        reportSent.set(dedupKey, { messageId, redacted })
+        reportSent.set(dedupKey, { messageId, redacted, notified: shouldNotify })
         while (reportSent.size > MAX_REPORT_LEDGER) {
           const oldest = reportSent.keys().next().value
           if (oldest === undefined) break
@@ -10817,13 +10860,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           nextBindings.find((candidate) => bindingKey(candidate) === bindingKey(nextBinding)) ?? nextBinding
         return {
           ok: true,
-          messageId,
+          ...(shouldNotify ? { messageId, notified: true } : { notified: false }),
           binding: bindingProjectionOf(persistedBinding),
           ...(redacted ? { redacted: true } : {}),
         }
       })
     },
-
     async requestDecision(input: RequestDecisionInput): Promise<ToolResult> {
       return runMcpWrite(async () => {
         const orchestrator = orchestratorTarget()
@@ -11294,6 +11336,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           return `- ${label}${detail ? `（${detail}）` : ''}`
         })
         const body = [
+          buildReturnCommandHint(decision.sessionId),
+          '',
           `${DECISION_MARKER} owner 已拍板 ${decision.decisionId}`,
           '',
           `问题：${safeAsk}`,
@@ -11302,9 +11346,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           ...(targetChat === 'new'
             ? [`原下游会话 ${decision.targetChatId} 已关闭或不存在，本会话为新建承接会话；背景：${safeContext ?? '（无）'}`]
             : []),
-          '',
-          buildReturnCommandHint(decision.sessionId),
         ].join('\n')
+        if (body.length > MAX_HANDOFF_BODY_CHARS) {
+          return {
+            ok: false,
+            error: `拍板结果正文总长度超过安全投递上限（${MAX_HANDOFF_BODY_CHARS} 字），请压缩正文或落盘后引用文件路径`,
+          }
+        }
         const answerFingerprint = decisionAnswerFingerprint(decision.decisionId, safeAnswer)
         const sent = await sendHandoffReliable(redactHandoffNotification({
           bot: botName,
@@ -15217,6 +15265,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       fallbackChat: firstLevelChat(card, snapshot),
       extraChats: orphanCloseoutChats(card.cardId, snapshot),
       previousCloseoutChatId: cardState(card.cardId).cleanup?.closeoutChatId,
+      previousOrphanCleanupSentAt: cardState(card.cardId).cleanup?.orphanCleanupSentAt,
       io: cleanupIo(),
     })
     invalidateGitProbes(treeWorktreePaths(tree))
@@ -15386,6 +15435,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       fallbackChat: firstLevelChat(card, snapshot),
       extraChats: orphanCloseoutChats(input.cardId, snapshot),
       previousCloseoutChatId: cardState(input.cardId).cleanup?.closeoutChatId,
+      previousOrphanCleanupSentAt: cardState(input.cardId).cleanup?.orphanCleanupSentAt,
       io: cleanupIo(),
     })
     invalidateGitProbes(treeWorktreePaths(tree))

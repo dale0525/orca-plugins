@@ -3,6 +3,7 @@
 // 本模块只做确定性判定：无 I/O、无时钟读取（时间一律由调用方注入 `now` / `startedAt`），
 // 同样的输入必得同样的输出。WP1（扫描）、WP2（编排/运行时）、WP3（Watchdog 止损）共用这里的
 // 拒绝分类、逐目标动作、卡片级收敛与脱敏文案，双端 UI 只消费结果。
+import { createHash } from 'node:crypto'
 import {
   CLEANUP_PROGRESS_ITEMS_LIMIT,
   type CardConvergenceTarget,
@@ -20,8 +21,38 @@ export const MAX_CLEANUP_ATTEMPTS = 3
 /** 有界重试退避表：第 1/2/3 次重试分别等待 30s / 90s / 180s。 */
 export const CLEANUP_RETRY_BACKOFF_MS = [30_000, 90_000, 180_000] as const
 
-/** 发出最小清理指令后，等待残留 Item 归零的宽限期；超时后允许再次发送（仍受 3 次上限约束）。 */
+/** 发出最后一条最小清理指令后，等待残留 Item 归零的宽限期（3 次耗尽后的阻断宽限）。 */
 export const WAIT_ITEMS_GRACE_MS = 60_000
+
+/**
+ * 最小清理（精简关项）的指数退避窗口：同一 itemIds 集合再次发送前，第 2 次至少间隔 5 分钟，
+ * 第 3 次至少间隔 15 分钟；itemIds 集合变化可立即重发，但仍受 MAX_CLEANUP_ATTEMPTS 上限约束。
+ */
+export const MINIMAL_CLEANUP_RETRY_BACKOFF_MS = [5 * 60_000, 15 * 60_000] as const
+
+/** 已发送 sentCount 次最小清理后，下一次同集合重发前的最小等待时间。 */
+export function minimalCleanupRetryDelayMs(sentCount: number): number {
+  const index = Math.max(0, Math.min(Math.max(0, Math.floor(sentCount) - 1), MINIMAL_CLEANUP_RETRY_BACKOFF_MS.length - 1))
+  return MINIMAL_CLEANUP_RETRY_BACKOFF_MS[index]
+}
+
+/** 对 itemIds 做确定性排序去重，作为集合指纹与比较的稳定输入。 */
+export function normalizeMinimalCleanupItemIds(itemIds: readonly string[] | undefined): string[] {
+  const unique = new Set<string>()
+  for (const raw of itemIds ?? []) {
+    const id = String(raw ?? '').trim()
+    if (id.length > 0) unique.add(id)
+  }
+  return [...unique].sort()
+}
+
+/** 排序去重 itemIds 集合的定长指纹；空集合也有稳定指纹。 */
+export function minimalCleanupFingerprint(itemIds: readonly string[] | undefined): string {
+  return createHash('sha256')
+    .update(JSON.stringify(normalizeMinimalCleanupItemIds(itemIds)))
+    .digest('hex')
+    .slice(0, 40)
+}
 
 /** 兜底中文原因行：绝不透出路径、英文裸错或 chatId。 */
 export const FALLBACK_REASON_TEXT = 'Orca 拒绝关闭该会话'
@@ -240,12 +271,16 @@ export function legacyReasonKindForCategory(category: CloseRefusalCategory): Clo
 export type DecideTargetActionInput = {
   readiness: ChatCloseReadiness
   refusal?: { category: CloseRefusalCategory }
-  /** 已执行的清理/重试次数（0 表示尚未尝试）。 */
+  /** 已执行的清理/重试次数（0 表示尚未尝试）；对极简清理即已发送次数。 */
   attempts: number
   /** 注入时钟（epoch ms）。 */
   now: number
-  /** 该目标本轮状态机开始时间（用于 waiting_items 宽限）。 */
+  /** 该目标本轮状态机开始时间（历史行没有 cleanupSentAt 时的回退时间戳）。 */
   startedAt: number
+  /** 上次已发送的 itemIds 集合指纹（重启后从持久化目标记录读回）。 */
+  cleanupItemFingerprint?: string
+  /** 上次实际发送最小清理 handoff 的时间（重启后从持久化目标记录读回）。 */
+  cleanupSentAt?: number
 }
 
 export type TargetAction =
@@ -297,8 +332,8 @@ function retryOrQuarantine(
  * - 安全红线（活跃 Worker / running-waiting Agent / 未决 needs-you / itemsUnknown /
  *   unreadUnknown / openItemsCount 为 null / 开放 Item 且 attempts 已耗尽）→ `block_safety`；
  * - 精准关项：安全红线已清且 `openItemsCount > 0` 时，首次 `send_minimal_cleanup(itemIds)`；
- *   已发过则在 `WAIT_ITEMS_GRACE_MS` 内 `wait_items`，超时后重发（仍受 3 次上限约束，达上限转
- *   `block_safety`）；
+ *   后续仅当排序去重 itemIds 集合变化，或达到 5 分钟 / 15 分钟退避窗口时才允许重发（仍受
+ *   3 次上限约束，达上限并在最后发送宽限期后退回 `block_safety`）；
  * - 可恢复拒绝（looking / temporary，含未读>0）→ 未达 3 次 `retry_backoff`（30/90/180s），
  *   达 3 次且安全红线已清 → `quarantine`；
  * - 硬拦截：`manual` 无需空转，安全红线已清时直接 `quarantine`；`hard_platform` / `unknown`
@@ -314,14 +349,14 @@ export function decideTargetAction(input: DecideTargetActionInput): TargetAction
 
   const openCount = readiness.openItemsCount ?? 0
   const itemIds = readiness.openItemIds ?? []
-  // After the last minimal cleanup directive is sent, the item-clearing grace period still applies:
-  // keep waiting for the bot to close the items instead of tripping the attempts exhaustion red line.
-  const withinWaitGrace =
+  const lastSentAt = input.cleanupSentAt ?? startedAt
+  // Only the last (3rd) send keeps the old 60s grace before surfacing attempts exhaustion; the 1st
+  // and 2nd sends wait inside the exponential resend window without a safety red line.
+  const withinFinalGrace =
     openCount > 0 &&
-    attempts > 0 &&
-    attempts <= MAX_CLEANUP_ATTEMPTS &&
-    now - startedAt < WAIT_ITEMS_GRACE_MS
-  const safetyReasons = safetyRedlineReasons(readiness, withinWaitGrace ? 0 : attempts)
+    attempts >= MAX_CLEANUP_ATTEMPTS &&
+    now - lastSentAt < WAIT_ITEMS_GRACE_MS
+  const safetyReasons = safetyRedlineReasons(readiness, withinFinalGrace ? 0 : attempts)
   if (safetyReasons.length > 0) {
     return { action: 'block_safety', reasons: safetyReasons, reasonText: safetyReasons.join('；') }
   }
@@ -331,8 +366,12 @@ export function decideTargetAction(input: DecideTargetActionInput): TargetAction
   }
 
   if (openCount > 0) {
-    if (withinWaitGrace) {
-      return { action: 'wait_items', itemIds, nextCheckAt: startedAt + WAIT_ITEMS_GRACE_MS }
+    if (withinFinalGrace) {
+      return {
+        action: 'wait_items',
+        itemIds,
+        nextCheckAt: lastSentAt + WAIT_ITEMS_GRACE_MS,
+      }
     }
     if (attempts >= MAX_CLEANUP_ATTEMPTS) {
       const reasons = [`仍有 ${openCount} 个未关闭 Item（已尝试 ${MAX_CLEANUP_ATTEMPTS} 次仍未归零）`]
@@ -342,7 +381,14 @@ export function decideTargetAction(input: DecideTargetActionInput): TargetAction
       return retryOrQuarantine(refusal.category, attempts, now)
     }
     if (attempts === 0) return { action: 'send_minimal_cleanup', itemIds }
-    return { action: 'send_minimal_cleanup', itemIds }
+    const fingerprint = minimalCleanupFingerprint(itemIds)
+    const itemSetChanged =
+      input.cleanupItemFingerprint !== undefined &&
+      input.cleanupItemFingerprint !== fingerprint
+    if (itemSetChanged) return { action: 'send_minimal_cleanup', itemIds }
+    const nextAllowedAt = lastSentAt + minimalCleanupRetryDelayMs(attempts)
+    if (now >= nextAllowedAt) return { action: 'send_minimal_cleanup', itemIds }
+    return { action: 'wait_items', itemIds, nextCheckAt: nextAllowedAt }
   }
 
   if (refusal && refusal.category !== 'open_items') {

@@ -1658,8 +1658,8 @@ test('v0.16 R3 P1-2/P2-3: relay_needs_you retry after restart with changed sourc
     firstDecisionId = (JSON.parse(String(firstOrch.payload)) as { decisionId: string }).decisionId
     assert.match(firstDecisionId, /^dec-/)
     assert.ok(
-      Buffer.byteLength(String(firstOrch.body)) > 20 * 1024,
-      'legal large relay decision exceeds the old 20 KiB notification cap',
+      Buffer.byteLength(String(firstOrch.body)) > 10 * 1024,
+      'legal large relay decision is still a substantial single-compact-JSON notification',
     )
     persisted = r2Persisted(first.host)
     const firstWatchdog = persisted[STORAGE_SHARD_KEYS.watchdog] as Record<
@@ -1951,8 +1951,8 @@ test('v0.16 R4 P1-1: large legal decision notification persists and sends identi
     assert.equal(requested.result.ok, false)
     assert.equal(handoffs.length, 1)
     assert.ok(
-      Buffer.byteLength(String(handoffs[0]!.body)) > 20 * 1024,
-      'the legal 2000-Chinese-char + 8-option decision exceeds the old 20 KiB cap',
+      Buffer.byteLength(String(handoffs[0]!.body)) > 10 * 1024,
+      'the legal 2000-Chinese-char + 8-option decision remains a large single-copy notification',
     )
     firstDecisionId = (JSON.parse(String(handoffs[0]!.payload)) as { decisionId: string }).decisionId
     persisted = r2Persisted(first.host)
@@ -1969,7 +1969,7 @@ test('v0.16 R4 P1-1: large legal decision notification persists and sends identi
     assert.equal(notification.body, handoffs[0]!.body)
     assert.equal(notification.payload, handoffs[0]!.payload)
     const notificationBytes = Buffer.byteLength(JSON.stringify(notification), 'utf8')
-    assert.ok(notificationBytes > 20 * 1024 && notificationBytes <= 64 * 1024)
+    assert.ok(notificationBytes > 10 * 1024 && notificationBytes <= 64 * 1024)
     assert.doesNotMatch(JSON.stringify(notification), /\/opt\/secret\/run\.sh/, 'persisted params are redacted')
     assert.ok(
       Buffer.byteLength(JSON.stringify({ [STORAGE_SHARD_KEYS.cards]: cards }), 'utf8') <= MAX_CARDS_SHARD_BYTES,

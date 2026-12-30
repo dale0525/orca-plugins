@@ -665,6 +665,12 @@ export type StoredCardState = {
     closeIssues?: CleanupCloseIssue[]
     /** A light note when the orchestrator root chat could not be closed after reclaim. */
     orchestratorCloseNote?: string
+    /**
+     * Orphan-cleanup sent markers for this card (root session), keyed by the target chat id.
+     * The card key + target chat id forms the stable `(rootSessionId, targetChatId)` key. The
+     * timestamp enforces the retry backoff and lets the map expire with the card cleanup record.
+     */
+    orphanCleanupSentAt?: Record<string, number>
     /* --- v0.10.0 per-target state machine (all optional, zero-migration) --- */
     /**
      * Per-target cleanup state, keyed by `chatId` (a Record, not an array: one target per chat is an
@@ -2077,19 +2083,24 @@ export function buildReturnCommand(sessionId: string): string {
   return `orca orchestration send --to orca_session_id:${target} --type handoff --subject '<结论>' --body '<正文>'`
 }
 
+/** Hard total-body cap for dispatch/answerDecision MCP handoffs (Chinese chars/UTF-16 length). */
+export const MAX_HANDOFF_BODY_CHARS = 8000
+
 /**
- * The block appended to a downstream handoff: it prefers the deterministic `taskflow_report` MCP tool,
- * and falls back to the exact targeted `orca orchestration send` command only when the tool is
- * unavailable. `reply` is never used here: the plugin sender has no inbox, so
- * `orca orchestration reply` fails with `terminal_not_found`.
+ * The compact header prepended to a downstream dispatch / decision-answer handoff. It stays at the
+ * very head of the body so Orca's long-message tail truncation can never cut off the return path.
+ * It prefers the deterministic `taskflow_report` MCP tool, explains how to obtain the current chat
+ * id (`ORCA_AGENT_SESSION_ID` or `orca bot chats`), and keeps the exact targeted fallback command.
+ * `reply` is never used here: the plugin sender has no inbox, so `orca orchestration reply` fails
+ * with `terminal_not_found`.
  */
 export function buildReturnCommandHint(sessionId: string): string {
   const target = bareChatId(sessionId) || '<编排会话chatId>'
   return [
-    `（回传指引：优先调用 MCP 工具 taskflow_report(sessionId='${target}', chatId='<本会话 chatId>', body, subject?, kind?)，由插件以 plugin:task-flow 身份代你唤醒编排会话并原子更新看板；kind 取 progress / final / blocked，默认 final。）`,
-    '仅当 MCP 工具不可用时，降级用下面这条定向命令送回原编排会话（发件方无收件箱，请勿对本来信调用 orca orchestration reply，否则会报 terminal_not_found）：',
+    `【回传与勿回复（先读）】优先调用 MCP 工具 taskflow_report(sessionId='${target}', chatId='<本会话 chatId>', body, subject?, kind?, notify?)：插件会以 plugin:task-flow 身份代你唤醒编排会话并原子更新看板；kind 取 progress / final（默认）/ blocked，progress 默认不唤醒（需唤醒时传 notify=true）。`,
+    '当前会话 chatId 优先读取平台注入的 ORCA_AGENT_SESSION_ID 环境变量；取不到时运行 orca bot chats --json 核对当前会话 id。仅当 MCP 工具不可用时，才降级执行定向回传：',
     buildReturnCommand(sessionId),
-    '（多行正文请改用 --body-file <文件>。）',
+    '（多行正文请改用 --body-file <文件>。）发件方无收件箱，请勿对本来信调用 orca orchestration reply，否则会报 terminal_not_found。',
   ].join('\n')
 }
 
@@ -2170,6 +2181,10 @@ export type CleanupTargetRecord = {
   lastReasonText?: string
   /** Open item ids still blocking this chat (used for the minimal targeted cleanup). */
   openItemIds?: string[]
+  /** Sorted-unique fingerprint of the itemIds set last sent to this target. */
+  cleanupItemFingerprint?: string
+  /** Epoch ms of the last minimal-cleanup handoff actually sent to this target. */
+  cleanupSentAt?: number
   /** Epoch ms the target was quarantined (stopped auto-retrying). */
   quarantinedAt?: number
 }

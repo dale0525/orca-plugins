@@ -4,6 +4,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import {
   DECISION_TEXT_MAX_LENGTH,
+  MAX_HANDOFF_BODY_CHARS,
   WORKER_ROUTE_CLI_ARGS_USAGE_NOTE,
   WORKER_ROUTE_PROFILE_NAME_MAX_LENGTH,
   WORKER_ROUTE_WORKTREE_MAX_LENGTH,
@@ -58,6 +59,7 @@ export type ReportInput = {
   subject?: string
   kind: ReportKind
   sourceBot?: string
+  notify?: boolean
 }
 
 export type RequestDecisionInput = {
@@ -133,7 +135,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'taskflow_report',
     description:
-      '下游 Bot 汇报阶段进展 / 阻塞说明 / 最终交付的确定性回传工具。插件先校验 chatId 命中该编排会话名下活跃绑定（防伪造/串会话），再以 plugin:task-flow 身份向 binding.sessionId 发出 handoff 唤醒编排会话忠实转达 owner，并原子更新看板：final 写交付证据、progress/blocked 仅更最新摘要。下游自身不产生 open_bot_requests，任务结束后可正常关闭。回传消息带 [task-flow:report] 标识，编排会话应直接转达 owner，勿对 plugin:task-flow 回复、勿重复派单。',
+      '下游 Bot 汇报阶段进展 / 阻塞说明 / 最终交付的确定性回传工具。插件先校验 chatId 命中该编排会话名下活跃绑定（防伪造/串会话），再原子更新看板：final 写交付证据、progress/blocked 仅更最新摘要；progress 默认只更新看板摘要与绑定 currentAction 而不唤醒编排会话（传 notify=true 才唤醒），final/blocked 始终以 plugin:task-flow 身份发出 handoff 唤醒编排会话忠实转达 owner（显式 notify=false 对 final/blocked 安全忽略，不会吞掉交付）。下游自身不产生 open_bot_requests，任务结束后可正常关闭。回传消息带 [task-flow:report] 标识，编排会话应直接转达 owner，勿对 plugin:task-flow 回复、勿重复派单。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -146,9 +148,13 @@ const TOOL_DEFINITIONS = [
         kind: {
           type: 'string',
           enum: ['progress', 'final', 'blocked'],
-          description: "可选：回传类型，progress=阶段进展、final=最终交付（默认）、blocked=阻塞需介入",
+          description: "可选：回传类型，progress=阶段进展（默认不唤醒）、final=最终交付（默认）、blocked=阻塞需介入",
         },
         sourceBot: { type: 'string', maxLength: 128, description: '可选：来源 Bot 名称，缺省从命中绑定补齐' },
+        notify: {
+          type: 'boolean',
+          description: '可选：仅 progress 生效；progress 缺省 false 不唤醒，true 才唤醒编排会话。final/blocked 始终唤醒，显式 false 会被安全忽略',
+        },
       },
     },
   },
@@ -297,7 +303,13 @@ const MULTILINE_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]
 function textField(
   record: Record<string, unknown>,
   key: string,
-  options: { required?: boolean; max: number; multiline?: boolean; countCodePoints?: boolean },
+  options: {
+    required?: boolean
+    max: number
+    multiline?: boolean
+    countCodePoints?: boolean
+    tooLongError?: string
+  },
 ): ValidationResult<string | undefined> {
   const raw = record[key]
   if (raw === undefined || raw === null) {
@@ -308,7 +320,9 @@ function textField(
   const value = raw.trim()
   if (options.required && value.length === 0) return { ok: false, error: `${key} 不能为空` }
   const length = options.countCodePoints === true ? codePointLength(value) : value.length
-  if (length > options.max) return { ok: false, error: `${key} 超过长度上限 ${options.max}` }
+  if (length > options.max) {
+    return { ok: false, error: options.tooLongError ?? `${key} 超过长度上限 ${options.max}` }
+  }
   const control = options.multiline ? MULTILINE_CONTROL : SINGLE_LINE_CONTROL
   if (control.test(value)) return { ok: false, error: `${key} 含非法控制字符` }
   return { ok: true, value }
@@ -339,7 +353,12 @@ export function validateDispatchInput(raw: unknown): ValidationResult<DispatchIn
   if (!targetBot.ok) return targetBot
   const roleTopic = textField(raw, 'roleTopic', { required: true, max: 200 })
   if (!roleTopic.ok) return roleTopic
-  const body = textField(raw, 'body', { required: true, max: 8000, multiline: true })
+  const body = textField(raw, 'body', {
+    required: true,
+    max: MAX_HANDOFF_BODY_CHARS,
+    multiline: true,
+    tooLongError: `body 超过安全投递上限 ${MAX_HANDOFF_BODY_CHARS} 字，请压缩正文或落盘后引用文件路径`,
+  })
   if (!body.ok) return body
   const chatId = textField(raw, 'chatId', { max: 128 })
   if (!chatId.ok) return chatId
@@ -363,7 +382,7 @@ export function validateDispatchInput(raw: unknown): ValidationResult<DispatchIn
 
 export function validateReportInput(raw: unknown): ValidationResult<ReportInput> {
   if (!isRecord(raw)) return { ok: false, error: '入参必须是 JSON 对象' }
-  const unknown = rejectUnknownKeys(raw, ['sessionId', 'chatId', 'body', 'subject', 'kind', 'sourceBot'])
+  const unknown = rejectUnknownKeys(raw, ['sessionId', 'chatId', 'body', 'subject', 'kind', 'sourceBot', 'notify'])
   if (unknown) return { ok: false, error: unknown }
   const sessionId = textField(raw, 'sessionId', { required: true, max: 128 })
   if (!sessionId.ok) return sessionId
@@ -375,6 +394,9 @@ export function validateReportInput(raw: unknown): ValidationResult<ReportInput>
   if (!subject.ok) return subject
   const sourceBot = textField(raw, 'sourceBot', { max: 128 })
   if (!sourceBot.ok) return sourceBot
+  if (raw.notify !== undefined && raw.notify !== null && typeof raw.notify !== 'boolean') {
+    return { ok: false, error: 'notify 必须是布尔值' }
+  }
   let kind: ReportKind = 'final'
   if (raw.kind !== undefined && raw.kind !== null) {
     if (raw.kind !== 'progress' && raw.kind !== 'final' && raw.kind !== 'blocked') {
@@ -391,6 +413,7 @@ export function validateReportInput(raw: unknown): ValidationResult<ReportInput>
       ...(subject.value ? { subject: subject.value } : {}),
       kind,
       ...(sourceBot.value ? { sourceBot: sourceBot.value } : {}),
+      ...(typeof raw.notify === 'boolean' ? { notify: raw.notify } : {}),
     },
   }
 }
@@ -474,6 +497,7 @@ export function validateAnswerDecisionInput(raw: unknown): ValidationResult<Answ
     max: DECISION_TEXT_MAX_LENGTH,
     multiline: true,
     countCodePoints: true,
+    tooLongError: `answer 超过安全投递上限 ${DECISION_TEXT_MAX_LENGTH} 字，请压缩正文或落盘后引用文件路径`,
   })
   if (!answer.ok) return answer
   return {
@@ -634,11 +658,12 @@ export function buildDecisionHandoffBody(decision: {
   multi?: boolean
   context?: string
 }): string {
+  // One compact machine-readable structure only: no prose list + pretty JSON double copy.
   const payload = {
     decisionId: decision.decisionId,
     sessionId: decision.sessionId,
-    targetChatId: decision.targetChatId,
-    targetBot: decision.targetBot,
+    sourceBot: decision.targetBot,
+    sourceChatId: decision.targetChatId,
     ask: decision.ask,
     options: decision.options,
     ...(decision.recommended ? { recommended: decision.recommended } : {}),
@@ -648,17 +673,8 @@ export function buildDecisionHandoffBody(decision: {
   const optionArgs = decision.options.map((option) => ` --option '${option.label.replace(/'/g, `'\\''`)}'`).join('')
   return [
     `[task-flow:decision] 待拍板决策 ${decision.decisionId}`,
-    '',
-    `来源下游会话：${decision.targetChatId}（${decision.targetBot}）`,
-    `问题：${decision.ask}`,
-    ...(decision.options.length > 0
-      ? [`选项：${decision.options.map((option) => `${option.label}${option.detail ? `（${option.detail}）` : ''}`).join(' / ')}`]
-      : []),
-    ...(decision.recommended ? [`推荐：${decision.recommended}`] : []),
-    ...(decision.context ? [`背景：${decision.context}`] : []),
-    '',
     '```json',
-    JSON.stringify(payload, null, 2),
+    JSON.stringify(payload),
     '```',
     '',
     '请在编排会话内创建标准「待你确认」卡片（不要在下游会话建 needs-you）：',
@@ -668,7 +684,6 @@ export function buildDecisionHandoffBody(decision: {
     '3. owner 拍板后调用 MCP 工具 taskflow_answer_decision，传入 decisionId 与 answer，把结果路由回原下游会话。',
   ].join('\n')
 }
-
 export function buildDecisionHandoffSubject(decision: { decisionId: string; ask: string }): string {
   return `[task-flow:decision] 待拍板：${decision.ask.slice(0, 60)}（${decision.decisionId}）`
 }

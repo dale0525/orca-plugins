@@ -3,12 +3,14 @@ import { test } from 'node:test'
 import {
   CLEANUP_RETRY_BACKOFF_MS,
   MAX_CLEANUP_ATTEMPTS,
+  MINIMAL_CLEANUP_RETRY_BACKOFF_MS,
   WAIT_ITEMS_GRACE_MS,
   backoffDelayMs,
   classifyCloseRefusalV2,
   decideCardConvergence,
   decideTargetAction,
   legacyReasonKindForCategory,
+  minimalCleanupFingerprint,
   reasonTextForCategory,
   sanitizeReasonText,
   safetyRedlineReasons,
@@ -73,29 +75,103 @@ test('精准关项：0 worker / 无 needs-you 且仍有开放 Item → send_mini
   assert.deepEqual(action, { action: 'send_minimal_cleanup', itemIds: ['item-1', 'item-2'] })
 })
 
-test('精准关项：发出后在宽限期内 wait_items，超时后允许重发，3 次耗尽仍持有开放 Item → block_safety', () => {
+test('精准关项：同 itemIds 60s 内不重发，5 分钟退避期满才允许第 2 次发送', () => {
   const pending = readiness({ openItemsCount: 1, openItemIds: ['item-9'] })
-  const waiting = decideTargetAction({
-    readiness: pending,
-    attempts: 1,
-    now: NOW + WAIT_ITEMS_GRACE_MS - 1,
-    startedAt: NOW,
-  })
-  assert.equal(waiting.action, 'wait_items')
-  assert.deepEqual(waiting.action === 'wait_items' ? waiting.itemIds : [], ['item-9'])
-  assert.equal(waiting.action === 'wait_items' ? waiting.nextCheckAt : 0, NOW + WAIT_ITEMS_GRACE_MS)
+  const fingerprint = minimalCleanupFingerprint(['item-9'])
+  assert.deepEqual([...MINIMAL_CLEANUP_RETRY_BACKOFF_MS], [5 * 60_000, 15 * 60_000])
+
+  for (const delta of [WAIT_ITEMS_GRACE_MS - 1, WAIT_ITEMS_GRACE_MS, 5 * 60_000 - 1]) {
+    const waiting = decideTargetAction({
+      readiness: pending,
+      attempts: 1,
+      cleanupItemFingerprint: fingerprint,
+      cleanupSentAt: NOW,
+      now: NOW + delta,
+      startedAt: NOW,
+    })
+    assert.equal(waiting.action, 'wait_items', `delta=${delta}`)
+    assert.deepEqual(waiting.action === 'wait_items' ? waiting.itemIds : [], ['item-9'])
+    assert.equal(waiting.action === 'wait_items' ? waiting.nextCheckAt : 0, NOW + 5 * 60_000)
+  }
 
   const resend = decideTargetAction({
     readiness: pending,
     attempts: 1,
-    now: NOW + WAIT_ITEMS_GRACE_MS,
+    cleanupItemFingerprint: fingerprint,
+    cleanupSentAt: NOW,
+    now: NOW + 5 * 60_000,
     startedAt: NOW,
   })
   assert.deepEqual(resend, { action: 'send_minimal_cleanup', itemIds: ['item-9'] })
+})
 
+test('精准关项：第 2 次发送后同集合 15 分钟内不重发，期满才允许第 3 次发送', () => {
+  const pending = readiness({ openItemsCount: 1, openItemIds: ['item-9'] })
+  const fingerprint = minimalCleanupFingerprint(['item-9'])
+  const waiting = decideTargetAction({
+    readiness: pending,
+    attempts: 2,
+    cleanupItemFingerprint: fingerprint,
+    cleanupSentAt: NOW,
+    now: NOW + 15 * 60_000 - 1,
+    startedAt: NOW,
+  })
+  assert.equal(waiting.action, 'wait_items')
+  assert.equal(waiting.action === 'wait_items' ? waiting.nextCheckAt : 0, NOW + 15 * 60_000)
+  const resend = decideTargetAction({
+    readiness: pending,
+    attempts: 2,
+    cleanupItemFingerprint: fingerprint,
+    cleanupSentAt: NOW,
+    now: NOW + 15 * 60_000,
+    startedAt: NOW,
+  })
+  assert.deepEqual(resend, { action: 'send_minimal_cleanup', itemIds: ['item-9'] })
+})
+
+test('精准关项：itemIds 集合变化（忽略顺序/重复）可立即重发', () => {
+  const before = minimalCleanupFingerprint(['item-9'])
+  assert.equal(minimalCleanupFingerprint(['item-9', 'item-9']), before, 'duplicates do not change the set')
+  const changed = decideTargetAction({
+    readiness: readiness({ openItemsCount: 2, openItemIds: ['item-10', 'item-9'] }),
+    attempts: 1,
+    cleanupItemFingerprint: before,
+    cleanupSentAt: NOW,
+    now: NOW + 1_000,
+    startedAt: NOW,
+  })
+  assert.deepEqual(changed, {
+    action: 'send_minimal_cleanup',
+    itemIds: ['item-10', 'item-9'],
+  })
+  const reordered = decideTargetAction({
+    readiness: readiness({ openItemsCount: 2, openItemIds: ['item-9', 'item-10'] }),
+    attempts: 1,
+    cleanupItemFingerprint: minimalCleanupFingerprint(['item-10', 'item-9']),
+    cleanupSentAt: NOW,
+    now: NOW + 1_000,
+    startedAt: NOW,
+  })
+  assert.equal(reordered.action, 'wait_items', 'a reordered same set is not a change')
+})
+
+test('精准关项：3 次耗尽仍持有开放 Item → block_safety', () => {
+  const pending = readiness({ openItemsCount: 1, openItemIds: ['item-9'] })
+  const fingerprint = minimalCleanupFingerprint(['item-9'])
+  const inGrace = decideTargetAction({
+    readiness: pending,
+    attempts: MAX_CLEANUP_ATTEMPTS,
+    cleanupItemFingerprint: fingerprint,
+    cleanupSentAt: NOW,
+    now: NOW + WAIT_ITEMS_GRACE_MS - 1,
+    startedAt: NOW,
+  })
+  assert.equal(inGrace.action, 'wait_items')
   const exhausted = decideTargetAction({
     readiness: pending,
     attempts: MAX_CLEANUP_ATTEMPTS,
+    cleanupItemFingerprint: fingerprint,
+    cleanupSentAt: NOW,
     now: NOW + WAIT_ITEMS_GRACE_MS,
     startedAt: NOW,
   })
