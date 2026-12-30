@@ -20,6 +20,7 @@ import {
   type TaskFlowMcpTools,
   type ToolResult,
 } from '../src/mcp.ts'
+import { NO_REPLY_HINT } from '../src/protocol.ts'
 
 function fakeTools(overrides: Partial<TaskFlowMcpTools> = {}): TaskFlowMcpTools & { calls: unknown[] } {
   const calls: unknown[] = []
@@ -335,6 +336,57 @@ test('decision handoff body carries the machine-readable payload and standard ca
   })
   assert.equal(body.includes('来源下游会话：'), false, 'the old prose duplicate is gone')
   assert.doesNotMatch(body, /\n\s+"decisionId"/, 'no pretty-printed duplicate JSON')
+})
+
+test('decision handoff card steps use placeholders instead of repeating ask/context/option labels', () => {
+  const body = buildDecisionHandoffBody({
+    decisionId: 'dec-slim',
+    sessionId: 'chat-root',
+    targetChatId: 'chat-pm',
+    targetBot: 'PM',
+    ask: '是否采用方案甲',
+    options: [{ label: '方案甲A', detail: '细节甲' }, { label: '方案甲B' }],
+    recommended: '方案甲A',
+    multi: true,
+    context: '背景摘要ZZZ',
+  })
+  const jsonMatch = body.match(/```json\n([^\n]+)\n```/)
+  assert.ok(jsonMatch, 'compact JSON payload present')
+  assert.deepEqual(JSON.parse(jsonMatch![1]!), {
+    decisionId: 'dec-slim',
+    sessionId: 'chat-root',
+    sourceBot: 'PM',
+    sourceChatId: 'chat-pm',
+    ask: '是否采用方案甲',
+    options: [{ label: '方案甲A', detail: '细节甲' }, { label: '方案甲B' }],
+    recommended: '方案甲A',
+    multi: true,
+    context: '背景摘要ZZZ',
+  })
+  const steps = body.slice((jsonMatch!.index ?? 0) + jsonMatch![0]!.length)
+  assert.match(steps, /<ask>/)
+  assert.match(steps, /<context摘要>/)
+  assert.match(steps, /<option\.label>/)
+  assert.match(steps, /\[--recommended <1-based>\]/)
+  assert.match(steps, /\[--multi\]/)
+  assert.match(steps, /recommended/)
+  assert.match(steps, /multi: true/)
+  assert.ok(
+    steps.includes('不要把 `(recommended)` 写进 option label'),
+    'card steps explicitly forbid writing (recommended) into option labels',
+  )
+  assert.equal(
+    body.includes(NO_REPLY_HINT),
+    false,
+    'the central send layer appends the no-reply hint; the body must not duplicate it',
+  )
+  assert.equal(steps.includes('是否采用方案甲'), false, 'card steps do not repeat ask')
+  assert.equal(steps.includes('背景摘要ZZZ'), false, 'card steps do not repeat context')
+  assert.equal(steps.includes('方案甲A'), false, 'card steps do not repeat option labels')
+  assert.equal(steps.includes('方案甲B'), false, 'card steps do not repeat option labels')
+  assert.match(steps, /1 decisionId = 1 Item/)
+  assert.match(steps, /taskflow_answer_decision/)
+  assert.match(steps, /decisionId 与 answer/)
 })
 
 test('dispatch/answer_decision tool descriptions point downstream at a targeted send --to, never reply', async () => {
