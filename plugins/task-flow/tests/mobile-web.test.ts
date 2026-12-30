@@ -197,7 +197,7 @@ function apiHandlers(calls: { name: string; input: unknown }[]): MobileWebHandle
 function baseDeps(overrides: Partial<MobileWebDeps> = {}): MobileWebDeps {
   return {
     handlers: apiHandlers([]),
-    version: '0.18.0',
+    version: '0.18.1',
     staticRoot: FIXTURE,
     interfaces: { en0: [{ address: '192.168.1.20', family: 'IPv4', internal: false } as never] },
     hostname: 'test-mac',
@@ -233,14 +233,14 @@ test('static whitelist serves assets with version substitution, security headers
 
     const sw = await request(port, '/sw.js')
     assert.equal(sw.status, 200)
-    assert.ok(sw.text.includes('"0.18.0"'))
+    assert.ok(sw.text.includes('"0.18.1"'))
     assert.equal(sw.text.includes('__TASK_FLOW_VERSION__'), false)
     assert.equal(sw.headers['cache-control'], 'no-cache')
     assert.match(String(sw.headers['content-type']), /javascript/)
 
     const manifest = await request(port, '/manifest.webmanifest')
     assert.equal(manifest.status, 200)
-    assert.ok(manifest.text.includes('0.18.0'))
+    assert.ok(manifest.text.includes('0.18.1'))
     assert.match(String(manifest.headers['content-type']), /manifest\+json/)
 
     const js = await request(port, '/app.js')
@@ -285,7 +285,7 @@ test('API routes delegate to injected handlers and keep JSON no-store without CO
   try {
     const health = await request(port, '/api/health')
     assert.equal(health.status, 200)
-    assert.deepEqual(health.json(), { ok: true, version: '0.18.0', port })
+    assert.deepEqual(health.json(), { ok: true, version: '0.18.1', port })
     assert.equal(health.headers['cache-control'], 'no-store')
     assert.equal(health.headers['access-control-allow-origin'], undefined)
 
@@ -977,7 +977,7 @@ test('runtime hot-toggles the mobile listener, notifies in three states and rebu
 
     const health = await request(port, '/api/health')
     assert.equal(health.status, 200)
-    assert.deepEqual(health.json(), { ok: true, version: '0.18.0', port })
+    assert.deepEqual(health.json(), { ok: true, version: '0.18.1', port })
 
     await worker.request('taskflow.saveSettings', { mobileWebPort: nextPort })
     await waitUntil(async () => {

@@ -20,6 +20,7 @@ import {
   type TaskFlowMcpTools,
   type ToolResult,
 } from '../src/mcp.ts'
+import { NO_REPLY_HINT } from '../src/protocol.ts'
 
 function fakeTools(overrides: Partial<TaskFlowMcpTools> = {}): TaskFlowMcpTools & { calls: unknown[] } {
   const calls: unknown[] = []
@@ -370,6 +371,15 @@ test('decision handoff card steps use placeholders instead of repeating ask/cont
   assert.match(steps, /\[--multi\]/)
   assert.match(steps, /recommended/)
   assert.match(steps, /multi: true/)
+  assert.ok(
+    steps.includes('不要把 `(recommended)` 写进 option label'),
+    'card steps explicitly forbid writing (recommended) into option labels',
+  )
+  assert.equal(
+    body.includes(NO_REPLY_HINT),
+    false,
+    'the central send layer appends the no-reply hint; the body must not duplicate it',
+  )
   assert.equal(steps.includes('是否采用方案甲'), false, 'card steps do not repeat ask')
   assert.equal(steps.includes('背景摘要ZZZ'), false, 'card steps do not repeat context')
   assert.equal(steps.includes('方案甲A'), false, 'card steps do not repeat option labels')
