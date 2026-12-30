@@ -36,7 +36,7 @@ import type {
   WorkerReleaseResult,
   WorkerRoutesProbeError,
 } from './protocol.ts'
-import { validateWorkerRouteWorktree } from './protocol.ts'
+import { NO_REPLY_HINT, validateWorkerRouteWorktree } from './protocol.ts'
 
 export type ExecFileResult = { stdout: string; stderr: string; code: number; timedOut?: boolean }
 export type ExecFileFn = (
@@ -746,6 +746,8 @@ export type OrcaCli = {
   terminalListVisualLayouts(): Promise<RawTerminalTopology | null>
   gitProbe(path: string): Promise<GitProbe>
   readBindings(path: string): Promise<BindingRow[]>
+  /** Same read, but distinguishes a successful read from a missing/unreadable file. */
+  readBindingsChecked?(path: string): Promise<{ ok: boolean; rows: BindingRow[] }>
   stopWorker(dispatchId: string, options?: WorkerMutationOptions): Promise<boolean>
   /**
    * `orca orchestration worker-release --json`: the CLI's own answer, not just an exit code. A
@@ -1124,8 +1126,9 @@ export function isUnsupportedCloseChatsAnswer(input: {
   return false
 }
 
-const SENSITIVE_KEY_NAMES =
-  'api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|secret|password|passwd|pass|token|credential(?:s)?|authorization|proxy-authorization|bearer|key|path|路径|密钥|令牌|密码|口令|凭据|凭证|授权|私钥'
+const CREDENTIAL_KEY_NAMES =
+  'api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|secret|password|passwd|pass|token|credential(?:s)?|authorization|proxy-authorization|bearer|key|密钥|令牌|密码|口令|凭据|凭证|授权|私钥'
+const SENSITIVE_KEY_NAMES = `${CREDENTIAL_KEY_NAMES}|path|路径`
 /** Complete authorization headers first, so a generic key:value rule never leaves the token behind. */
 const AUTHORIZATION_HEADER_PATTERN =
   /\b((?:Proxy-)?Authorization)\s*[:：]\s*(?!(?:\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]|(?:Bearer|Basic|Token)\s+\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]))(?:(?:Bearer|Basic|Token)\s+)?(?:"[^"\\\r\n]*"|'[^'\\\r\n]*'|[^\s,;，；)）\]}"']+)/i
@@ -1138,6 +1141,12 @@ const SENSITIVE_JSON_KEY_VALUE_GLOBAL = new RegExp(SENSITIVE_JSON_KEY_VALUE_SOUR
 const SENSITIVE_KEY_VALUE_SOURCE = `(^|[\\s,;，；、|"'\`(\\[（{:=：\\u4e00-\\u9fff])((?:${SENSITIVE_KEY_NAMES})\\s*(?:=|:|：)\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、)）\\]}"']+)`
 const SENSITIVE_KEY_VALUE_PATTERN = new RegExp(SENSITIVE_KEY_VALUE_SOURCE, 'i')
 const SENSITIVE_KEY_VALUE_GLOBAL = new RegExp(SENSITIVE_KEY_VALUE_SOURCE, 'gi')
+const CREDENTIAL_JSON_KEY_VALUE_SOURCE = `(["'](?:${CREDENTIAL_KEY_NAMES})["']\\s*[:：]\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、)）\\]}]+)`
+const CREDENTIAL_JSON_KEY_VALUE_GLOBAL = new RegExp(CREDENTIAL_JSON_KEY_VALUE_SOURCE, 'gi')
+const CREDENTIAL_KEY_VALUE_SOURCE = `(^|[\\s,;，；、|"'\`(\\[（{:=：\\u4e00-\\u9fff])((?:${CREDENTIAL_KEY_NAMES})\\s*(?:=|:|：)\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、)）\\]}"']+)`
+const CREDENTIAL_KEY_VALUE_GLOBAL = new RegExp(CREDENTIAL_KEY_VALUE_SOURCE, 'gi')
+const COMMAND_FAILED_GLOBAL = /\bcommand failed\b[^\r\n]*/gi
+const APPLICATIONS_PATH_GLOBAL = /\/Applications\b[^\s"'`<>|，。；？！、（）【】「」,;!?():：]*/gi
 const CREDENTIAL_TOKEN_PATTERN = /\b(?:sk|ghp|gho|ghs|ghu|glpat|xox[baprs])[-_][A-Za-z0-9_-]{8,}\b/i
 const CREDENTIAL_TOKEN_GLOBAL = /\b(?:sk|ghp|gho|ghs|ghu|glpat|xox[baprs])[-_][A-Za-z0-9_-]{8,}\b/gi
 const BEARER_TOKEN_PATTERN = /\bBearer\s+[A-Za-z0-9._~+\/=-]{4,}/i
@@ -1208,6 +1217,28 @@ export function redactSensitiveText(text: string): string {
     },
   )
   out = out.replace(SENSITIVE_PATH_GLOBAL, (_match, prefix: string) => `${prefix}[路径已脱敏]`)
+  out = out.replace(APPLICATIONS_PATH_GLOBAL, '[路径已脱敏]')
+  out = out.replace(COMMAND_FAILED_GLOBAL, '[命令已脱敏]')
+  return out
+}
+
+/**
+ * Redacts only credentials / secret key-values / tokens, leaving local repository paths untouched.
+ * Dispatch bodies legitimately name project paths such as `/workspace/...`; treating those as secrets
+ * would corrupt the task the downstream bot must execute.
+ */
+export function redactCredentialText(text: string): string {
+  let out = String(text ?? '')
+  if (!out) return out
+  out = out.replace(AUTHORIZATION_HEADER_GLOBAL, (_match, header: string) => `${header}: [已脱敏]`)
+  out = out.replace(BEARER_TOKEN_GLOBAL, 'Bearer [已脱敏]')
+  out = out.replace(CREDENTIAL_JSON_KEY_VALUE_GLOBAL, (_match, prefix: string, value: string) => {
+    const quote = value.startsWith('"') ? '"' : value.startsWith("'") ? "'" : ''
+    return `${prefix}${quote}[已脱敏]${quote}`
+  })
+  out = out.replace(CREDENTIAL_KEY_VALUE_GLOBAL, (_match, prefix: string, label: string) => `${prefix}${label}[已脱敏]`)
+  out = out.replace(CREDENTIAL_TOKEN_GLOBAL, '[凭据已脱敏]')
+  out = out.replace(JWT_GLOBAL, '[凭据已脱敏]')
   return out
 }
 
@@ -1220,6 +1251,21 @@ export function leaksInternalPathOrCommand(text: string): boolean {
   if (SENSITIVE_JSON_KEY_VALUE_PATTERN.test(text)) return true
   if (SENSITIVE_KEY_VALUE_PATTERN.test(text)) return true
   return false
+}
+
+/** True when a plugin handoff body already carries a no-reply hint (canonical or equivalent). */
+export function hasNoReplyHint(body: string): boolean {
+  const text = String(body ?? '')
+  if (text.includes(NO_REPLY_HINT)) return true
+  if (/请勿(?:对本来信)?调用\s*`?orca orchestration reply`?/i.test(text)) return true
+  if (/勿对\s*plugin:task-flow\s*回复/i.test(text)) return true
+  return false
+}
+
+/** Appends the canonical no-inbox no-reply hint exactly once to a plugin handoff body. */
+export function withNoReplyHint(body: string): string {
+  if (hasNoReplyHint(body)) return body
+  return body.length > 0 ? `${body}\n\n${NO_REPLY_HINT}` : NO_REPLY_HINT
 }
 
 /**
@@ -1557,6 +1603,8 @@ export function parseBindingTable(markdown: string): BindingRow[] {
   return rows
 }
 
+type BindingsReadResult = { ok: true; rows: BindingRow[] } | { ok: false; rows: BindingRow[] }
+
 export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
   const execFile = options.execFile ?? createExecFile(options.platform, options.env)
   const binary = resolveOrcaBinary({
@@ -1582,6 +1630,37 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
    * round, and an unchanged file never needs to be re-read or re-parsed.
    */
   let bindingsCache: { path: string; mtimeMs: number; size: number; rows: BindingRow[] } | null = null
+  const readBindingsResult = async (path: string): Promise<BindingsReadResult> => {
+    try {
+      // A `stat` first keeps a huge or special file from being read at all, and lets an unchanged
+      // file reuse the parsed rows without touching disk.
+      const info = await stat(path)
+      if (!info.isFile() || info.size > MAX_BINDING_FILE_BYTES) {
+        bindingsCache = null
+        return { ok: false, rows: [] }
+      }
+      if (
+        bindingsCache &&
+        bindingsCache.path === path &&
+        bindingsCache.mtimeMs === info.mtimeMs &&
+        bindingsCache.size === info.size
+      ) {
+        // Hand out shallow copies, so a caller mutating a row never poisons the cache.
+        return { ok: true, rows: bindingsCache.rows.map((row) => ({ ...row })) }
+      }
+      const text = await readFile(path, 'utf8')
+      if (Buffer.byteLength(text, 'utf8') > MAX_BINDING_FILE_BYTES) {
+        bindingsCache = null
+        return { ok: false, rows: [] }
+      }
+      const rows = parseBindingTable(text)
+      bindingsCache = { path, mtimeMs: info.mtimeMs, size: info.size, rows }
+      return { ok: true, rows: rows.map((row) => ({ ...row })) }
+    } catch {
+      bindingsCache = null
+      return { ok: false, rows: [] }
+    }
+  }
   /** The last outcome of each read-only probe (see `OrcaCli.probeFailures`). */
   const probeFailed = { workerList: false, inbox: false, worktreePs: false }
   /** Cached after the first「unknown command」answer: an older Orca has no `bot chats close`. */
@@ -2404,35 +2483,11 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       return limiter.run('background', () => probeGit(execFile, path, Math.min(timeoutMs, GIT_TIMEOUT_MS)))
     },
     async readBindings(path) {
-      try {
-        // A `stat` first keeps a huge or special file from being read at all, and lets an unchanged
-        // file reuse the parsed rows without touching disk.
-        const info = await stat(path)
-        if (!info.isFile() || info.size > MAX_BINDING_FILE_BYTES) {
-          bindingsCache = null
-          return []
-        }
-        if (
-          bindingsCache &&
-          bindingsCache.path === path &&
-          bindingsCache.mtimeMs === info.mtimeMs &&
-          bindingsCache.size === info.size
-        ) {
-          // Hand out shallow copies, so a caller mutating a row never poisons the cache.
-          return bindingsCache.rows.map((row) => ({ ...row }))
-        }
-        const text = await readFile(path, 'utf8')
-        if (Buffer.byteLength(text, 'utf8') > MAX_BINDING_FILE_BYTES) {
-          bindingsCache = null
-          return []
-        }
-        const rows = parseBindingTable(text)
-        bindingsCache = { path, mtimeMs: info.mtimeMs, size: info.size, rows }
-        return rows.map((row) => ({ ...row }))
-      } catch {
-        bindingsCache = null
-        return []
-      }
+      const result = await readBindingsResult(path)
+      return result.ok ? result.rows : []
+    },
+    async readBindingsChecked(path) {
+      return await readBindingsResult(path)
     },
     async stopWorker(dispatchId, mutationOptions) {
       assertWorkerPayloadSupported('worker-stop', mutationOptions)
@@ -2499,7 +2554,11 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       const dir = await mkdtemp(join(options.tmpDir ?? tmpdir(), 'task-flow-body-'))
       const bodyPath = join(dir, 'body.md')
       try {
-        await writeFile(bodyPath, input.body, { encoding: 'utf8', mode: 0o600 })
+        // `sendHandoff` is the plugin identity (`plugin:task-flow`, no inbox): every handoff it sends
+        // must tell the recipient not to `orca orchestration reply`, appended centrally and idempotently.
+        const body =
+          (input.type ?? 'handoff') === 'handoff' ? withNoReplyHint(input.body) : input.body
+        await writeFile(bodyPath, body, { encoding: 'utf8', mode: 0o600 })
         const args = [
           'orchestration',
           'send',

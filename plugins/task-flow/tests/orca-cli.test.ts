@@ -9,6 +9,7 @@ import {
   ConcurrencyLimiter,
   containsSensitiveText,
   createOrcaCli,
+  redactCredentialText,
   redactSensitiveText,
   CLOSE_CHATS_BATCH_SIZE,
   DEFAULT_MAX_CONCURRENT_CLI,
@@ -17,6 +18,8 @@ import {
   escapeCmdArgument,
   escapeCmdCommand,
   hasAmbiguousUnquotedPathBoundary,
+  hasNoReplyHint,
+  withNoReplyHint,
   hasCommandControlChars,
   messageIdOf,
   parseBindingTable,
@@ -34,7 +37,7 @@ import {
   type ExecFileResult,
 } from '../src/orca-cli.ts'
 import type { WorkerReleaseResult } from '../src/protocol.ts'
-import { buildReturnCommandHint, workerModelOf } from '../src/protocol.ts'
+import { NO_REPLY_HINT, buildReturnCommandHint, workerModelOf } from '../src/protocol.ts'
 
 type CallOptions = { timeoutMs: number; maxBuffer?: number; env?: Record<string, string | undefined> }
 type Call = { file: string; args: string[]; options: CallOptions }
@@ -159,7 +162,7 @@ test('a multi-line handoff body travels through a temporary --body-file that is 
     const result = await cli.sendHandoff({ bot: 'Bot Name', chat: 'new', subject: '主题', body, type: 'handoff' })
     assert.equal(result.ok, true)
     assert.equal(result.message, 'chat-new')
-    assert.equal(bodySeen, body)
+    assert.equal(bodySeen, `${body}\n\n${NO_REPLY_HINT}`)
     assert.equal(bodyMode, 0o600, 'the temporary body file is owner-only')
     assert.ok(existsSync(bodyPath) === false, 'the temporary body file is removed')
     const args = calls[0]?.args ?? []
@@ -1397,6 +1400,8 @@ test('the 1:N binding table parses its new header and normalises waiting_bot to 
 test('a missing binding file is skipped safely', async () => {
   const cli = createOrcaCli({ execFile: fakeExec(() => ok('')).execFile })
   assert.deepEqual(await cli.readBindings('/definitely/not/here/session-bindings.md'), [])
+  const checked = await cli.readBindingsChecked?.('/definitely/not/here/session-bindings.md')
+  assert.equal(checked?.ok, false, 'a missing file is a failed probe, not an empty table')
 })
 
 test('a real binding file is read read-only', async () => {
@@ -1411,6 +1416,9 @@ test('a real binding file is read read-only', async () => {
     const cli = createOrcaCli({ execFile: fakeExec(() => ok('')).execFile })
     const rows = await cli.readBindings(path)
     assert.deepEqual(rows, [{ sessionId: 'chat-a', status: 'active', targetChatId: 'chat-b' }])
+    const checked = await cli.readBindingsChecked?.(path)
+    assert.equal(checked?.ok, true)
+    assert.deepEqual(checked?.rows, rows)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -3434,6 +3442,86 @@ test('R4 B/C paired quotes and curly quotes redact whole paths idempotently and 
     assert.equal(containsSensitiveText(once), false, `redacted text not sensitive: ${once}`)
   }
   assert.equal(redactSensitiveText(redactSensitiveText(redactSensitiveText('访问“/tmp/配置.json”'))), '访问“[路径已脱敏]”')
+})
+
+test('report redaction preserves prose while removing paths, secrets and failed-command lines', () => {
+  const input = [
+    '任务主体：接口已修复，详见 /workspace/orca-plugins/plugins/task-flow。',
+    '配置 token=SENSITIVE_TOKEN_VALUE 密码：SYN_PW_VALUE',
+    'Command failed: orca bot chats close --json /Applications/Orca.app/Contents/MacOS/orca',
+    '裸目录 /Applications 也需要脱敏',
+    '结尾：请继续验收。',
+  ].join('\n')
+  const redacted = redactSensitiveText(input)
+  assert.ok(redacted.includes('任务主体：接口已修复'), 'prose survives in-place redaction')
+  assert.ok(redacted.includes('结尾：请继续验收。'))
+  for (const secret of [
+    'SENSITIVE_TOKEN_VALUE',
+    'SYN_PW_VALUE',
+    '/workspace/orca-plugins',
+    '/Applications',
+    'Command failed',
+  ]) {
+    assert.equal(redacted.includes(secret), false, `redaction removes ${secret}`)
+  }
+  assert.match(redacted, /\[路径已脱敏\]/)
+  assert.match(redacted, /\[命令已脱敏\]/)
+  assert.equal(containsSensitiveText(redacted), false)
+  assert.equal(redactSensitiveText(redacted), redacted, 'redaction is idempotent')
+})
+
+test('dispatch credential redaction never erases legitimate repository paths', () => {
+  const body =
+    '请在 /workspace/orca-plugins 修复，路径：/Users/alice/private/repo；token=DISPATCH_SECRET，Authorization: Bearer BEARER_SECRET，{"password":"JSON_SECRET"}'
+  const redacted = redactCredentialText(body)
+  assert.ok(redacted.includes('/workspace/orca-plugins'), 'legal project path is preserved')
+  assert.ok(redacted.includes('/Users/alice/private/repo'), 'path key-value is preserved for dispatch')
+  for (const secret of ['DISPATCH_SECRET', 'BEARER_SECRET', 'JSON_SECRET']) {
+    assert.equal(redacted.includes(secret), false, `credential ${secret} is redacted`)
+  }
+  assert.equal(redactCredentialText(redacted), redacted, 'credential redaction is idempotent')
+  assert.ok(
+    redactSensitiveText(body).includes('路径已脱敏'),
+    'full redaction still removes paths for person-facing surfaces',
+  )
+})
+
+test('sendHandoff appends NO_REPLY_HINT idempotently only to plugin handoffs', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'task-flow-cli-hint-'))
+  const bodies: string[] = []
+  const { execFile, calls } = fakeExec((_file, args) => {
+    const index = args.indexOf('--body-file')
+    if (index >= 0) bodies.push(readFileSync(args[index + 1] ?? '', 'utf8'))
+    const textIndex = args.indexOf('--text')
+    if (textIndex >= 0) bodies.push(args[textIndex + 1] ?? '')
+    return ok(JSON.stringify({ ok: true, result: { chatId: 'chat-pm' } }))
+  })
+  const cli = createOrcaCli({ execFile, tmpDir: root })
+  try {
+    await cli.sendHandoff({ bot: 'PM', chat: 'chat-pm', subject: 's', body: '普通正文', type: 'handoff' })
+    assert.equal(bodies[0], `普通正文\n\n${NO_REPLY_HINT}`)
+
+    await cli.sendHandoff({ bot: 'PM', chat: 'chat-pm', subject: 's', body: `已有\n\n${NO_REPLY_HINT}` })
+    assert.equal(bodies[1], `已有\n\n${NO_REPLY_HINT}`, 'canonical hint is never duplicated')
+
+    const dispatchBody = `做调研\n\n${buildReturnCommandHint('orca_session_id:CHAT-ROOT')}`
+    await cli.sendHandoff({ bot: 'PM', chat: 'chat-pm', subject: 's', body: dispatchBody })
+    assert.equal(bodies[2], dispatchBody, 'equivalent dispatch guidance is left untouched')
+    assert.ok(hasNoReplyHint(dispatchBody))
+    assert.equal(withNoReplyHint(withNoReplyHint('正文')), withNoReplyHint('正文'))
+
+    const sent = await cli.agentSend('chat-pm', '普通 Bot 间消息')
+    assert.equal(sent.ok, true)
+    assert.equal(
+      calls.every((call) =>
+        call.args.every((arg) => !arg.includes('请勿对本来信') && !arg.includes(NO_REPLY_HINT)),
+      ),
+      true,
+      'ordinary bot-to-bot mail never gets the plugin no-reply hint',
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test('R4 E botListChecked validates strict bots array rows', async () => {

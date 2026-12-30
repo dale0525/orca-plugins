@@ -2685,7 +2685,7 @@ test('every watchdog nudge and escalation tells the bot not to reply', () => {
   })
   const handoff = handoffPlan.actions.find((action) => action.kind === 'send_handoff')
   if (handoff?.kind !== 'send_handoff') return assert.fail('expected one watchdog handoff')
-  assert.ok(handoff.body.includes(NO_REPLY_HINT), 'the nudge carries the no-reply hint')
+  assert.equal(handoff.body.includes(NO_REPLY_HINT), false, 'the central send layer appends the hint')
 
   const escalationPlan = planWatchdogActions({
     now: NOW,
@@ -2696,7 +2696,7 @@ test('every watchdog nudge and escalation tells the bot not to reply', () => {
   })
   const escalation = escalationPlan.actions.find((action) => action.kind === 'send_handoff')
   if (escalation?.kind !== 'send_handoff') return assert.fail('expected one escalation handoff')
-  assert.ok(escalation.body.includes(NO_REPLY_HINT), 'the escalation carries the no-reply hint')
+  assert.equal(escalation.body.includes(NO_REPLY_HINT), false, 'the central send layer appends the hint')
 })
 
 test('a person pressing retry is not held back by the two-cycle debounce', () => {

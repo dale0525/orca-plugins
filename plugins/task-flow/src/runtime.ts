@@ -72,7 +72,6 @@ import {
   DOWNGRADE_MARKER,
   truncateByCodePoints,
   codePointLength,
-  NO_REPLY_HINT,
   OWNER_ANSWER_MARKER,
   OWNER_ANSWER_PROTOCOL_MARKER,
   TASK_FLOW_VERSION,
@@ -123,6 +122,7 @@ import {
   hasAmbiguousUnquotedPathBoundary,
   leaksInternalPathOrCommand,
   pathPresenceOf,
+  redactCredentialText,
   redactSensitiveText,
   type ActiveTerminalIdentity,
   type DispatchShowResult,
@@ -849,6 +849,12 @@ function bindingDispatchGeneration(binding: StoredBinding | undefined): number |
   return typeof raw === 'number' && Number.isFinite(raw) && raw >= 1 ? Math.trunc(raw) : undefined
 }
 
+/** Caller-facing binding projection: internal idempotency fingerprints never leave the plugin. */
+export function bindingProjectionOf(binding: StoredBinding): Omit<StoredBinding, 'dispatchKey'> {
+  const { dispatchKey: _dispatchKey, ...projection } = binding
+  return projection
+}
+
 export function sanitizeBindings(raw: unknown): StoredBinding[] {
   if (!Array.isArray(raw)) return []
   const out: StoredBinding[] = []
@@ -866,6 +872,8 @@ export function sanitizeBindings(raw: unknown): StoredBinding[] {
     const status = record.status === 'released' ? 'released' : 'active'
     const roleTopic = typeof record.roleTopic === 'string' ? record.roleTopic.trim().slice(0, 200) : ''
     const currentAction = typeof record.currentAction === 'string' ? record.currentAction.trim().slice(0, 300) : ''
+    // Legacy rows stored a plaintext JSON key (capped at 512); new rows store a fixed-length sha256
+    // fingerprint. Both read back unchanged so an active binding is never dropped on upgrade.
     const dispatchKey = typeof record.dispatchKey === 'string' ? record.dispatchKey.trim().slice(0, 512) : ''
     // Delivery evidence is optional: an old storage row simply has none, and a malformed value is
     // dropped exactly like any other invalid field (never invented, never crashes the read).
@@ -1595,7 +1603,7 @@ export function formatStartTodoBody(todo: LocalTodo): string {
     : ''
   const withProject = projectLine ? `${projectLine}\n${baseBody}` : baseBody
   const routed = todo.targetBot ? `请交给 ${todo.targetBot} 处理：\n${withProject}` : withProject
-  return `${routed}\n\n${NO_REPLY_HINT}`
+  return routed
 }
 
 /** Keeps only well-shaped todos from persisted storage, never throwing on a hand-edited value. */
@@ -1878,7 +1886,6 @@ export function buildUnbindBody(sessionId: string, settleOpenItems: boolean): st
       `编排会话 ${sessionId} 已收尾完成，请静默删除 memory/session-bindings.md 中 session_id = ${sessionId} 的全部绑定行。`,
     )
   }
-  lines.push('这是 task-flow 系统自治通道，无需打扰 owner；如无把握请忽略本条。')
   return lines.join('\n')
 }
 
@@ -5800,6 +5807,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   let lastInbox: RawInboxMessage[] = []
   /** The last merged binding rows (storage + legacy Markdown), so guards read live bindings. */
   let lastBindings: BindingRow[] = []
+  /** Bot home worktrees from the last read, keyed by bot id/name, for on-demand binding-table probes. */
+  let lastBotHomePathByName = new Map<string, string>()
   /** Cards whose retryCloseChats RPC is already in flight, so double clicks never race. */
   const retryingCloseCards = new Set<string>()
   /** Serialized storage writes, so a slow earlier persist never overwrites a newer state. */
@@ -7024,6 +7033,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       client.orchestrationInbox(60),
     ])
     guard()
+    const botHomePaths = new Map<string, string>()
+    for (const worktree of worktrees) {
+      if (worktree.botHome !== true || !worktree.bot || !worktree.path) continue
+      botHomePaths.set(worktree.bot.trim().toLowerCase(), worktree.path)
+      const bot = resolveBot(bots, worktree.bot)
+      if (bot) {
+        botHomePaths.set(bot.id.toLowerCase(), worktree.path)
+        botHomePaths.set(bot.name.toLowerCase(), worktree.path)
+      }
+    }
+    lastBotHomePathByName = botHomePaths
     // `worktree ps` already carries every agent `agent list` would return (same sessions, same
     // fields): derive `agents` from it instead of spending ~600ms on a duplicate CLI call. When the
     // list was truncated or an active chat/worker is not attached to any listed worktree, supplement
@@ -8160,6 +8180,51 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const bot = orchestratorBotNameFor(card, snapshot)
     if (!bot) return false
     const sessionId = card.orchestratorChatId
+    const client = getCli()
+    const sessionKey = sessionId ? (normalizeSessionId(sessionId) ?? sessionId.trim().toLowerCase()) : ''
+    // On-demand read-only probes: only skip the unbind mail when BOTH the binding table has no row
+    // for this session AND the root chat has no open Item, and both reads succeeded. Any doubt or
+    // probe failure falls back to sending so a real cleanup is never missed.
+    let bindingsConfirmedAbsent = false
+    if (sessionKey) {
+      const botHomePath = lastBotHomePathByName.get(bot.trim().toLowerCase()) ?? null
+      const bindingsPath = resolveBindingsPath(botHomePath)
+      if (bindingsPath && typeof client.readBindingsChecked === 'function') {
+        try {
+          const probe = await client.readBindingsChecked(bindingsPath)
+          if (probe.ok) {
+            bindingsConfirmedAbsent = !probe.rows.some(
+              (row) =>
+                (normalizeSessionId(row.sessionId) ?? row.sessionId.trim().toLowerCase()) === sessionKey,
+            )
+          }
+        } catch {
+          bindingsConfirmedAbsent = false
+        }
+      }
+    }
+    let itemsConfirmedAbsent = false
+    if (bindingsConfirmedAbsent) {
+      const botRecord = resolveBot(lastSnapshot?.bots ?? snapshot.bots, bot)
+      if (botRecord) {
+        try {
+          const probe = await fetchItemsForChatVia(client, botRecord.id, sessionId)
+          if (probe.ok && probe.unknown !== true) {
+            itemsConfirmedAbsent = !probe.items.some(
+              (item) => !CLOSED_ITEM_STATUSES.has((item.status ?? '').trim().toLowerCase()),
+            )
+          }
+        } catch {
+          itemsConfirmedAbsent = false
+        }
+      }
+    }
+    if (bindingsConfirmedAbsent && itemsConfirmedAbsent) {
+      orca.log(
+        `task-flow: 跳过解绑通知（${sessionId} 在绑定表无记录且根会话无未关闭 Item；卡片 ${card.cardId}）`,
+      )
+      return true
+    }
     // Only a positively non-Home root chat may be told to settle its open Items: `root.home === false`.
     // A Home chat, or a card whose tree we cannot inspect (undefined), is conservatively left with the
     // delete-bindings-only instruction so a Home chat's Items are never touched.
@@ -10334,7 +10399,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         }
         const targetBotId = resolvedBot.id
         const targetBot = resolvedBot.name
-        const dispatchKey = JSON.stringify([
+        const legacyDispatchKey = JSON.stringify([
           normalizeSessionId(input.sessionId) ?? input.sessionId.toLowerCase(),
           targetBot.toLowerCase(),
           input.roleTopic.trim(),
@@ -10343,10 +10408,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           input.subject?.trim() ?? '',
           input.currentAction?.trim() ?? '',
         ])
+        const dispatchKey = `sha256:${createHash('sha256').update(legacyDispatchKey).digest('hex')}`
         const existingBinding = stored.bindings.find(
           (binding) =>
             binding.status === 'active' &&
-            binding.dispatchKey === dispatchKey &&
+            (binding.dispatchKey === dispatchKey ||
+              binding.dispatchKey === legacyDispatchKey ||
+              binding.dispatchKey === legacyDispatchKey.slice(0, 512)) &&
             (normalizeSessionId(binding.sessionId) ?? binding.sessionId.toLowerCase()) ===
               (normalizeSessionId(input.sessionId) ?? input.sessionId.toLowerCase()) &&
             binding.targetBot.toLowerCase() === targetBot.toLowerCase() &&
@@ -10357,7 +10425,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             ok: true,
             chatId: existingBinding.targetChatId,
             messageId: null,
-            binding: existingBinding,
+            binding: bindingProjectionOf(existingBinding),
             idempotent: true,
           }
         }
@@ -10383,6 +10451,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           }
           if (live && live.closed !== true) resolvedChat = live.id
         }
+        // Dispatch bodies legitimately name project paths (/workspace/...): only credentials/secret
+        // key-values are redacted here, never the repo path the downstream bot has to work in.
+        const safeRoleTopic = redactCredentialText(input.roleTopic.trim())
+        const safeCurrentAction = input.currentAction ? redactCredentialText(input.currentAction) : undefined
+        const safeSubject =
+          input.subject !== undefined ? redactCredentialText(input.subject) : undefined
+        const safeBody = redactCredentialText(input.body)
         const dispatchFingerprint = shortFingerprint([
           'dispatch',
           dispatchKey,
@@ -10394,14 +10469,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           {
             bot: targetBot,
             chat: resolvedChat,
-            subject: input.subject ?? `[task-flow:dispatch] ${input.roleTopic}`,
-            body: `${input.body}\n\n${buildReturnCommandHint(input.sessionId)}`,
+            subject: safeSubject ?? `[task-flow:dispatch] ${safeRoleTopic}`,
+            body: `${safeBody}\n\n${buildReturnCommandHint(input.sessionId)}`,
             type: 'handoff',
             payload: JSON.stringify({
               kind: 'dispatch',
               sessionId: input.sessionId,
               targetBot,
-              roleTopic: input.roleTopic,
+              roleTopic: safeRoleTopic,
               ...(input.chatId?.trim() ? { chatId: input.chatId.trim() } : {}),
             }),
           },
@@ -10445,8 +10520,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           targetChatId: normalizedChatId,
           targetBot,
           status: 'active',
-          roleTopic: input.roleTopic,
-          ...(input.currentAction ? { currentAction: input.currentAction } : {}),
+          roleTopic: safeRoleTopic,
+          ...(safeCurrentAction ? { currentAction: safeCurrentAction } : {}),
           dispatchKey,
           ...((sent.hostRequestId ?? sent.requestId)
             ? { lastRequestId: sent.hostRequestId ?? sent.requestId }
@@ -10469,7 +10544,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         // A new dispatch round: persist its generation on the binding so a post-restart report for
         // this round keeps the same fingerprint/id while a later round mints a fresh one.
         rememberReportGeneration(input.sessionId, normalizedChatId, dispatchGeneration)
-        return { ok: true, chatId: normalizedChatId, messageId, binding }
+        return { ok: true, chatId: normalizedChatId, messageId, binding: bindingProjectionOf(binding) }
       })
     },
 
@@ -10511,7 +10586,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const prior = reportSent.get(dedupKey)
         if (prior !== undefined) {
           await clearPendingMutationRequest('report', reportFingerprint)
-          return { ok: true, messageId: prior || null, binding, idempotent: true }
+          return { ok: true, messageId: prior || null, binding: bindingProjectionOf(binding), idempotent: true }
         }
         // Redact the same leak class from every field that reaches the handoff or the board, not just body.
         const sourceBot = redactLeakOrFallback(input.sourceBot?.trim() || binding.targetBot, '下游 Bot')
@@ -10522,17 +10597,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const statusLabel = REPORT_KIND_LABEL[kind]
         const subjectTail = redactLeakOrFallback(input.subject?.trim() || statusLabel, statusLabel)
         const subject = `${REPORT_MARKER} 来自「${sourceBot}」：${subjectTail}`
-        // Same redaction class as the other tools: never surface a leaked local path / command line.
-        const safeBody = leaksInternalPathOrCommand(input.body)
-          ? '[正文包含本地路径或命令，已省略]'
-          : input.body
+        // In-place redaction preserves the report prose while removing paths / commands / secrets.
+        const safeBody = redactSensitiveText(input.body)
+        const redacted = safeBody !== input.body
         const body = [
           statusLabel,
           `来源 Bot：${sourceBot}`,
           '',
           safeBody,
+          ...(redacted ? ['', '注：部分路径或敏感字段已原位脱敏。'] : []),
           '',
-          '（本消息由 task-flow 以 plugin:task-flow 身份代下游 Bot 发出，请直接忠实转达 owner；勿对 plugin:task-flow 回复；勿重复派单。）',
+          '（本消息由 task-flow 以 plugin:task-flow 身份代下游 Bot 发出，请直接忠实转达 owner；勿重复派单。）',
         ].join('\n')
         const bindingKey = (value: StoredBinding): string =>
           `${(normalizeSessionId(value.sessionId) ?? value.sessionId.toLowerCase())}\u0000${(normalizeSessionId(value.targetChatId) ?? value.targetChatId.toLowerCase())}`
@@ -10610,7 +10685,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         }
         const persistedBinding =
           nextBindings.find((candidate) => bindingKey(candidate) === bindingKey(nextBinding)) ?? nextBinding
-        return { ok: true, messageId, binding: persistedBinding }
+        return {
+          ok: true,
+          messageId,
+          binding: bindingProjectionOf(persistedBinding),
+          ...(redacted ? { redacted: true } : {}),
+        }
       })
     },
 
@@ -10620,6 +10700,19 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         if (!orchestrator) return { ok: false, error: '未配置编排 Bot' }
         if (!(await isValidOrchestratorSession(input.sessionId))) {
           return { ok: false, error: 'sessionId 不属于有效的编排会话' }
+        }
+        const requestSessionKey = normalizeSessionId(input.sessionId) ?? input.sessionId.toLowerCase()
+        const requestChatKey = normalizeSessionId(input.chatId) ?? input.chatId.toLowerCase()
+        const requestBinding = stored.bindings.find(
+          (candidate) =>
+            candidate.status === 'active' &&
+            (normalizeSessionId(candidate.sessionId) ?? candidate.sessionId.toLowerCase()) ===
+              requestSessionKey &&
+            (normalizeSessionId(candidate.targetChatId) ?? candidate.targetChatId.toLowerCase()) ===
+              requestChatKey,
+        )
+        if (!requestBinding) {
+          return { ok: false, error: 'chatId 未命中该编排会话的活跃绑定，已拒绝上报决策' }
         }
         const safeAsk = redactSensitiveText(input.ask)
         const safeOptions = input.options.map((option) => ({
@@ -10821,8 +10914,52 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               }
             : candidate,
         )
-        stored = { ...stored, decisions: trimDecisions(next, now()) }
-        await persist(['decisions'])
+        let nextBindings = stored.bindings
+        let bindingChanged = false
+        if (targetChat === 'new' && routedToChatId !== 'new') {
+          const bindingKey = (value: StoredBinding): string =>
+            `${(normalizeSessionId(value.sessionId) ?? value.sessionId.toLowerCase())}\u0000${(normalizeSessionId(value.targetChatId) ?? value.targetChatId.toLowerCase())}`
+          const nextBindingKey = bindingKey({
+            sessionId: decision.sessionId,
+            targetChatId: routedToChatId,
+            targetBot: botName,
+            status: 'active',
+            updatedAt: 0,
+          })
+          const previousForPair = stored.bindings.find((candidate) => bindingKey(candidate) === nextBindingKey)
+          const previousForDecision = stored.bindings.find(
+            (candidate) =>
+              (normalizeSessionId(candidate.sessionId) ?? candidate.sessionId.toLowerCase()) ===
+                (normalizeSessionId(decision.sessionId) ?? decision.sessionId.toLowerCase()) &&
+              (normalizeSessionId(candidate.targetChatId) ?? candidate.targetChatId.toLowerCase()) ===
+                (normalizeSessionId(decision.targetChatId) ?? decision.targetChatId.toLowerCase()),
+          )
+          const dispatchGeneration =
+            Math.max(
+              bindingDispatchGeneration(previousForPair) ?? 0,
+              bindingDispatchGeneration(previousForDecision) ?? 0,
+            ) + 1
+          const binding: StoredBindingWithDispatchGeneration = {
+            sessionId: decision.sessionId,
+            targetChatId: routedToChatId,
+            targetBot: botName,
+            status: 'active',
+            roleTopic: previousForPair?.roleTopic ?? previousForDecision?.roleTopic ?? decision.ask.slice(0, 200),
+            dispatchGeneration,
+            updatedAt: stamp,
+          }
+          nextBindings = trimBindings([
+            ...stored.bindings.filter((candidate) => bindingKey(candidate) !== bindingKey(binding)),
+            binding,
+          ])
+          bindingChanged = true
+        }
+        stored = {
+          ...stored,
+          decisions: trimDecisions(next, now()),
+          ...(bindingChanged ? { bindings: nextBindings } : {}),
+        }
+        await persist(bindingChanged ? ['decisions', 'bindings'] : ['decisions'])
         return {
           ok: true,
           decisionId: decision.decisionId,
@@ -11438,8 +11575,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           `${DOWNGRADE_MARKER} 纠正 needs-you`,
           `本会话的 needs-you Item「${action.itemTitle}」不应留在下游：${correction}，并改用 MCP 工具 taskflow_request_decision 上报 owner 决策（由编排 Bot 在编排会话创建标准待确认卡片）。`,
           '这是一条单命令纠偏，执行后静默结束本轮。',
-          '',
-          NO_REPLY_HINT,
         ].join('\n')
         const sentDown = await sendHandoffReliable({
           bot: actionBot,
@@ -11493,14 +11628,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         return { delivered: true, message: `已静默解除指向已关闭会话 ${action.targetChatId} 的失效绑定` }
       }
       case 'relay_reply': {
-        // A quiet `status` note to the orchestrator: it relays the reply to the owner, but no orchestration
-        // task / card is opened for it, so this stays zero-disturbance.
+        // Formal handoff (not `status`, which silently records on an Item without waking the bot):
+        // the orchestrator must wake up and relay this arrived reply to the owner.
         const sent = await sendHandoffReliable({
           bot: action.bot,
           ...(action.chat ? { chat: action.chat } : {}),
           subject: action.subject,
           body: action.body,
-          type: 'status',
+          type: 'handoff',
           payload: JSON.stringify({ kind: 'watchdog', alertId: action.alertId, action: action.kind }),
         })
         return sent.ok
@@ -15183,7 +15318,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       : [
           `${UNBIND_MARKER} 清理全部绑定`,
           `请静默删除 memory/session-bindings.md 中 session_id = ${chatId} 的全部绑定行。`,
-          '这是 task-flow 系统自治通道，无需打扰 owner。',
         ].join('\n')
     const sent = await sendHandoffReliable({
       bot,
