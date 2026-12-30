@@ -7,6 +7,7 @@ import {
   CLEANUP_MARKER,
   CLEANUP_PROGRESS_ITEMS_LIMIT,
   CLOSED_ITEM_STATUSES,
+  normalizeOrphanCleanupSentAt,
   isConfirmedNonGit,
   type CardConvergenceTarget,
   type ChatCloseReadiness,
@@ -39,6 +40,8 @@ import {
   decideCardConvergence,
   decideTargetAction,
   legacyReasonKindForCategory,
+  minimalCleanupFingerprint,
+  minimalCleanupRetryDelayMs,
   reasonTextForCategory,
   sanitizeReasonText,
   type CardConvergenceSafety,
@@ -62,6 +65,11 @@ export const CLEANING_SETTLE_GRACE_MS = 15_000
 export const CLEANING_HARD_TIMEOUT_MS = 180_000
 /** Waiting for the closeout bot's precise commit/PR. A real closeout needs minutes, not seconds. */
 export const CLOSEOUT_TIMEOUT_MS: Record<CloseoutTier, number> = { A: 600_000, B: 1_200_000 }
+/**
+ * Minimal backoff before an already-messaged orphan closeout chat may be mailed a cleanup handoff
+ * again. The persisted `(rootSessionId, targetChatId)` marker suppresses retries/restarts inside it.
+ */
+export const ORPHAN_CLEANUP_RETRY_BACKOFF_MS = 15 * 60_000
 
 const CLEANUP_HINT =
   '部分会话可能正停留在前台标签页，请切离该标签页以触发 Orca 自动回收'
@@ -99,6 +107,8 @@ export type ExecuteCleanupInput = {
    * so the handle is never lost.
    */
   previousCloseoutChatId?: string
+  /** Persisted orphan-cleanup sent markers for this card, keyed by target chat id. */
+  previousOrphanCleanupSentAt?: Record<string, number>
   io: CleanupIo
 }
 
@@ -476,7 +486,9 @@ function cleanupStateOf(
   closeoutTier?: CloseoutTier,
   closeoutBaselineLastSaid?: string,
   targets?: Record<string, CleanupTargetRecord>,
+  orphanCleanupSentAt?: Record<string, number>,
 ): NonNullable<StoredCardState['cleanup']> {
+  const orphanMarkers = normalizeOrphanCleanupSentAt(orphanCleanupSentAt)
   return {
     state,
     mode: request.mode,
@@ -488,6 +500,7 @@ function cleanupStateOf(
     ...(closeoutTier ? { closeoutTier } : {}),
     ...(closeoutBaselineLastSaid !== undefined ? { closeoutBaselineLastSaid } : {}),
     ...(targets && Object.keys(targets).length > 0 ? { targets } : {}),
+    ...(Object.keys(orphanMarkers).length > 0 ? { orphanCleanupSentAt: orphanMarkers } : {}),
   }
 }
 
@@ -504,6 +517,7 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
   const { request, tree, inspection, io } = input
   const now = io.now()
   const warnings: string[] = []
+  let orphanCleanupSentAt = normalizeOrphanCleanupSentAt(input.previousOrphanCleanupSentAt)
 
   if (request.mode === 'delegate_closeout_then_clean') {
     // 0-worktree guard (A5): a closeout only makes sense when there is a Git worktree to clean. When
@@ -524,7 +538,18 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
           message,
           pendingChatIds: [],
           // The delegation never started, so the chat the previous attempt left behind stays tracked.
-          state: cleanupStateOf(request, 'blocked', now, message, [], input.previousCloseoutChatId),
+          state: cleanupStateOf(
+            request,
+            'blocked',
+            now,
+            message,
+            [],
+            input.previousCloseoutChatId,
+            undefined,
+            undefined,
+            undefined,
+            orphanCleanupSentAt,
+          ),
           warnings,
         }
       }
@@ -565,7 +590,18 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
           message,
           pendingChatIds: [],
           // No new closeout chat exists, so the old handle must survive for the next retry.
-          state: cleanupStateOf(request, 'blocked', now, message, [], input.previousCloseoutChatId),
+          state: cleanupStateOf(
+            request,
+            'blocked',
+            now,
+            message,
+            [],
+            input.previousCloseoutChatId,
+            undefined,
+            undefined,
+            undefined,
+            orphanCleanupSentAt,
+          ),
           warnings,
         }
       }
@@ -589,6 +625,10 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
         const orphanId = normalizeSessionId(orphan.chatId) ?? orphan.chatId
         if (orphanId.length === 0 || orphanId === createdId || seenOrphans.has(orphanId)) continue
         seenOrphans.add(orphanId)
+        const previousSentAt = orphanCleanupSentAt[orphanId]
+        if (previousSentAt !== undefined && now - previousSentAt < ORPHAN_CLEANUP_RETRY_BACKOFF_MS) {
+          continue
+        }
         const closed = await io.sendHandoff({
           bot: orphan.botName || orphan.botId || orphan.chatId,
           chat: orphan.chatId,
@@ -606,8 +646,13 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
           }),
           type: 'handoff',
         })
-        if (!closed.ok) warnings.push(`向旧收尾会话 ${orphan.chatId} 发送清理 handoff 失败：${closed.message}`)
+        if (!closed.ok) {
+          warnings.push(`向旧收尾会话 ${orphan.chatId} 发送清理 handoff 失败：${closed.message}`)
+        } else {
+          orphanCleanupSentAt[orphanId] = now
+        }
       }
+      orphanCleanupSentAt = normalizeOrphanCleanupSentAt(orphanCleanupSentAt)
       return {
         cardId: request.cardId,
         cleanupState: 'closing_out',
@@ -623,6 +668,8 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
           closeoutChatId || undefined,
           tier,
           baseline,
+          undefined,
+          orphanCleanupSentAt,
         ),
         warnings,
       }
@@ -688,7 +735,18 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
     cleanupState: 'cleaning',
     message,
     pendingChatIds,
-    state: cleanupStateOf(request, 'cleaning', now, message, pendingChatIds, undefined, undefined, undefined, targets),
+    state: cleanupStateOf(
+      request,
+      'cleaning',
+      now,
+      message,
+      pendingChatIds,
+      undefined,
+      undefined,
+      undefined,
+      targets,
+      orphanCleanupSentAt,
+    ),
     warnings,
   }
 }
@@ -1200,6 +1258,11 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
         record.state === 'waiting_items' && record.nextRetryAt !== undefined
           ? record.nextRetryAt - WAIT_ITEMS_GRACE_MS
           : input.state.startedAt
+      const cleanupSentAt =
+        record.cleanupSentAt ??
+        (record.state === 'waiting_items' && record.nextRetryAt !== undefined
+          ? record.nextRetryAt - WAIT_ITEMS_GRACE_MS
+          : undefined)
 
       let action = decideTargetAction({
         readiness,
@@ -1207,6 +1270,10 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
         attempts,
         now: input.now,
         startedAt,
+        ...(record.cleanupItemFingerprint !== undefined
+          ? { cleanupItemFingerprint: record.cleanupItemFingerprint }
+          : {}),
+        ...(cleanupSentAt !== undefined ? { cleanupSentAt } : {}),
       })
 
       if (action.action === 'close_now' && refusalCategory === 'open_items' && !readiness.closed) {
@@ -1246,6 +1313,10 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
             attempts,
             now: input.now,
             startedAt,
+            ...(record.cleanupItemFingerprint !== undefined
+              ? { cleanupItemFingerprint: record.cleanupItemFingerprint }
+              : {}),
+            ...(cleanupSentAt !== undefined ? { cleanupSentAt } : {}),
           })
           if (next.action === 'close_now') {
             const fallback = retryOrQuarantineFallback(category, attempts, input.now)
@@ -1480,14 +1551,21 @@ function applyTargetAction(input: {
 }): void {
   const { action, record, readiness, chatId, now, cleanupSent, sendCleanup, issues } = input
   const attempts = Math.max(0, Math.floor(record.attempts ?? 0))
-  const openCount = readiness.openItemsCount ?? 0
+  const itemsKnown = !readiness.itemsUnknown && readiness.openItemsCount !== null
+  const openCount = itemsKnown ? Math.max(0, readiness.openItemsCount ?? 0) : 0
   const openIds = readiness.openItemIds ?? []
+  const hadMinimalCleanupEvidence =
+    record.cleanupSentAt !== undefined ||
+    record.cleanupItemFingerprint !== undefined ||
+    (record.state === 'waiting_items' && attempts > 0)
 
   if (action.action === 'close_now') {
     if (action.alreadyClosed) {
       record.state = 'closed'
       delete record.nextRetryAt
       delete record.openItemIds
+      delete record.cleanupItemFingerprint
+      delete record.cleanupSentAt
       return
     }
     record.state = 'closing'
@@ -1499,9 +1577,13 @@ function applyTargetAction(input: {
     record.lastReasonKind = 'open_items'
     record.lastReasonText = `仍有 ${Math.max(openCount, action.itemIds.length)} 个未关闭 Item`
     if (cleanupSent) {
+      const sentCount = attempts + 1
       record.state = 'waiting_items'
-      record.attempts = attempts + 1
-      record.nextRetryAt = now + WAIT_ITEMS_GRACE_MS
+      record.attempts = sentCount
+      record.cleanupItemFingerprint = minimalCleanupFingerprint(action.itemIds)
+      record.cleanupSentAt = now
+      record.nextRetryAt =
+        now + (sentCount >= MAX_CLEANUP_ATTEMPTS ? WAIT_ITEMS_GRACE_MS : minimalCleanupRetryDelayMs(sentCount))
     } else {
       record.state = 'waiting_items'
       sendCleanup.push({ chatId, itemIds: [...action.itemIds] })
@@ -1524,8 +1606,10 @@ function applyTargetAction(input: {
     record.nextRetryAt = action.nextRetryAt
     record.lastReasonKind = action.category
     record.lastReasonText = sanitizeReasonText(action.reasonText, chatId)
-    if (openCount > 0) record.openItemIds = [...openIds]
-    else delete record.openItemIds
+    if (itemsKnown) {
+      if (openCount > 0) record.openItemIds = [...openIds]
+      else delete record.openItemIds
+    }
     issues.push({
       chatId,
       kind: issueKindForCategory(action.category),
@@ -1545,6 +1629,8 @@ function applyTargetAction(input: {
     record.lastReasonText = sanitizeReasonText(action.reasonText, chatId)
     delete record.nextRetryAt
     delete record.openItemIds
+    delete record.cleanupItemFingerprint
+    delete record.cleanupSentAt
     return
   }
 
@@ -1554,7 +1640,7 @@ function applyTargetAction(input: {
     readiness.activeWorkerCount > 0 ||
     readiness.runningOrWaitingAgent ||
     readiness.pendingNeedsYouItemIds.length > 0 ||
-    readiness.itemsUnknown ||
+    !itemsKnown ||
     readiness.unreadUnknown
       ? 'safety'
       : openCount > 0
@@ -1565,9 +1651,12 @@ function applyTargetAction(input: {
   // block can never be auto-archived as a platform lock.
   record.lastReasonKind = 'blocked'
   record.lastReasonText = reasonText
-  delete record.nextRetryAt
-  if (openCount > 0) record.openItemIds = [...openIds]
-  else delete record.openItemIds
+  if (!hadMinimalCleanupEvidence) delete record.nextRetryAt
+  // Never erase previously known open items because this round's probe was null/unknown.
+  if (itemsKnown) {
+    if (openCount > 0) record.openItemIds = [...openIds]
+    else delete record.openItemIds
+  }
   issues.push({
     chatId,
     kind: issueKindForCategory(category),

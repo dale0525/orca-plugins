@@ -6,6 +6,13 @@
 
 0.7.0 落地 **设置抽屉双 Tab 的 Agent CLI 管理器（视图 F）**。0.8.0 新增 **手机网页版看板（PWA）**：默认关闭的局域网/Tailscale 免密直连服务、固定端口自动顺延、桌面设置抽屉手机分区（地址/复制/纯地址二维码）、移动端单列 5 泳道全功能操控（待办、看对话与追问、拍板、完成收尾、巡检转交）与离线壳/PWA 资产。0.8.1 把手机网页版聊天升级为**安全 Markdown 渲染**：纯 JS 渲染器只放行 http/https/mailto 链接（`target=_blank rel=noopener noreferrer`）、XSS fail-closed，代码块/表格内部横向滚动、气泡 `min-width:0`，明暗主题 token，PWA/SW 登记 `markdown.js`。0.8.3 修复看板交付态被 0-Item 协助子会话拖累与清理指令卡死发送方关闭的问题。
 
+## 0.18.0 · 第二期降噪与协议收口
+
+- **进展默认静默**：`taskflow_report` 的 `progress` 默认只更新看板摘要与绑定证据，不唤醒编排会话；`notify: true` 可显式唤醒，`final` / `blocked` 始终唤醒（显式 `notify: false` 也不会静音最终交付），返回 `notified` 且不伪造 `messageId`。
+- **清理持久化去重与退避**：最小定向清理与孤儿收尾清理落盘目标指纹、最近发送时间与次数，仅当 itemId 集合变化或 5 分钟 / 15 分钟退避窗口到期才重发并受 3 次上限约束；重启后延续退避，孤儿标记按卡片保留最新 16 条，cards 分片落盘前优先裁剪最旧孤儿标记守住 256 KiB 预算并严格保留待恢复记录。
+- **决策通知收口**：决策通知改为单一紧凑 JSON（`decisionId` / `sessionId` / `sourceBot` / `ask` / `options` / `recommended` / `multi` / `context`），派单与拍板正文前置回传指引（`ORCA_AGENT_SESSION_ID` / `orca bot chats`），最终正文超过 8000 UTF-16 单元时返回显式中文上限错误而非截断。
+- **兼容性与权限**：零新增权限（维持原 6 项 `capabilities`）、零新增配置（维持既有 `settings`），旧存储与 0.17.2 待恢复记录透明兼容。
+
 ## 0.17.2 · 通信与绑定 7 项确定性修复
 
 - **报告原位脱敏**：`taskflow_report` 的展示与持久化字段全部原位脱敏，保留正文与恢复结论；派发凭据脱敏不再误抹合法仓库路径。

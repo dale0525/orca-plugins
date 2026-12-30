@@ -113,6 +113,14 @@ test('dispatch validation rejects missing fields, unknown keys, oversized string
     false,
     'unprintable control chars are rejected even in multi-line fields',
   )
+  const oversized = validateDispatchInput({
+    sessionId: 'chat-root',
+    targetBot: 'PM',
+    roleTopic: '调研',
+    body: 'x'.repeat(8001),
+  })
+  assert.equal(oversized.ok, false)
+  assert.match(oversized.ok ? '' : oversized.error, /安全投递上限.*压缩正文或落盘/)
 })
 
 test('request_decision validation enforces ask <= 140, option limits, unique labels and recommended', () => {
@@ -171,7 +179,9 @@ test('answer_decision and close_downstream validation reject bad shapes', () => 
   assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1' }).ok, false)
   assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1', answer: '合并', extra: 1 }).ok, false)
   assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1', answer: '第一行\n第二行\t补充' }).ok, true)
-  assert.equal(validateAnswerDecisionInput({ decisionId: 'dec-1', answer: 'x'.repeat(2001) }).ok, false)
+  const oversizedAnswer = validateAnswerDecisionInput({ decisionId: 'dec-1', answer: 'x'.repeat(2001) })
+  assert.equal(oversizedAnswer.ok, false)
+  assert.match(oversizedAnswer.ok ? '' : oversizedAnswer.error, /安全投递上限.*压缩正文或落盘/)
   const fullAnswer = '答'.repeat(2000)
   const answerResult = validateAnswerDecisionInput({ decisionId: 'dec-1', answer: ` ${fullAnswer} ` })
   assert.equal(answerResult.ok, true)
@@ -217,6 +227,25 @@ test('report validation enforces required fields, kind enum, length caps and con
     validateReportInput({ sessionId: 'chat-root', chatId: 'chat-pm', body: 'x', sourceBot: 'x'.repeat(129) }).ok,
     false,
   )
+  assert.equal(
+    validateReportInput({ sessionId: 'chat-root', chatId: 'chat-pm', body: 'x', notify: 'yes' }).ok,
+    false,
+    'notify must be a boolean',
+  )
+  assert.equal(
+    validateReportInput({ sessionId: 'chat-root', chatId: 'chat-pm', body: 'x', notify: null }).ok,
+    false,
+    'notify:null is rejected like multi is, not coerced to undefined',
+  )
+  const progressNotify = validateReportInput({
+    sessionId: 'chat-root',
+    chatId: 'chat-pm',
+    body: 'x',
+    kind: 'progress',
+    notify: true,
+  })
+  assert.equal(progressNotify.ok, true)
+  assert.equal(progressNotify.ok && progressNotify.value.notify, true)
   assert.equal(
     validateReportInput({ sessionId: 'chat-root', chatId: 'chat-pm', body: 'x', extra: 1 }).ok,
     false,
@@ -290,7 +319,22 @@ test('decision handoff body carries the machine-readable payload and standard ca
   assert.match(body, /orca bot item add/)
   assert.match(body, /orca bot item set <n> --status needs-you/)
   assert.match(body, /taskflow_answer_decision/)
-  assert.match(body, /"decisionId": "dec-1"/)
+  assert.equal((body.match(/```json/g) ?? []).length, 1, 'one JSON block only, never double-written')
+  const jsonMatch = body.match(/```json\n([^\n]+)\n```/)
+  assert.ok(jsonMatch, 'the compact JSON payload is present')
+  const payload = JSON.parse(jsonMatch![1]!) as Record<string, unknown>
+  assert.deepEqual(payload, {
+    decisionId: 'dec-1',
+    sessionId: 'chat-root',
+    sourceBot: 'PM',
+    sourceChatId: 'chat-pm',
+    ask: '要不要合并',
+    options: [{ label: '合并', detail: '直接合并' }, { label: '先观察' }],
+    recommended: '合并',
+    context: '测试背景',
+  })
+  assert.equal(body.includes('来源下游会话：'), false, 'the old prose duplicate is gone')
+  assert.doesNotMatch(body, /\n\s+"decisionId"/, 'no pretty-printed duplicate JSON')
 })
 
 test('dispatch/answer_decision tool descriptions point downstream at a targeted send --to, never reply', async () => {
@@ -468,6 +512,7 @@ test('taskflow_report is exposed and a valid call routes to the report handler',
   const reportDef = list.result.tools.find((tool) => tool.name === 'taskflow_report')
   assert.ok(reportDef, 'taskflow_report is listed')
   assert.ok('kind' in reportDef!.inputSchema.properties, 'report schema exposes kind')
+  assert.ok('notify' in reportDef!.inputSchema.properties, 'report schema exposes notify')
 
   const answered = (await handle({
     jsonrpc: '2.0',

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -30,6 +31,7 @@ import {
   trimDecisions,
   LEGACY_STORAGE_KEY,
   STORAGE_SHARD_KEYS,
+  MAX_CARDS_SHARD_BYTES,
   MAX_STORED_BINDINGS,
   MAX_STORED_DECISIONS,
   STORED_DECISION_TTL_MS,
@@ -40,7 +42,8 @@ import {
 } from '../src/runtime.ts'
 import { buildGraph } from '../src/graph-builder.ts'
 import { BOARD_FOLDER_NAME, pluginDataDir } from '../src/board-file.ts'
-import { PROTOCOL_MARKER, snapshotSignature } from '../src/protocol.ts'
+import { PROTOCOL_MARKER, buildReturnCommandHint, snapshotSignature } from '../src/protocol.ts'
+import { minimalCleanupFingerprint } from '../src/cleanup-policy.ts'
 import type {
   BindingRow,
   GitProbe,
@@ -8547,11 +8550,29 @@ test('the loopback MCP tools persist bindings/decisions, route handoffs and stay
     assert.ok(dispatch.result.messageId)
     assert.equal(target.handoffs.at(-1)?.bot, 'PM')
     assert.equal(target.handoffs.at(-1)?.chat, 'chat-pm')
+    const dispatchBody = target.handoffs.at(-1)?.body ?? ''
     assert.match(
-      target.handoffs.at(-1)?.body ?? '',
+      dispatchBody,
       /orca orchestration send --to orca_session_id:chat-root --type handoff/,
       'the dispatched body tells the downstream bot exactly how to return to the origin chat',
     )
+    assert.ok(
+      dispatchBody.startsWith(buildReturnCommandHint('chat-root')),
+      'return/no-reply guidance is at the very head of dispatch before business prose',
+    )
+    assert.match(dispatchBody, /ORCA_AGENT_SESSION_ID/)
+    assert.match(dispatchBody, /orca bot chats --json/)
+    const beforeOversizedDispatch = target.handoffs.length
+    const oversizedDispatch = await mcpCall(url, 'taskflow_dispatch', {
+      sessionId: 'chat-root',
+      targetBot: 'PM',
+      roleTopic: '超长正文',
+      body: '字'.repeat(7800),
+      chatId: 'chat-pm',
+    })
+    assert.equal(oversizedDispatch.result.ok, false)
+    assert.match(String(oversizedDispatch.result.error), /安全投递上限.*压缩正文或落盘/)
+    assert.equal(target.handoffs.length, beforeOversizedDispatch, 'oversized dispatch sends nothing')
     let persisted = persistedState(worker) as {
       bindings?: { sessionId: string; targetChatId: string; targetBot: string; status: string; roleTopic?: string; currentAction?: string }[]
       decisions?: { decisionId: string; status: string; answer?: string; routedToChatId?: string }[]
@@ -8591,6 +8612,15 @@ test('the loopback MCP tools persist bindings/decisions, route handoffs and stay
     assert.equal(target.handoffs.at(-1)?.chat, 'chat-root')
     assert.match(target.handoffs.at(-1)?.body ?? '', /orca bot item set <n> --status needs-you/)
     assert.match(target.handoffs.at(-1)?.body ?? '', new RegExp(decisionId))
+    const requestBody = target.handoffs.at(-1)?.body ?? ''
+    assert.equal((requestBody.match(/```json/g) ?? []).length, 1, 'decision notification has one JSON payload')
+    assert.equal(requestBody.includes('来源下游会话：'), false, 'no duplicate prose list')
+    const requestJson = requestBody.match(/```json\n([^\n]+)\n```/)
+    assert.ok(requestJson, 'decision notification keeps one compact JSON block')
+    const requestPayload = JSON.parse(requestJson![1]!) as Record<string, unknown>
+    assert.equal(requestPayload.decisionId, decisionId)
+    assert.equal(requestPayload.sourceBot, 'PM')
+    assert.equal(requestPayload.sourceChatId, 'chat-pm')
     const handoffsAfterRequest = target.handoffs.length
     const requestAgain = await mcpCall(url, 'taskflow_request_decision', {
       sessionId: 'chat-root',
@@ -8607,16 +8637,27 @@ test('the loopback MCP tools persist bindings/decisions, route handoffs and stay
     assert.equal(persisted.decisions?.length, 1)
     assert.equal(persisted.decisions?.[0]?.status, 'open')
 
+    const oversizedAnswer = await mcpCall(url, 'taskflow_answer_decision', {
+      decisionId,
+      answer: 'x'.repeat(2001),
+    })
+    assert.equal(oversizedAnswer.isError, true)
+    assert.match(String(oversizedAnswer.result.error), /安全投递上限.*压缩正文或落盘/)
     const answer = await mcpCall(url, 'taskflow_answer_decision', { decisionId, answer: '先观察' })
     assert.equal(answer.result.ok, true)
     assert.equal(answer.result.status, 'resolved')
     assert.equal(target.handoffs.at(-1)?.bot, 'PM')
     assert.equal(target.handoffs.at(-1)?.chat, 'chat-pm')
-    assert.match(target.handoffs.at(-1)?.body ?? '', /先观察/)
+    const answerBody = target.handoffs.at(-1)?.body ?? ''
+    assert.match(answerBody, /先观察/)
     assert.match(
-      target.handoffs.at(-1)?.body ?? '',
+      answerBody,
       /orca orchestration send --to orca_session_id:chat-root --type handoff/,
       'the answer routed to the downstream bot carries the same targeted return command',
+    )
+    assert.ok(
+      answerBody.startsWith(buildReturnCommandHint('chat-root')),
+      'return/no-reply guidance is at the very head of answerDecision before business prose',
     )
     const handoffsAfterAnswer = target.handoffs.length
     const answerAgain = await mcpCall(url, 'taskflow_answer_decision', { decisionId, answer: '先观察' })
@@ -10515,6 +10556,7 @@ test('taskflow_report relays from plugin:task-flow, writes atomic delivery evide
     })
     assert.equal(final.result.ok, true)
     assert.equal(final.result.messageId, 'msg-report-1')
+    assert.equal(final.result.notified, true)
     assert.equal('dispatchKey' in (final.result.binding as Record<string, unknown>), false)
     const handoff = target.handoffs.at(-1)!
     assert.equal(handoff.bot, 'Orch', 'the recipient is the orchestrator bot, resolved not hardcoded')
@@ -10532,8 +10574,10 @@ test('taskflow_report relays from plugin:task-flow, writes atomic delivery evide
     assert.equal(binding.deliveredKind, 'report')
     assert.match(binding.currentAction ?? '', /交付结果/)
 
-    // progress after final: currentAction refreshed, deliveredAt never rolled back
+    // progress after final: updates currentAction, never wakes orchestration by default, never rolls
+    // deliveredAt back or overwrites the delivered final evidence.
     const deliveredAtBefore = binding.deliveredAt
+    const beforeProgress = target.handoffs.length
     const progress = await mcpCall(url, 'taskflow_report', {
       sessionId: 'chat-root',
       chatId: 'chat-pm',
@@ -10541,14 +10585,16 @@ test('taskflow_report relays from plugin:task-flow, writes atomic delivery evide
       kind: 'progress',
     })
     assert.equal(progress.result.ok, true)
-    assert.match(target.handoffs.at(-1)!.body, /^阶段进展·后台继续/m)
+    assert.equal(progress.result.notified, false)
+    assert.equal('messageId' in progress.result, false, 'a silent progress never fabricates a messageId')
+    assert.equal(target.handoffs.length, beforeProgress, 'progress defaults to no orchestration wake')
     binding = bindingOf()
     assert.equal(binding.deliveredAt, deliveredAtBefore, 'a late progress never rolls deliveredAt back')
+    assert.equal(binding.deliveredMessageId, 'msg-report-1', 'progress never overwrites deliveredMessageId')
     assert.equal(binding.deliveredKind, 'report', 'deliveredKind stays report')
     assert.match(binding.currentAction ?? '', /后台继续/)
 
-    // idempotency: an identical (sessionId, chatId, kind, body) sends once
-    const before = target.handoffs.length
+    // idempotency: an identical silent progress replay stays idempotent and sends nothing
     const replay = await mcpCall(url, 'taskflow_report', {
       sessionId: 'chat-root',
       chatId: 'chat-pm',
@@ -10557,10 +10603,12 @@ test('taskflow_report relays from plugin:task-flow, writes atomic delivery evide
     })
     assert.equal(replay.result.ok, true)
     assert.equal(replay.result.idempotent, true)
+    assert.equal(replay.result.notified, false)
+    assert.equal('messageId' in replay.result, false)
     assert.equal('dispatchKey' in (replay.result.binding as Record<string, unknown>), false)
-    assert.equal(target.handoffs.length, before, 'an identical retry does not re-send')
+    assert.equal(target.handoffs.length, beforeProgress, 'an identical retry does not re-send')
 
-    // a different body is never silently dropped
+    // a different silent progress also updates the binding without waking orchestration
     const different = await mcpCall(url, 'taskflow_report', {
       sessionId: 'chat-root',
       chatId: 'chat-pm',
@@ -10568,8 +10616,39 @@ test('taskflow_report relays from plugin:task-flow, writes atomic delivery evide
       kind: 'progress',
     })
     assert.equal(different.result.ok, true)
+    assert.equal(different.result.notified, false)
     assert.equal(different.result.idempotent, undefined)
-    assert.equal(target.handoffs.length, before + 1, 'different content is always sent')
+    assert.equal(target.handoffs.length, beforeProgress, 'silent progress never sends a handoff')
+    assert.match(bindingOf().currentAction ?? '', /另一次阶段性进展/)
+
+    // progress + notify:true wakes orchestration explicitly
+    const notifiedProgress = await mcpCall(url, 'taskflow_report', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      body: '需要编排介入的进展',
+      kind: 'progress',
+      notify: true,
+    })
+    assert.equal(notifiedProgress.result.ok, true)
+    assert.equal(notifiedProgress.result.notified, true)
+    assert.equal(notifiedProgress.result.messageId, 'msg-report-1')
+    assert.equal(target.handoffs.length, beforeProgress + 1)
+    assert.match(target.handoffs.at(-1)!.body, /^阶段进展·后台继续/m)
+    assert.match(target.handoffs.at(-1)!.body, /需要编排介入的进展/)
+
+    // explicit notify:false can never silently mute a final delivery
+    const finalNoNotify = await mcpCall(url, 'taskflow_report', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      body: '最终交付（显式 notify:false 仍应唤醒）',
+      kind: 'final',
+      notify: false,
+    })
+    assert.equal(finalNoNotify.result.ok, true)
+    assert.equal(finalNoNotify.result.notified, true, 'final always wakes orchestration')
+    assert.equal(target.handoffs.length, beforeProgress + 2)
+    assert.equal(bindingOf().deliveredKind, 'report')
+    assert.ok((bindingOf().deliveredAt ?? 0) >= (deliveredAtBefore ?? 0))
   } finally {
     await worker.deactivate()
   }
@@ -10640,6 +10719,7 @@ test('taskflow_report rejects forged/unbound chats, redacts leaked paths and def
       kind: 'blocked',
     })
     assert.equal(blocked.result.ok, true)
+    assert.equal(blocked.result.notified, true)
     const handoff = target.handoffs.at(-1)!
     assert.equal(handoff.subject, '[task-flow:report] 来自「PM」：阻塞·需介入', 'sourceBot defaults from the binding')
     assert.equal(blocked.result.redacted, true, 'report tells the caller the body was redacted')
@@ -11964,6 +12044,7 @@ test('answering a decision into a new chat writes active binding accepted by tas
     assert.match(binding?.roleTopic ?? '', /原决策任务|选哪条路/)
     assert.ok((binding?.dispatchGeneration ?? 0) > 2, 'dispatch generation advances past the prior binding')
 
+    const handoffsBeforeProgress = target.handoffs.length
     const reported = await mcpCall(url, 'taskflow_report', {
       sessionId: 'chat-root',
       chatId: 'chat-new-decision',
@@ -11971,8 +12052,9 @@ test('answering a decision into a new chat writes active binding accepted by tas
       kind: 'progress',
     })
     assert.equal(reported.result.ok, true, 'report accepts the newly bound chat')
-    assert.equal(target.handoffs.at(-1)?.bot, 'Orch')
-    assert.equal(target.handoffs.at(-1)?.chat, 'chat-root')
+    assert.equal(reported.result.notified, false)
+    assert.equal(target.handoffs.length, handoffsBeforeProgress, 'default progress stays silent')
+    assert.match(String((reported.result.binding as { currentAction?: string }).currentAction), /新会话已开始推进/)
     assert.equal('dispatchKey' in (reported.result.binding as Record<string, unknown>), false)
   } finally {
     await worker.deactivate()
@@ -12809,4 +12891,989 @@ test('R2 P1-2: resolveNewChatId rejects placeholders and resolves from requestId
     } as never),
     'chat-from-show',
   )
+})
+
+
+test('minimal cleanup persists itemIds fingerprint/sent time across restart and enforces 5m/15m backoff/change rules', async () => {
+  const installPlanned = (target: FakeState, items: RawItem[]): void => {
+    keepRootOpen(target)
+    settleDownstreamWorker(target)
+    target.worktrees.find((worktree) => worktree.worktreeId === 'wt-pm')!.isMainWorktree = true
+    target.itemsByBot['bot-pm'] = items
+  }
+  const planned = [{ uid: 'item-pm', title: '执行 Item', status: 'planned', chat: { id: 'chat-pm' } }]
+  const cleanupMailsOf = (target: FakeState): number =>
+    target.handoffs.filter(
+      (handoff) =>
+        handoff.chat === 'chat-pm' && (handoff.subject ?? '').includes('[task-flow:cleanup]'),
+    ).length
+  const clock = { value: Date.now() }
+
+  const target = state()
+  installPlanned(target, planned)
+  const first = await mount(target, { now: () => clock.value, mcpPort: 0 })
+  let persistedStorage: Record<string, unknown> = {}
+  let firstSendAt = 0
+  try {
+    await settle(first.worker)
+    await first.worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await first.worker.request('taskflow.moveCard', { cardId: 'chat-root', toLane: 'done' })
+    assert.equal(cleanupMailsOf(target), 1)
+    const persisted = persistedState(first.worker) as {
+      cards?: Record<string, {
+        cleanup?: {
+          targets?: Record<string, {
+            attempts?: number
+            cleanupItemFingerprint?: string
+            cleanupSentAt?: number
+            nextRetryAt?: number
+          }>
+        }
+      }>
+    }
+    const record = persisted.cards?.['chat-root']?.cleanup?.targets?.['chat-pm']
+    assert.equal(record?.attempts, 1)
+    assert.match(record?.cleanupItemFingerprint ?? '', /^[0-9a-f]{40}$/)
+    firstSendAt = record?.cleanupSentAt ?? 0
+    assert.ok(firstSendAt > 0)
+    assert.equal(record?.nextRetryAt, firstSendAt + 5 * 60_000)
+    clock.value = firstSendAt + 60_000
+    await first.worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(cleanupMailsOf(target), 1, 'the same itemIds set is never re-sent inside 60s')
+    persistedStorage = JSON.parse(JSON.stringify(first.worker.host.data().storage)) as Record<string, unknown>
+  } finally {
+    await first.worker.deactivate()
+  }
+
+  const target2 = state()
+  installPlanned(target2, planned)
+  const host2 = mockHost({ settings: { orchestratorBot: 'Orch' }, storage: persistedStorage as never })
+  const second = await mount(target2, { host: host2, now: () => clock.value, mcpPort: 0 })
+  try {
+    await settle(second.worker)
+    await second.worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    await second.worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(
+      cleanupMailsOf(target2),
+      0,
+      'a new runtime reads the persisted fingerprint/sentAt and does not reset the counter to spam',
+    )
+    clock.value = firstSendAt + 5 * 60_000 - 1
+    await second.worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(cleanupMailsOf(target2), 0, 'the 5-minute backoff still holds after restart')
+    clock.value = firstSendAt + 5 * 60_000
+    await second.worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(cleanupMailsOf(target2), 1, 'the 2nd send is allowed when the 5-minute window elapses')
+    const afterSecond = persistedState(second.worker) as {
+      cards?: Record<string, { cleanup?: { targets?: Record<string, { attempts?: number; nextRetryAt?: number }> } }>
+    }
+    assert.equal(afterSecond.cards?.['chat-root']?.cleanup?.targets?.['chat-pm']?.attempts, 2)
+    clock.value += 1_000
+    await second.worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(cleanupMailsOf(target2), 1, 'same items wait the 15-minute window after the 2nd send')
+
+    target2.itemsByBot['bot-pm'] = [
+      { uid: 'item-pm-2', title: '执行 Item 2', status: 'planned', chat: { id: 'chat-pm' } },
+    ]
+    await second.worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(cleanupMailsOf(target2), 2, 'a changed itemIds set may send immediately')
+    assert.match(target2.handoffs.at(-1)?.body ?? '', /item-pm-2/)
+    const afterThird = persistedState(second.worker) as {
+      cards?: Record<string, { cleanup?: { targets?: Record<string, { attempts?: number; cleanupSentAt?: number }> } }>
+    }
+    const third = afterThird.cards?.['chat-root']?.cleanup?.targets?.['chat-pm']
+    assert.equal(third?.attempts, 3)
+    clock.value = (third?.cleanupSentAt ?? clock.value) + 60_000
+    await second.worker.request('taskflow.getSnapshot', { refresh: true })
+    assert.equal(cleanupMailsOf(target2), 2, 'the max-attempts cap allows no 4th minimal cleanup send')
+  } finally {
+    await second.worker.deactivate()
+  }
+})
+
+test('orphan cleanup skip survives restart via persisted card markers', async () => {
+  const key = await storageKeyOf()
+  const clock = { value: Date.now() }
+  const host = mockHost({
+    settings: { orchestratorBot: 'Orch', closeoutBot: 'Closeout' },
+    storage: {
+      [key]: {
+        cards: {
+          'chat-root': {
+            cleanup: {
+              state: 'blocked',
+              mode: 'delegate_closeout_then_clean',
+              startedAt: clock.value - 1000,
+              updatedAt: clock.value - 1000,
+              pendingChatIds: [],
+              closeoutChatId: 'chat-closeout',
+              closeoutTier: 'A',
+              orphanCleanupSentAt: { 'chat-closeout': clock.value - 1000 },
+            },
+          },
+        },
+        watchdog: {},
+        todos: [],
+        onboardingOpened: true,
+        decisions: [],
+        bindings: [],
+      },
+    },
+  })
+  const target = dirtyCloseoutTarget()
+  target.handoffReceipt = { message: 'chat-closeout-new', messageId: 'msg-closeout-retry' }
+  const { worker } = await mount(target, { host, now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch', closeoutBot: 'Closeout' })
+    target.handoffs.length = 0
+    const retried = await worker.request('taskflow.executeCleanup', {
+      cardId: 'chat-root',
+      mode: 'delegate_closeout_then_clean',
+      closeoutTier: 'A',
+    })
+    assert.equal(retried.cleanupState, 'closing_out')
+    assert.equal(
+      target.handoffs.filter((handoff) => handoff.chat === 'chat-closeout').length,
+      0,
+      'a persisted orphan marker suppresses cleanup mail to the same target after restart',
+    )
+    const persisted = persistedState(worker) as {
+      cards?: Record<string, {
+        cleanup?: {
+          closeoutChatId?: string
+          orphanCleanupSentAt?: Record<string, number>
+        }
+      }>
+    }
+    const cleanup = persisted.cards?.['chat-root']?.cleanup
+    assert.equal(cleanup?.closeoutChatId, 'chat-closeout-new')
+    assert.equal(cleanup?.orphanCleanupSentAt?.['chat-closeout'], clock.value - 1000)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+
+test('report keeps 0.17.2 pending fingerprint compatibility and silent progress never touches pending queue', async () => {
+  const key = await storageKeyOf()
+  const body = '升级前遗留的回传'
+  const legacyFingerprint = createHash('sha256')
+    .update(JSON.stringify(['report', 'chat-root', 'chat-pm', 0, 'final', '', body]))
+    .digest('hex')
+    .slice(0, 40)
+  const legacyUuid = '11111111-2222-4333-8444-555555555555'
+  const host = mockHost({
+    settings: { orchestratorBot: 'Orch' },
+    storage: {
+      [key]: {
+        cards: {},
+        pendingRequests: [
+          {
+            operation: 'report',
+            fingerprint: legacyFingerprint,
+            requestId: legacyUuid,
+            updatedAt: NOW,
+          },
+        ],
+        watchdog: {},
+        todos: [],
+        onboardingOpened: true,
+        decisions: [],
+        bindings: [
+          {
+            sessionId: 'chat-root',
+            targetChatId: 'chat-pm',
+            targetBot: 'PM',
+            status: 'active',
+            updatedAt: NOW,
+          },
+        ],
+      },
+    },
+  })
+  const target = state()
+  keepRootOpen(target)
+  target.handoffReceipt = { message: '', messageId: 'msg-upgrade-report' }
+  const { worker, runtime } = await mount(target, { host, mcpPort: 0 })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(runtime)
+    const handoffsBefore = target.handoffs.length
+    const silent = await mcpCall(url, 'taskflow_report', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      body,
+      kind: 'progress',
+    })
+    assert.equal(silent.result.ok, true)
+    assert.equal(silent.result.notified, false)
+    assert.equal(target.handoffs.length, handoffsBefore, 'silent progress sends nothing')
+    let pending = (
+      worker.host.data().storage[STORAGE_SHARD_KEYS.cards] as {
+        pendingRequests?: Array<{ requestId?: string }>
+      }
+    ).pendingRequests
+    assert.equal(pending?.[0]?.requestId, legacyUuid, 'silent progress leaves the legacy pending row untouched')
+
+    const final = await mcpCall(url, 'taskflow_report', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      body,
+    })
+    assert.equal(final.result.ok, true)
+    assert.equal(final.result.notified, true)
+    assert.equal(
+      target.handoffs.at(-1)?.requestId,
+      legacyUuid,
+      'final reuses the 0.17.2 pending request id instead of minting a new UUID',
+    )
+    pending = (
+      worker.host.data().storage[STORAGE_SHARD_KEYS.cards] as {
+        pendingRequests?: Array<{ requestId?: string }>
+      }
+    ).pendingRequests
+    assert.equal(pending, undefined, 'the completed report clears the pending row')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('retryCloseChats preserves exhausted waiting_items minimal-cleanup counters while resetting refusal counters', async () => {
+  const key = await storageKeyOf()
+  const clock = { value: Date.now() }
+  const sentAt = clock.value - 1_000
+  const fingerprint = minimalCleanupFingerprint(['item-pm'])
+  const host = mockHost({
+    settings: { orchestratorBot: 'Orch' },
+    storage: {
+      [key]: {
+        cards: {
+          'chat-root': {
+            cleanup: {
+              state: 'cleaning',
+              mode: 'auto_clean',
+              startedAt: clock.value - 60_000,
+              updatedAt: clock.value - 60_000,
+              pendingChatIds: ['chat-pm', 'chat-extra'],
+              targets: {
+                'chat-pm': {
+                  chatId: 'chat-pm',
+                  botName: 'PM',
+                  state: 'waiting_items',
+                  attempts: 3,
+                  cleanupSentAt: sentAt,
+                  cleanupItemFingerprint: fingerprint,
+                  openItemIds: ['item-pm'],
+                  nextRetryAt: sentAt + 60_000,
+                  lastReasonKind: 'open_items',
+                  lastReasonText: '仍有 1 个未关闭 Item',
+                },
+                'chat-extra': {
+                  chatId: 'chat-extra',
+                  state: 'retrying',
+                  attempts: 2,
+                  nextRetryAt: clock.value + 999_999,
+                  lastReasonKind: 'looking',
+                  lastReasonText: '标签页正被查看，切离后自动完成',
+                },
+              },
+            },
+          },
+        },
+        watchdog: {},
+        todos: [],
+        onboardingOpened: true,
+        decisions: [],
+        bindings: [],
+      },
+    },
+  })
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.worktrees.find((worktree) => worktree.worktreeId === 'wt-pm')!.isMainWorktree = true
+  target.itemsByBot['bot-pm'] = [
+    { uid: 'item-pm', title: '执行 Item', status: 'planned', chat: { id: 'chat-pm' } },
+  ]
+  const { worker } = await mount(target, { host, now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const cleanupBefore = target.handoffs.filter((handoff) =>
+      (handoff.subject ?? '').includes('[task-flow:cleanup]'),
+    ).length
+    await worker.request('taskflow.retryCloseChats', { cardId: 'chat-root' })
+    const cleanupAfter = target.handoffs.filter((handoff) =>
+      (handoff.subject ?? '').includes('[task-flow:cleanup]'),
+    ).length
+    assert.equal(cleanupAfter, cleanupBefore, 'an exhausted waiting_items target never sends a 4th minimal cleanup')
+    const persisted = persistedState(worker) as {
+      cards?: Record<string, {
+        cleanup?: {
+          targets?: Record<string, {
+            state?: string
+            attempts?: number
+            cleanupSentAt?: number
+            cleanupItemFingerprint?: string
+          }>
+        }
+      }>
+    }
+    const targets = persisted.cards?.['chat-root']?.cleanup?.targets
+    assert.equal(targets?.['chat-pm']?.attempts, 3, 'exhausted waiting target keeps attempts=3')
+    assert.equal(targets?.['chat-pm']?.cleanupSentAt, sentAt, 'exhausted waiting target keeps cleanupSentAt')
+    assert.equal(targets?.['chat-pm']?.cleanupItemFingerprint, fingerprint, 'exhausted waiting target keeps fingerprint')
+    assert.equal(targets?.['chat-extra']?.attempts, 0, 'the genuine close-refusal counter resets on retry')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('retryCloseChats keeps blocked_safety minimal-cleanup evidence after an item probe failure and never sends a 4th cleanup', async () => {
+  const key = await storageKeyOf()
+  const clock = { value: Date.now() }
+  const sentAt = clock.value - 1_000
+  const nextRetryAt = sentAt + 60_000
+  const fingerprint = minimalCleanupFingerprint(['item-pm'])
+  const host = mockHost({
+    settings: { orchestratorBot: 'Orch' },
+    storage: {
+      [key]: {
+        cards: {
+          'chat-root': {
+            cleanup: {
+              state: 'cleaning',
+              mode: 'auto_clean',
+              startedAt: clock.value - 60_000,
+              updatedAt: clock.value - 60_000,
+              pendingChatIds: ['chat-pm'],
+              targets: {
+                'chat-pm': {
+                  chatId: 'chat-pm',
+                  botName: 'PM',
+                  state: 'waiting_items',
+                  attempts: 3,
+                  cleanupSentAt: sentAt,
+                  cleanupItemFingerprint: fingerprint,
+                  openItemIds: ['item-pm'],
+                  nextRetryAt,
+                  lastReasonKind: 'open_items',
+                  lastReasonText: '仍有 1 个未关闭 Item',
+                },
+              },
+            },
+          },
+        },
+        watchdog: {},
+        todos: [],
+        onboardingOpened: true,
+        decisions: [],
+        bindings: [],
+      },
+    },
+  })
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.worktrees.find((worktree) => worktree.worktreeId === 'wt-pm')!.isMainWorktree = true
+  target.itemsByBot['bot-pm'] = [
+    { uid: 'item-pm', title: '执行 Item', status: 'planned', chat: { id: 'chat-pm' } },
+  ]
+  const { worker } = await mount(target, { host, now: () => clock.value })
+  const cleanupMails = (): number =>
+    target.handoffs.filter((handoff) => (handoff.subject ?? '').includes('[task-flow:cleanup]')).length
+  const cleanupTarget = (): {
+    state?: string
+    attempts?: number
+    cleanupSentAt?: number
+    cleanupItemFingerprint?: string
+    openItemIds?: string[]
+    nextRetryAt?: number
+  } | undefined => {
+    const persisted = persistedState(worker) as {
+      cards?: Record<string, {
+        cleanup?: {
+          targets?: Record<string, {
+            state?: string
+            attempts?: number
+            cleanupSentAt?: number
+            cleanupItemFingerprint?: string
+            openItemIds?: string[]
+            nextRetryAt?: number
+          }>
+        }
+      }>
+    }
+    return persisted.cards?.['chat-root']?.cleanup?.targets?.['chat-pm']
+  }
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    assert.equal(cleanupMails(), 0)
+
+    // The item probe fails transiently: null/unknown must block without erasing known openItemIds
+    // or the already-exhausted minimal-cleanup evidence/backoff.
+    target.itemsForChatUnknown.add('chat-pm')
+    await worker.request('taskflow.getSnapshot', { refresh: true })
+    const blocked = cleanupTarget()
+    assert.equal(blocked?.state, 'blocked_safety')
+    assert.deepEqual(blocked?.openItemIds, ['item-pm'], 'an unknown probe never erases known openItemIds')
+    assert.equal(blocked?.attempts, 3)
+    assert.equal(blocked?.cleanupSentAt, sentAt)
+    assert.equal(blocked?.cleanupItemFingerprint, fingerprint)
+    assert.equal(blocked?.nextRetryAt, nextRetryAt)
+
+    // Probe recovers with the same item set; one-click retry must resume waiting, never mail a 4th time.
+    target.itemsForChatUnknown.delete('chat-pm')
+    await worker.request('taskflow.retryCloseChats', { cardId: 'chat-root' })
+    assert.equal(cleanupMails(), 0, 'retry after blocked_safety never sends a 4th minimal cleanup')
+    const afterRetry = cleanupTarget()
+    assert.equal(afterRetry?.attempts, 3)
+    assert.equal(afterRetry?.cleanupSentAt, sentAt)
+    assert.equal(afterRetry?.cleanupItemFingerprint, fingerprint)
+    assert.equal(afterRetry?.nextRetryAt, nextRetryAt)
+    assert.deepEqual(afterRetry?.openItemIds, ['item-pm'])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('retryCloseChats preserves legacy 0.17.2 waiting_items attempts and nextRetryAt without resending', async () => {
+  const key = await storageKeyOf()
+  const clock = { value: Date.now() }
+  const nextRetryAt = clock.value + 30_000
+  const host = mockHost({
+    settings: { orchestratorBot: 'Orch' },
+    storage: {
+      [key]: {
+        cards: {
+          'chat-root': {
+            cleanup: {
+              state: 'cleaning',
+              mode: 'auto_clean',
+              startedAt: clock.value - 120_000,
+              updatedAt: clock.value - 120_000,
+              pendingChatIds: ['chat-pm'],
+              targets: {
+                'chat-pm': {
+                  chatId: 'chat-pm',
+                  botName: 'PM',
+                  state: 'waiting_items',
+                  attempts: 3,
+                  nextRetryAt,
+                  lastReasonKind: 'open_items',
+                  lastReasonText: '仍有 1 个未关闭 Item',
+                },
+              },
+            },
+          },
+        },
+        watchdog: {},
+        todos: [],
+        onboardingOpened: true,
+        decisions: [],
+        bindings: [],
+      },
+    },
+  })
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.worktrees.find((worktree) => worktree.worktreeId === 'wt-pm')!.isMainWorktree = true
+  target.itemsByBot['bot-pm'] = [
+    { uid: 'item-pm', title: '执行 Item', status: 'planned', chat: { id: 'chat-pm' } },
+  ]
+  const { worker } = await mount(target, { host, now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const cleanupBefore = target.handoffs.filter((handoff) =>
+      (handoff.subject ?? '').includes('[task-flow:cleanup]'),
+    ).length
+    await worker.request('taskflow.retryCloseChats', { cardId: 'chat-root' })
+    const cleanupAfter = target.handoffs.filter((handoff) =>
+      (handoff.subject ?? '').includes('[task-flow:cleanup]'),
+    ).length
+    assert.equal(cleanupAfter, cleanupBefore, 'legacy waiting_items retry never sends a 4th minimal cleanup')
+    const persisted = persistedState(worker) as {
+      cards?: Record<string, {
+        cleanup?: {
+          targets?: Record<string, {
+            state?: string
+            attempts?: number
+            nextRetryAt?: number
+            cleanupSentAt?: number
+            cleanupItemFingerprint?: string
+          }>
+        }
+      }>
+    }
+    const targetRecord = persisted.cards?.['chat-root']?.cleanup?.targets?.['chat-pm']
+    assert.equal(targetRecord?.state, 'waiting_items')
+    assert.equal(targetRecord?.attempts, 3, 'legacy waiting_items attempts=3 is preserved')
+    assert.equal(targetRecord?.nextRetryAt, nextRetryAt, 'legacy waiting_items nextRetryAt backoff is preserved')
+    assert.equal(targetRecord?.cleanupSentAt, undefined)
+    assert.equal(targetRecord?.cleanupItemFingerprint, undefined)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('taskflow_report keeps same-body silent/woken modes independent in both orders and blocked ignores notify:false', async () => {
+  const runOrder = async (order: 'silent-first' | 'notify-first'): Promise<void> => {
+    const key = await storageKeyOf()
+    const host = mockHost({
+      settings: { orchestratorBot: 'Orch' },
+      storage: {
+        [key]: {
+          cards: {},
+          watchdog: {},
+          todos: [],
+          onboardingOpened: true,
+          decisions: [],
+          bindings: [
+            {
+              sessionId: 'chat-root',
+              targetChatId: 'chat-pm',
+              targetBot: 'PM',
+              status: 'active',
+              updatedAt: NOW,
+            },
+          ],
+        },
+      },
+    })
+    const target = state()
+    keepRootOpen(target)
+    target.handoffReceipt = { message: '', messageId: 'msg-same-body' }
+    const { worker, runtime } = await mount(target, { host, mcpPort: 0 })
+    try {
+      await settle(worker)
+      await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+      const url = await waitForMcpUrl(runtime)
+      const body = '同一份正文'
+      const report = (notify: boolean) =>
+        mcpCall(url, 'taskflow_report', {
+          sessionId: 'chat-root',
+          chatId: 'chat-pm',
+          body,
+          kind: 'progress',
+          ...(notify ? { notify: true } : {}),
+        })
+      if (order === 'silent-first') {
+        const silent = await report(false)
+        assert.equal(silent.result.ok, true)
+        assert.equal(silent.result.notified, false)
+        assert.equal(silent.result.idempotent, undefined)
+        assert.equal(target.handoffs.length, 0)
+        const woken = await report(true)
+        assert.equal(woken.result.ok, true)
+        assert.equal(woken.result.notified, true)
+        assert.equal(woken.result.idempotent, undefined, 'silent ledger entry never swallows the woken send')
+        assert.equal(woken.result.messageId, 'msg-same-body')
+        assert.equal(target.handoffs.length, 1)
+        const silentReplay = await report(false)
+        assert.equal(silentReplay.result.ok, true)
+        assert.equal(silentReplay.result.notified, false)
+        assert.equal(silentReplay.result.idempotent, true)
+        assert.equal(target.handoffs.length, 1)
+        const wokenReplay = await report(true)
+        assert.equal(wokenReplay.result.ok, true)
+        assert.equal(wokenReplay.result.notified, true)
+        assert.equal(wokenReplay.result.idempotent, true)
+        assert.equal(target.handoffs.length, 1)
+        target.handoffReceipt = { message: '', messageId: 'msg-blocked-false' }
+        const blocked = await mcpCall(url, 'taskflow_report', {
+          sessionId: 'chat-root',
+          chatId: 'chat-pm',
+          body: '阻塞但显式 notify:false',
+          kind: 'blocked',
+          notify: false,
+        })
+        assert.equal(blocked.result.ok, true)
+        assert.equal(blocked.result.notified, true, 'blocked always wakes even with explicit notify:false')
+        assert.equal(blocked.result.messageId, 'msg-blocked-false')
+        assert.equal(target.handoffs.length, 2)
+      } else {
+        const woken = await report(true)
+        assert.equal(woken.result.ok, true)
+        assert.equal(woken.result.notified, true)
+        assert.equal(woken.result.idempotent, undefined)
+        assert.equal(target.handoffs.length, 1)
+        const silent = await report(false)
+        assert.equal(silent.result.ok, true)
+        assert.equal(silent.result.notified, false)
+        assert.equal(silent.result.idempotent, undefined, 'woken ledger entry never swallows the silent progress')
+        assert.equal(target.handoffs.length, 1, 'silent progress after woken sends nothing')
+        const wokenReplay = await report(true)
+        assert.equal(wokenReplay.result.ok, true)
+        assert.equal(wokenReplay.result.notified, true)
+        assert.equal(wokenReplay.result.idempotent, true)
+        assert.equal(target.handoffs.length, 1)
+      }
+    } finally {
+      await worker.deactivate()
+    }
+  }
+  await runOrder('silent-first')
+  await runOrder('notify-first')
+})
+
+test('dispatch final body accepts exactly 8000 UTF-16 units and rejects 8001 without changing bindings', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.handoffReceipt = { message: '', messageId: 'msg-dispatch-length' }
+  const { worker, runtime } = await mount(target, { mcpPort: 0 })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(runtime)
+    const hint = buildReturnCommandHint('chat-root')
+    const overhead = hint.length + 2
+    const bodyForTotal = (total: number): string => {
+      const units = total - overhead
+      assert.ok(units > 0 && units <= 8000)
+      const emoji = '😀'.repeat(Math.floor(units / 2))
+      return emoji + (units % 2 === 1 ? 'a' : '')
+    }
+    const rejectedBody = bodyForTotal(8001)
+    const before = target.handoffs.length
+    const rejected = await mcpCall(url, 'taskflow_dispatch', {
+      sessionId: 'chat-root',
+      targetBot: 'PM',
+      roleTopic: '长度上限',
+      body: rejectedBody,
+      chatId: 'chat-pm',
+    })
+    assert.equal(rejected.isError, true)
+    assert.equal(rejected.result.ok, false)
+    assert.match(String(rejected.result.error), /安全投递上限.*压缩正文或落盘/)
+    assert.equal(target.handoffs.length, before, 'oversized dispatch sends nothing')
+    assert.deepEqual(
+      (persistedState(worker) as { bindings?: unknown[] }).bindings,
+      [],
+      'rejected dispatch leaves bindings unchanged',
+    )
+
+    const acceptedBody = bodyForTotal(8000)
+    const accepted = await mcpCall(url, 'taskflow_dispatch', {
+      sessionId: 'chat-root',
+      targetBot: 'PM',
+      roleTopic: '长度上限',
+      body: acceptedBody,
+      chatId: 'chat-pm',
+    })
+    assert.equal(accepted.result.ok, true)
+    assert.equal(target.handoffs.at(-1)?.body.length, 8000, 'exactly 8000 UTF-16 units is accepted')
+    assert.equal((persistedState(worker) as { bindings?: unknown[] }).bindings?.length, 1)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('answerDecision measures post-redaction body in UTF-16 units and rejects 8001 without mutating decision/bindings', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.handoffReceipt = { message: '', messageId: 'msg-request-answer-length' }
+  const { worker, runtime } = await mount(target, { mcpPort: 0 })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(runtime)
+    const dispatched = await mcpCall(url, 'taskflow_dispatch', {
+      sessionId: 'chat-root',
+      targetBot: 'PM',
+      roleTopic: '决策长度前置派单',
+      body: '前置派单',
+      chatId: 'chat-pm',
+    })
+    assert.equal(dispatched.result.ok, true)
+    const context = '😀'.repeat(2000)
+    const requested = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '选哪条',
+      options: [{ label: '合并' }],
+      context,
+      sourceBot: 'PM',
+    })
+    assert.equal(requested.result.ok, true)
+    const decisionId = requested.result.decisionId as string
+    const storedDecision = (persistedState(worker) as {
+      decisions?: { targetChatId?: string; ask?: string; options?: { label: string }[] }[]
+    }).decisions?.[0]
+    assert.ok(storedDecision)
+    target.chatsByBot['bot-pm'] = []
+    const expectedBody = (answer: string): string =>
+      [
+        buildReturnCommandHint('chat-root'),
+        '',
+        `[task-flow:decision] owner 已拍板 ${decisionId}`,
+        '',
+        `问题：${storedDecision!.ask}`,
+        '选项：',
+        ...(storedDecision!.options ?? []).map((option) => `- ${option.label}`),
+        `owner 的决定：${answer}`,
+        `原下游会话 ${storedDecision!.targetChatId} 已关闭或不存在，本会话为新建承接会话；背景：${context}`,
+      ].join('\n')
+    const answerForUnits = (units: number): string => {
+      assert.ok(units > 0 && units <= 4000)
+      const emoji = '😀'.repeat(Math.floor(units / 2))
+      return emoji + (units % 2 === 1 ? 'a' : '')
+    }
+    const unitsForTotal = (total: number): number => total - expectedBody('').length
+    const answer8001 = answerForUnits(unitsForTotal(8001))
+    assert.equal(expectedBody(answer8001).length, 8001)
+    const handoffsBefore = target.handoffs.length
+    const bindingsBefore = JSON.stringify((persistedState(worker) as { bindings?: unknown[] }).bindings)
+    const decisionsBefore = JSON.stringify((persistedState(worker) as { decisions?: unknown[] }).decisions)
+    const rejected = await mcpCall(url, 'taskflow_answer_decision', {
+      decisionId,
+      answer: answer8001,
+    })
+    assert.equal(rejected.isError, true)
+    assert.equal(rejected.result.ok, false)
+    assert.match(String(rejected.result.error), /拍板结果正文总长度超过安全投递上限（8000 字）.*压缩正文或落盘/)
+    assert.equal(target.handoffs.length, handoffsBefore, 'oversized answer sends nothing')
+    assert.equal(
+      JSON.stringify((persistedState(worker) as { bindings?: unknown[] }).bindings),
+      bindingsBefore,
+      'rejected answer leaves bindings unchanged',
+    )
+    assert.equal(
+      JSON.stringify((persistedState(worker) as { decisions?: unknown[] }).decisions),
+      decisionsBefore,
+      'rejected answer leaves the open decision unchanged',
+    )
+
+    target.handoffReceipt = { message: 'chat-new-answer', messageId: 'msg-answer-8000' }
+    const answer8000 = answerForUnits(unitsForTotal(8000))
+    assert.equal(expectedBody(answer8000).length, 8000)
+    const accepted = await mcpCall(url, 'taskflow_answer_decision', {
+      decisionId,
+      answer: answer8000,
+    })
+    assert.equal(accepted.result.ok, true)
+    assert.equal(target.handoffs.at(-1)?.body.length, 8000, 'exactly 8000 post-redaction UTF-16 units is accepted')
+    assert.equal(
+      (persistedState(worker) as { decisions?: { status?: string }[] }).decisions?.[0]?.status,
+      'resolved',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('two cards sharing one orphan target keep isolated persisted orphan markers at runtime', async () => {
+  const key = await storageKeyOf()
+  const clock = { value: Date.now() }
+  const otherMarkerAt = clock.value - 1000
+  const host = mockHost({
+    settings: { orchestratorBot: 'Orch', closeoutBot: 'Closeout' },
+    storage: {
+      [key]: {
+        cards: {
+          'chat-root': {
+            cleanup: {
+              state: 'blocked',
+              mode: 'delegate_closeout_then_clean',
+              startedAt: clock.value - 2000,
+              updatedAt: clock.value - 2000,
+              pendingChatIds: [],
+              closeoutChatId: 'chat-shared-orphan',
+              closeoutTier: 'A',
+            },
+          },
+          'chat-other': {
+            cleanup: {
+              state: 'blocked',
+              mode: 'delegate_closeout_then_clean',
+              startedAt: clock.value - 2000,
+              updatedAt: clock.value - 2000,
+              pendingChatIds: [],
+              closeoutChatId: 'chat-shared-orphan',
+              closeoutTier: 'A',
+              orphanCleanupSentAt: { 'chat-shared-orphan': otherMarkerAt },
+            },
+          },
+        },
+        watchdog: {},
+        todos: [],
+        onboardingOpened: true,
+        decisions: [],
+        bindings: [],
+      },
+    },
+  })
+  const target = dirtyCloseoutTarget()
+  target.handoffReceipt = { message: 'chat-closeout-new', messageId: 'msg-two-card-orphan' }
+  const { worker } = await mount(target, { host, now: () => clock.value })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch', closeoutBot: 'Closeout' })
+    target.handoffs.length = 0
+    const result = await worker.request('taskflow.executeCleanup', {
+      cardId: 'chat-root',
+      mode: 'delegate_closeout_then_clean',
+      closeoutTier: 'A',
+    })
+    assert.equal(result.cleanupState, 'closing_out')
+    assert.equal(
+      target.handoffs.filter((handoff) => handoff.chat === 'chat-shared-orphan').length,
+      1,
+      'card A marker never suppresses card B cleanup mail to the same orphan chat',
+    )
+    const persisted = persistedState(worker) as {
+      cards?: Record<string, { cleanup?: { orphanCleanupSentAt?: Record<string, number> } }>
+    }
+    assert.equal(
+      persisted.cards?.['chat-root']?.cleanup?.orphanCleanupSentAt?.['chat-shared-orphan'],
+      clock.value,
+      'the sending card persists its own marker',
+    )
+    assert.equal(
+      persisted.cards?.['chat-other']?.cleanup?.orphanCleanupSentAt?.['chat-shared-orphan'],
+      otherMarkerAt,
+      'the other card marker stays untouched',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('cards persist trims oldest orphan markers to stay within 256KiB while preserving pending rows', async () => {
+  const now = Date.now()
+  const cards: Record<string, unknown> = {}
+  const markerIds: string[] = []
+  const allMarkers = (): Array<{ cardId: string; key: string; sentAt: number }> => {
+    const out: Array<{ cardId: string; key: string; sentAt: number }> = []
+    for (const [cardId, rawCard] of Object.entries(cards)) {
+      const cleanup = (rawCard as { cleanup?: { orphanCleanupSentAt?: Record<string, number> } }).cleanup
+      for (const [key, sentAt] of Object.entries(cleanup?.orphanCleanupSentAt ?? {})) {
+        out.push({ cardId, key, sentAt })
+      }
+    }
+    return out
+  }
+  const base = now - 10_000_000
+  const addMarkers = (cardId: string, timestampBase: number): void => {
+    const markers: Record<string, number> = {}
+    for (let index = 0; index < 16; index += 1) {
+      const key = `${cardId}-orphan-${String(index).padStart(2, '0')}-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`
+      markers[key] = timestampBase + index
+      markerIds.push(key)
+    }
+    cards[cardId] = {
+      cleanup: {
+        state: 'blocked',
+        mode: 'auto_clean',
+        startedAt: now - 60_000,
+        updatedAt: now - 60_000,
+        orphanCleanupSentAt: markers,
+      },
+    }
+  }
+  addMarkers('chat-root', base)
+  const pendingRow = {
+    operation: 'report',
+    fingerprint: 'a'.repeat(40),
+    requestId: '99999999-2222-4333-8444-555555555555',
+    notification: {
+      bot: 'Orch',
+      chat: 'chat-root',
+      subject: '待恢复预算行',
+      body: '预算内保留',
+      type: 'handoff',
+      payload: '{}',
+    },
+    updatedAt: now,
+  }
+  const envelopeBytes = (cardMap: Record<string, unknown>): number =>
+    Buffer.byteLength(
+      JSON.stringify({
+        [STORAGE_SHARD_KEYS.cards]: { cards: cardMap, todos: [], pendingRequests: [pendingRow] },
+      }),
+      'utf8',
+    )
+  let filler = 0
+  while (envelopeBytes(cards) < MAX_CARDS_SHARD_BYTES + 2_000) {
+    addMarkers(`filler-${String(filler).padStart(3, '0')}`, base + 10_000 + filler * 1_000)
+    filler += 1
+  }
+  const rootMarkers = (
+    cards['chat-root'] as { cleanup: { orphanCleanupSentAt: Record<string, number> } }
+  ).cleanup
+  cards['chat-root'] = {
+    cleanup: {
+      ...rootMarkers,
+      state: 'cleaning',
+      mode: 'auto_clean',
+      startedAt: now - 60_000,
+      updatedAt: now - 60_000,
+      pendingChatIds: ['chat-pm'],
+      targets: { 'chat-pm': { chatId: 'chat-pm', state: 'pending' } },
+    },
+  }
+  const seededBytes = envelopeBytes(cards)
+  assert.ok(seededBytes > MAX_CARDS_SHARD_BYTES)
+  const totalMarkersBefore = allMarkers().length
+  assert.ok(totalMarkersBefore > 16)
+  const host = mockHost({
+    settings: { orchestratorBot: 'Orch' },
+    storage: {
+      [STORAGE_SHARD_KEYS.meta]: { schemaVersion: 2, onboardingOpened: true },
+      [STORAGE_SHARD_KEYS.cards]: {
+        cards,
+        todos: [],
+        pendingRequests: [pendingRow],
+      },
+      [STORAGE_SHARD_KEYS.bindings]: [],
+      [STORAGE_SHARD_KEYS.edges]: [],
+      [STORAGE_SHARD_KEYS.watchdog]: {},
+      [STORAGE_SHARD_KEYS.decisions]: [],
+    } as never,
+  })
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  const { worker } = await mount(target, { host, now: () => now })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    target.itemsByBot['bot-pm'] = [
+      { uid: 'item-pm', title: '执行 Item', status: 'planned', chat: { id: 'chat-pm' } },
+    ]
+    await worker.request('taskflow.retryCloseChats', { cardId: 'chat-root' })
+    const persistedCards = worker.host.data().storage[STORAGE_SHARD_KEYS.cards] as {
+      cards?: Record<string, { cleanup?: { orphanCleanupSentAt?: Record<string, number> } }>
+      todos?: unknown[]
+      pendingRequests?: unknown[]
+    }
+    const persistedBytes = Buffer.byteLength(
+      JSON.stringify({ [STORAGE_SHARD_KEYS.cards]: persistedCards }),
+      'utf8',
+    )
+    assert.ok(persistedBytes <= MAX_CARDS_SHARD_BYTES, `persisted cards shard is within budget (${persistedBytes})`)
+    assert.deepEqual(persistedCards.pendingRequests, [pendingRow], 'pending recovery rows are strictly preserved')
+    const markersAfter: Record<string, number> = {}
+    for (const rawCard of Object.values(persistedCards.cards ?? {})) {
+      for (const [key, sentAt] of Object.entries(rawCard.cleanup?.orphanCleanupSentAt ?? {})) {
+        markersAfter[key] = sentAt
+      }
+    }
+    assert.ok(Object.keys(markersAfter).length < totalMarkersBefore, 'oldest orphan markers were trimmed')
+    const sortedBefore = allMarkers().sort(
+      (left, right) => left.sentAt - right.sentAt || left.cardId.localeCompare(right.cardId) || left.key.localeCompare(right.key),
+    )
+    const oldestKey = sortedBefore[0]!.key
+    const newestKey = sortedBefore.at(-1)!.key
+    assert.equal(markersAfter[oldestKey], undefined, 'the oldest marker is dropped first')
+    assert.ok(newestKey in markersAfter, 'the newest marker is retained')
+  } finally {
+    await worker.deactivate()
+  }
 })

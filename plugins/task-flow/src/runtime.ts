@@ -70,6 +70,8 @@ import {
   DECISION_MARKER,
   DECISION_TEXT_MAX_LENGTH,
   DOWNGRADE_MARKER,
+  MAX_HANDOFF_BODY_CHARS,
+  normalizeOrphanCleanupSentAt,
   truncateByCodePoints,
   codePointLength,
   OWNER_ANSWER_MARKER,
@@ -568,10 +570,84 @@ type StoredState = {
 }
 
 /** UTF-8 size of the complete wrapped cards shard, including every pending request row. */
-function cardsShardBytesWithPending(state: StoredState, rows: readonly PendingMutationRequest[]): number {
-  const payload: Record<string, unknown> = { cards: state.cards, todos: state.todos }
+function cardsShardPayloadBytes(
+  cards: Record<string, StoredCardState>,
+  todos: StoredState['todos'],
+  rows: readonly PendingMutationRequest[],
+): number {
+  const payload: Record<string, unknown> = { cards, todos }
   if (rows.length > 0) payload.pendingRequests = trimPendingMutationRequests(rows)
   return Buffer.byteLength(JSON.stringify({ [STORAGE_SHARD_KEYS.cards]: payload }), 'utf8')
+}
+
+/**
+ * Fits the wrapped cards shard into its 256 KiB UTF-8 budget by dropping the oldest
+ * `cleanup.orphanCleanupSentAt` markers first (globally across cards). Pending mutation rows and all
+ * other card/todo state are strictly preserved. Returns the fitted cards snapshot and its byte size.
+ */
+function fitCardsShardToBudget(
+  cards: Record<string, StoredCardState>,
+  todos: StoredState['todos'],
+  rows: readonly PendingMutationRequest[],
+): { cards: Record<string, StoredCardState>; bytes: number; trimmed: boolean } {
+  const initialBytes = cardsShardPayloadBytes(cards, todos, rows)
+  if (initialBytes <= MAX_CARDS_SHARD_BYTES) {
+    return { cards, bytes: initialBytes, trimmed: false }
+  }
+  type MarkerRef = { cardId: string; key: string; sentAt: number }
+  const refs: MarkerRef[] = []
+  for (const [cardId, card] of Object.entries(cards)) {
+    const markers = card.cleanup?.orphanCleanupSentAt
+    if (!markers) continue
+    for (const [key, sentAt] of Object.entries(markers)) {
+      refs.push({ cardId, key, sentAt })
+    }
+  }
+  if (refs.length === 0) return { cards, bytes: initialBytes, trimmed: false }
+  refs.sort(
+    (left, right) =>
+      left.sentAt - right.sentAt ||
+      left.cardId.localeCompare(right.cardId) ||
+      left.key.localeCompare(right.key),
+  )
+  const cardsWithoutOldest = (removeCount: number): Record<string, StoredCardState> => {
+    if (removeCount <= 0) return cards
+    const removals = new Map<string, Set<string>>()
+    for (let index = 0; index < removeCount; index += 1) {
+      const ref = refs[index]!
+      const keys = removals.get(ref.cardId) ?? new Set<string>()
+      keys.add(ref.key)
+      removals.set(ref.cardId, keys)
+    }
+    const nextCards: Record<string, StoredCardState> = { ...cards }
+    for (const [cardId, keys] of removals) {
+      const card = nextCards[cardId]
+      const cleanup = card?.cleanup
+      if (!cleanup?.orphanCleanupSentAt) continue
+      const markers = { ...cleanup.orphanCleanupSentAt }
+      for (const key of keys) delete markers[key]
+      const nextCleanup = { ...cleanup }
+      if (Object.keys(markers).length > 0) nextCleanup.orphanCleanupSentAt = markers
+      else delete nextCleanup.orphanCleanupSentAt
+      nextCards[cardId] = { ...card, cleanup: nextCleanup }
+    }
+    return nextCards
+  }
+  const allMarkersRemoved = cardsWithoutOldest(refs.length)
+  const allRemovedBytes = cardsShardPayloadBytes(allMarkersRemoved, todos, rows)
+  if (allRemovedBytes > MAX_CARDS_SHARD_BYTES) {
+    return { cards: allMarkersRemoved, bytes: allRemovedBytes, trimmed: true }
+  }
+  let low = 1
+  let high = refs.length
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2)
+    const candidate = cardsWithoutOldest(mid)
+    if (cardsShardPayloadBytes(candidate, todos, rows) <= MAX_CARDS_SHARD_BYTES) high = mid
+    else low = mid + 1
+  }
+  const fittedCards = cardsWithoutOldest(low)
+  return { cards: fittedCards, bytes: cardsShardPayloadBytes(fittedCards, todos, rows), trimmed: true }
 }
 
 /**
@@ -1843,6 +1919,12 @@ function sanitizeCleanupTarget(
   }
   const openItemIds = cardStringListOf(raw.openItemIds)
   if (openItemIds !== null) record.openItemIds = openItemIds
+  const cleanupItemFingerprint = cardTextOf(raw.cleanupItemFingerprint)
+  if (/^[0-9a-f]{40}$/.test(cleanupItemFingerprint)) {
+    record.cleanupItemFingerprint = cleanupItemFingerprint
+  }
+  const cleanupSentAt = cardStampOf(raw.cleanupSentAt)
+  if (cleanupSentAt !== null) record.cleanupSentAt = cleanupSentAt
   return record
 }
 
@@ -1922,6 +2004,10 @@ function sanitizeCardCleanup(raw: Record<string, unknown>): NonNullable<StoredCa
   const closeIssues = sanitizeCloseIssues(raw.closeIssues)
   if (closeIssues !== undefined && closeIssues.length > 0) cleanup.closeIssues = closeIssues
   else delete cleanup.closeIssues
+
+  const orphanMarkers = normalizeOrphanCleanupSentAt(raw.orphanCleanupSentAt)
+  if (Object.keys(orphanMarkers).length > 0) cleanup.orphanCleanupSentAt = orphanMarkers
+  else delete cleanup.orphanCleanupSentAt
 
   if (isPlainRecord(raw.targets)) {
     const targets: Record<string, CleanupTargetRecord> = {}
@@ -6015,7 +6101,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
    * `(sessionId, chatId, kind, body)` maps to the message it already sent, so a retry never double-mails.
    * FIFO-bounded; different content always mails again (never silently dropped by a time window).
    */
-  const reportSent = new Map<string, { messageId: string | null; redacted: boolean }>()
+  const reportSent = new Map<string, { messageId: string | null; redacted: boolean; notified: boolean }>()
   const MAX_REPORT_LEDGER = 200
   /** Operation + request fingerprint -> pending request id whose host outcome is still unknown. */
   const pendingMutationRequests = new Map<string, PendingMutationRequest>()
@@ -6308,7 +6394,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const candidateMap = new Map(pendingMutationRequests)
     candidateMap.delete(key)
     candidateMap.set(key, nextRow)
-    if (cardsShardBytesWithPending(stored, [...candidateMap.values()]) > MAX_CARDS_SHARD_BYTES) {
+    const fitted = fitCardsShardToBudget(stored.cards, stored.todos, [...candidateMap.values()])
+    if (fitted.bytes > MAX_CARDS_SHARD_BYTES) {
       // Fail closed before mutating memory/storage: never evict an unresolved row or leave a placeholder.
       throw new PendingMutationBudgetError()
     }
@@ -6872,14 +6959,18 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           onboardingOpened: snapshot.onboardingOpened === true,
           ...(migratedFromLegacyAt !== undefined ? { migratedFromLegacyAt } : {}),
         }
-      case 'cards':
+      case 'cards': {
+        const rows =
+          snapshot.pendingRequests && snapshot.pendingRequests.length > 0
+            ? trimPendingMutationRequests(snapshot.pendingRequests)
+            : []
+        const fitted = fitCardsShardToBudget(snapshot.cards, snapshot.todos, rows)
         return {
-          cards: snapshot.cards,
+          cards: fitted.cards,
           todos: snapshot.todos,
-          ...(snapshot.pendingRequests && snapshot.pendingRequests.length > 0
-            ? { pendingRequests: trimPendingMutationRequests(snapshot.pendingRequests) }
-            : {}),
+          ...(rows.length > 0 ? { pendingRequests: rows } : {}),
         }
+      }
       case 'bindings':
         return trimBindings(snapshot.bindings)
       case 'edges':
@@ -9097,6 +9188,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               closeoutBot: closeoutTarget,
               fallbackChat: firstLevelChat(card, snapshot),
               extraChats: orphanCloseoutChats(card.cardId, snapshot),
+              previousOrphanCleanupSentAt: state.cleanup.orphanCleanupSentAt,
               io: cleanupIo(),
             })
             invalidateGitProbes(treeWorktreePaths(tree))
@@ -10590,12 +10682,20 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           input.subject ?? '',
           input.body,
         ])
+        const dispatchBody = `${buildReturnCommandHint(input.sessionId)}\n\n${safeBody}`
+        // Total final body is measured in UTF-16 code units (`String.length`).
+        if (dispatchBody.length > MAX_HANDOFF_BODY_CHARS) {
+          return {
+            ok: false,
+            error: `派发正文总长度超过安全投递上限（${MAX_HANDOFF_BODY_CHARS} 字），请压缩正文或落盘后引用文件路径`,
+          }
+        }
         const sent = await sendHandoffReliable(
           {
             bot: targetBot,
             chat: resolvedChat,
             subject: safeSubject ?? `[task-flow:dispatch] ${safeRoleTopic}`,
-            body: `${safeBody}\n\n${buildReturnCommandHint(input.sessionId)}`,
+            body: dispatchBody,
             type: 'handoff',
             payload: JSON.stringify({
               kind: 'dispatch',
@@ -10691,12 +10791,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           return { ok: false, error: 'chatId 未命中该编排会话的活跃绑定，已拒绝回传' }
         }
         const kind: ReportKind = input.kind
+        // progress stays silent by default (board summary + binding evidence only); final/blocked
+        // always wake the orchestrator, so an explicit notify:false can never mute final delivery.
+        const shouldNotify = kind !== 'progress' || input.notify === true
         // Round-isolated dedup: the generation is persisted with the binding, so an identical body
         // after a restart stays in the same round while a re-dispatch in a new round mints a fresh id.
         const generation =
           bindingDispatchGeneration(binding) ??
           reportGeneration.get(reportGenerationKey(sessionKey, chatKey)) ??
           0
+        // All real sends keep the exact 0.17.2 pending fingerprint (no notifyToken) so an upgrade
+        // still reuses any pre-persisted request id. Silent progress never accesses the pending queue.
         const reportFingerprint = shortFingerprint([
           'report',
           sessionKey,
@@ -10706,13 +10811,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           input.subject ?? '',
           input.body,
         ])
-        const dedupKey = JSON.stringify([sessionKey, chatKey, generation, kind, input.body])
+        const dedupKey = JSON.stringify([sessionKey, chatKey, generation, kind, shouldNotify, input.body])
         const prior = reportSent.get(dedupKey)
         if (prior !== undefined) {
-          await clearPendingMutationRequest('report', reportFingerprint)
+          if (shouldNotify) await clearPendingMutationRequest('report', reportFingerprint)
           return {
             ok: true,
-            messageId: prior.messageId,
+            ...(prior.notified ? { messageId: prior.messageId, notified: true } : { notified: false }),
             binding: bindingProjectionOf(binding),
             idempotent: true,
             ...(prior.redacted ? { redacted: true } : {}),
@@ -10721,10 +10826,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         // Every display/persisted field goes through the full credential + path redactor, not only body.
         const rawSourceBot = input.sourceBot?.trim() || binding.targetBot
         const sourceBot = redactSensitiveText(rawSourceBot)
-        // Delivery target is strictly the binding's orchestrator session; the recipient bot is resolved
-        // from the session/bot data, never hardcoded.
-        const targetBotName = botNameForChat(binding.sessionId) ?? orchestratorBotIdentity()?.name
-        if (!targetBotName) return { ok: false, error: '无法解析编排 Bot，无法代发回传' }
         const statusLabel = REPORT_KIND_LABEL[kind]
         const rawSubjectTail = input.subject?.trim() || statusLabel
         const subjectTail = redactSensitiveText(rawSubjectTail)
@@ -10733,57 +10834,67 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const safeBody = redactSensitiveText(input.body)
         const redacted =
           safeBody !== input.body || subjectTail !== rawSubjectTail || sourceBot !== rawSourceBot
-        const body = [
-          statusLabel,
-          `来源 Bot：${sourceBot}`,
-          '',
-          safeBody,
-          ...(redacted ? ['', '注：部分路径或敏感字段已原位脱敏。'] : []),
-          '',
-          '（本消息由 task-flow 以 plugin:task-flow 身份代下游 Bot 发出，请直接忠实转达 owner；勿重复派单。）',
-        ].join('\n')
-        const bindingKey = (value: StoredBinding): string =>
-          `${(normalizeSessionId(value.sessionId) ?? value.sessionId.toLowerCase())}\u0000${(normalizeSessionId(value.targetChatId) ?? value.targetChatId.toLowerCase())}`
-        const reportBindingKey = bindingKey(binding)
-        const sent = await sendHandoffReliable(
-          {
-            bot: targetBotName,
-            chat: binding.sessionId,
-            subject,
-            body,
-            type: 'handoff',
-            payload: JSON.stringify({
-              kind: 'report',
-              reportKind: kind,
-              sourceBot,
-              sessionId: input.sessionId,
-              chatId: input.chatId,
-            }),
-          },
-          { operation: 'report', fingerprint: reportFingerprint, deferClear: true },
-        )
-        if (!sent.ok) {
-          if (sent.requestId && isUnknownMutationFailure(sent)) {
-            // Persist the pending request id for restart safety, but never advance `updatedAt` on failure.
-            const pendingBinding: StoredBinding = {
-              ...binding,
-              lastRequestId: sent.requestId,
-            }
-            const pendingBindings = trimBindings(
-              stored.bindings.map((candidate) =>
-                bindingKey(candidate) === reportBindingKey ? pendingBinding : candidate,
-              ),
-            )
-            stored = { ...stored, bindings: pendingBindings }
-            await persist(['bindings'])
-          }
-          return { ok: false, error: `代发回传失败：${sent.message}` }
-        }
-        const messageId = sent.messageId ?? null
         // Summarise from the already-redacted body: never re-read raw `input.body` after redaction.
         const firstLine = safeBody.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim() ?? ''
         const summary = (firstLine || subjectTail || statusLabel).slice(0, 300)
-        const latestRequestId = (sent.hostRequestId ?? sent.requestId ?? '').trim()
+        const bindingKey = (value: StoredBinding): string =>
+          `${(normalizeSessionId(value.sessionId) ?? value.sessionId.toLowerCase())}\u0000${(normalizeSessionId(value.targetChatId) ?? value.targetChatId.toLowerCase())}`
+        const reportBindingKey = bindingKey(binding)
+        let messageId: string | null = null
+        let latestRequestId = ''
+        let pendingKey: string | undefined
+        if (shouldNotify) {
+          // Delivery target is strictly the binding's orchestrator session; the recipient bot is resolved
+          // from the session/bot data, never hardcoded.
+          const targetBotName = botNameForChat(binding.sessionId) ?? orchestratorBotIdentity()?.name
+          if (!targetBotName) return { ok: false, error: '无法解析编排 Bot，无法代发回传' }
+          const body = [
+            statusLabel,
+            `来源 Bot：${sourceBot}`,
+            '',
+            safeBody,
+            ...(redacted ? ['', '注：部分路径或敏感字段已原位脱敏。'] : []),
+            '',
+            '（本消息由 task-flow 以 plugin:task-flow 身份代下游 Bot 发出，请直接忠实转达 owner；勿重复派单。）',
+          ].join('\n')
+          const sent = await sendHandoffReliable(
+            {
+              bot: targetBotName,
+              chat: binding.sessionId,
+              subject,
+              body,
+              type: 'handoff',
+              payload: JSON.stringify({
+                kind: 'report',
+                reportKind: kind,
+                sourceBot,
+                sessionId: input.sessionId,
+                chatId: input.chatId,
+              }),
+            },
+            { operation: 'report', fingerprint: reportFingerprint, deferClear: true },
+          )
+          if (!sent.ok) {
+            if (sent.requestId && isUnknownMutationFailure(sent)) {
+              // Persist the pending request id for restart safety, but never advance `updatedAt` on failure.
+              const pendingBinding: StoredBinding = {
+                ...binding,
+                lastRequestId: sent.requestId,
+              }
+              const pendingBindings = trimBindings(
+                stored.bindings.map((candidate) =>
+                  bindingKey(candidate) === reportBindingKey ? pendingBinding : candidate,
+                ),
+              )
+              stored = { ...stored, bindings: pendingBindings }
+              await persist(['bindings'])
+            }
+            return { ok: false, error: `代发回传失败：${sent.message}` }
+          }
+          messageId = sent.messageId ?? null
+          latestRequestId = (sent.hostRequestId ?? sent.requestId ?? '').trim()
+          pendingKey = sent.pendingKey
+        }
         const nextBinding = {
           ...applyReportToBinding(binding, {
             kind,
@@ -10803,11 +10914,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const saved = await persistShardConfirmed(['bindings'])
         if (!saved) {
           stored = previousStored
-          return { ok: false, error: '回传已送达但保存绑定失败，已保留原请求以便重试' }
+          if (shouldNotify) {
+            return { ok: false, error: '回传已送达但保存绑定失败，已保留原请求以便重试' }
+          }
+          return { ok: false, error: '回传摘要已生成但保存绑定失败，请稍后重试' }
         }
-        if (sent.pendingKey) await clearPendingMutationRequestByKey(sent.pendingKey)
+        if (pendingKey) await clearPendingMutationRequestByKey(pendingKey)
         // Remember only after a successful send + persist, so a failed send can always be retried.
-        reportSent.set(dedupKey, { messageId, redacted })
+        reportSent.set(dedupKey, { messageId, redacted, notified: shouldNotify })
         while (reportSent.size > MAX_REPORT_LEDGER) {
           const oldest = reportSent.keys().next().value
           if (oldest === undefined) break
@@ -10817,13 +10931,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           nextBindings.find((candidate) => bindingKey(candidate) === bindingKey(nextBinding)) ?? nextBinding
         return {
           ok: true,
-          messageId,
+          ...(shouldNotify ? { messageId, notified: true } : { notified: false }),
           binding: bindingProjectionOf(persistedBinding),
           ...(redacted ? { redacted: true } : {}),
         }
       })
     },
-
     async requestDecision(input: RequestDecisionInput): Promise<ToolResult> {
       return runMcpWrite(async () => {
         const orchestrator = orchestratorTarget()
@@ -11294,6 +11407,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           return `- ${label}${detail ? `（${detail}）` : ''}`
         })
         const body = [
+          buildReturnCommandHint(decision.sessionId),
+          '',
           `${DECISION_MARKER} owner 已拍板 ${decision.decisionId}`,
           '',
           `问题：${safeAsk}`,
@@ -11302,11 +11417,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           ...(targetChat === 'new'
             ? [`原下游会话 ${decision.targetChatId} 已关闭或不存在，本会话为新建承接会话；背景：${safeContext ?? '（无）'}`]
             : []),
-          '',
-          buildReturnCommandHint(decision.sessionId),
         ].join('\n')
-        const answerFingerprint = decisionAnswerFingerprint(decision.decisionId, safeAnswer)
-        const sent = await sendHandoffReliable(redactHandoffNotification({
+        const answerHandoff = redactHandoffNotification({
           bot: botName,
           chat: targetChat,
           subject: `${DECISION_MARKER} 拍板结果：${safeAsk.slice(0, 60)}`,
@@ -11318,7 +11430,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             sessionId: decision.sessionId,
             targetChatId: decision.targetChatId,
           }),
-        }), {
+        })
+        // Measure the final post-redaction body (UTF-16 code units, `String.length`) so replacement
+        // text can never push the actual outbound payload past the safe delivery limit.
+        if (answerHandoff.body.length > MAX_HANDOFF_BODY_CHARS) {
+          return {
+            ok: false,
+            error: `拍板结果正文总长度超过安全投递上限（${MAX_HANDOFF_BODY_CHARS} 字），请压缩正文或落盘后引用文件路径`,
+          }
+        }
+        const answerFingerprint = decisionAnswerFingerprint(decision.decisionId, safeAnswer)
+        const sent = await sendHandoffReliable(answerHandoff, {
           operation: decisionAnswerOperation,
           fingerprint: answerFingerprint,
           deferClear: true,
@@ -15217,6 +15339,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       fallbackChat: firstLevelChat(card, snapshot),
       extraChats: orphanCloseoutChats(card.cardId, snapshot),
       previousCloseoutChatId: cardState(card.cardId).cleanup?.closeoutChatId,
+      previousOrphanCleanupSentAt: cardState(card.cardId).cleanup?.orphanCleanupSentAt,
       io: cleanupIo(),
     })
     invalidateGitProbes(treeWorktreePaths(tree))
@@ -15303,19 +15426,32 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       for (const chatId of targetIds) {
         const record = targets[chatId] ?? { chatId, state: 'pending' as const }
         if (record.state === 'closed') continue
+        // A target that already received minimal-cleanup instructions keeps its send count/time/
+        // fingerprint regardless of state (probe failure may have moved it to blocked_safety and an
+        // unknown state must never read as zero); one-click retry only resets genuine close-refusal
+        // counters. Legacy 0.17.2 waiting_items rows only have attempts/nextRetryAt and keep those too.
+        const hasMinimalCleanupSend =
+          record.cleanupSentAt !== undefined || record.cleanupItemFingerprint !== undefined
+        const legacyWaitingItems =
+          record.state === 'waiting_items' && (record.attempts ?? 0) > 0
+        const preserveMinimalCleanup = hasMinimalCleanupSend || legacyWaitingItems
         const nextRecord: CleanupTargetRecord = {
           ...record,
           chatId,
-          state: 'pending',
-          attempts: 0,
+          state: preserveMinimalCleanup ? record.state : 'pending',
+          attempts: preserveMinimalCleanup ? record.attempts : 0,
           ...(record.botName ? { botName: record.botName } : {}),
           ...(record.title ? { title: record.title } : {}),
         }
-        delete nextRecord.nextRetryAt
+        if (!preserveMinimalCleanup || record.nextRetryAt === undefined) delete nextRecord.nextRetryAt
         delete nextRecord.quarantinedAt
         delete nextRecord.lastReasonKind
         delete nextRecord.lastReasonText
-        delete nextRecord.openItemIds
+        if (!preserveMinimalCleanup) {
+          delete nextRecord.openItemIds
+          delete nextRecord.cleanupItemFingerprint
+          delete nextRecord.cleanupSentAt
+        }
         targets[chatId] = nextRecord
       }
       const pendingChatIds = Object.values(targets)
@@ -15386,6 +15522,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       fallbackChat: firstLevelChat(card, snapshot),
       extraChats: orphanCloseoutChats(input.cardId, snapshot),
       previousCloseoutChatId: cardState(input.cardId).cleanup?.closeoutChatId,
+      previousOrphanCleanupSentAt: cardState(input.cardId).cleanup?.orphanCleanupSentAt,
       io: cleanupIo(),
     })
     invalidateGitProbes(treeWorktreePaths(tree))

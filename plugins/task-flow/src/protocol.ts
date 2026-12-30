@@ -665,6 +665,12 @@ export type StoredCardState = {
     closeIssues?: CleanupCloseIssue[]
     /** A light note when the orchestrator root chat could not be closed after reclaim. */
     orchestratorCloseNote?: string
+    /**
+     * Orphan-cleanup sent markers for this card (root session), keyed by the target chat id.
+     * The card key + target chat id forms the stable `(rootSessionId, targetChatId)` key. The
+     * timestamp enforces the retry backoff and lets the map expire with the card cleanup record.
+     */
+    orphanCleanupSentAt?: Record<string, number>
     /* --- v0.10.0 per-target state machine (all optional, zero-migration) --- */
     /**
      * Per-target cleanup state, keyed by `chatId` (a Record, not an array: one target per chat is an
@@ -2007,7 +2013,7 @@ export const OWNER_ANSWER_MARKER = '[task-flow:owner-answer]'
 /** The idempotency marker of the protocol block appended to owner-answer messages. */
 export const OWNER_ANSWER_PROTOCOL_MARKER = '[task-flow:owner-answer-protocol:v1]'
 /** The plugin release version used for static asset version substitution. */
-export const TASK_FLOW_VERSION = '0.17.2'
+export const TASK_FLOW_VERSION = '0.18.0'
 
 export const PROTOCOL_MARKER = '[task-flow-protocol:v1]'
 export const CLEANUP_MARKER = '[task-flow:cleanup]'
@@ -2045,6 +2051,53 @@ function bareChatId(handle: string): string {
 /** Public alias of {@link bareChatId} for WP1/WP2 reuse; behaviour unchanged. */
 export const normalizeChatHandle = bareChatId
 
+/** Maximum persisted per-card orphan-cleanup sent markers kept by the shared normalizer/budget pass. */
+export const MAX_ORPHAN_CLEANUP_MARKERS = 16
+const ORPHAN_CLEANUP_FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+/**
+ * The single shared normalizer for `cleanup.orphanCleanupSentAt` markers (load sanitizer, cleanup
+ * orchestrator, and cards-shard budget trimming). It rejects dangerous keys / path-like or overlong
+ * keys, folds chat handles to their canonical id, keeps the newest timestamp for duplicates, and
+ * retains at most the newest {@link MAX_ORPHAN_CLEANUP_MARKERS} entries.
+ */
+export function normalizeOrphanCleanupSentAt(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const newest = new Map<string, number>()
+  for (const [rawKey, rawValue] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof rawKey !== 'string') continue
+    const trimmed = rawKey.trim()
+    const lower = trimmed.toLowerCase()
+    if (
+      trimmed.length === 0 ||
+      trimmed.length > 256 ||
+      ORPHAN_CLEANUP_FORBIDDEN_KEYS.has(lower) ||
+      /[\\/\s]/.test(trimmed)
+    ) {
+      continue
+    }
+    const key = normalizeChatHandle(trimmed)
+    if (
+      key.length === 0 ||
+      key.length > 256 ||
+      ORPHAN_CLEANUP_FORBIDDEN_KEYS.has(key) ||
+      /[\\/\s]/.test(key)
+    ) {
+      continue
+    }
+    if (typeof rawValue !== 'number' || !Number.isFinite(rawValue)) continue
+    const sentAt = Math.floor(rawValue)
+    if (sentAt <= 0) continue
+    const previous = newest.get(key)
+    if (previous === undefined || sentAt > previous) newest.set(key, sentAt)
+  }
+  return Object.fromEntries(
+    [...newest.entries()]
+      .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
+      .slice(0, MAX_ORPHAN_CLEANUP_MARKERS),
+  )
+}
+
 /** The minimum shape a message must expose to be judged a directional return handoff. */
 type ReturnHandoffLike = {
   type?: string | null
@@ -2078,18 +2131,26 @@ export function buildReturnCommand(sessionId: string): string {
 }
 
 /**
- * The block appended to a downstream handoff: it prefers the deterministic `taskflow_report` MCP tool,
- * and falls back to the exact targeted `orca orchestration send` command only when the tool is
- * unavailable. `reply` is never used here: the plugin sender has no inbox, so
- * `orca orchestration reply` fails with `terminal_not_found`.
+ * Hard total-body cap for dispatch/answerDecision MCP handoffs, measured in UTF-16 code units
+ * (`String.length`), consistent with the Orca handoff payload contract and existing MCP field caps.
+ */
+export const MAX_HANDOFF_BODY_CHARS = 8000
+
+/**
+ * The compact header prepended to a downstream dispatch / decision-answer handoff. It stays at the
+ * very head of the body so Orca's long-message tail truncation can never cut off the return path.
+ * It prefers the deterministic `taskflow_report` MCP tool, explains how to obtain the current chat
+ * id (`ORCA_AGENT_SESSION_ID` or `orca bot chats`), and keeps the exact targeted fallback command.
+ * `reply` is never used here: the plugin sender has no inbox, so `orca orchestration reply` fails
+ * with `terminal_not_found`.
  */
 export function buildReturnCommandHint(sessionId: string): string {
   const target = bareChatId(sessionId) || '<编排会话chatId>'
   return [
-    `（回传指引：优先调用 MCP 工具 taskflow_report(sessionId='${target}', chatId='<本会话 chatId>', body, subject?, kind?)，由插件以 plugin:task-flow 身份代你唤醒编排会话并原子更新看板；kind 取 progress / final / blocked，默认 final。）`,
-    '仅当 MCP 工具不可用时，降级用下面这条定向命令送回原编排会话（发件方无收件箱，请勿对本来信调用 orca orchestration reply，否则会报 terminal_not_found）：',
+    `【回传与勿回复（先读）】优先调用 MCP 工具 taskflow_report(sessionId='${target}', chatId='<本会话 chatId>', body, subject?, kind?, notify?)：插件会以 plugin:task-flow 身份代你唤醒编排会话并原子更新看板；kind 取 progress / final（默认）/ blocked，progress 默认不唤醒（需唤醒时传 notify=true）。`,
+    '当前会话 chatId 优先读取平台注入的 ORCA_AGENT_SESSION_ID 环境变量；取不到时运行 orca bot chats --json 核对当前会话 id。仅当 MCP 工具不可用时，才降级执行定向回传：',
     buildReturnCommand(sessionId),
-    '（多行正文请改用 --body-file <文件>。）',
+    '（多行正文请改用 --body-file <文件>。）发件方无收件箱，请勿对本来信调用 orca orchestration reply，否则会报 terminal_not_found。',
   ].join('\n')
 }
 
@@ -2170,6 +2231,10 @@ export type CleanupTargetRecord = {
   lastReasonText?: string
   /** Open item ids still blocking this chat (used for the minimal targeted cleanup). */
   openItemIds?: string[]
+  /** Sorted-unique fingerprint of the itemIds set last sent to this target. */
+  cleanupItemFingerprint?: string
+  /** Epoch ms of the last minimal-cleanup handoff actually sent to this target. */
+  cleanupSentAt?: number
   /** Epoch ms the target was quarantined (stopped auto-retrying). */
   quarantinedAt?: number
 }

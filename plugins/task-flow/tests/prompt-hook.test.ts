@@ -110,6 +110,9 @@ test('return guidance prefers taskflow_report and keeps the send --to command as
   assert.match(hint, /仅当 MCP 工具不可用时/, 'the hint names the fallback condition')
   assert.match(hint, /orca orchestration send --to orca_session_id:chat-root --type handoff/, 'the fallback send command is preserved')
   assert.match(hint, /terminal_not_found/)
+  assert.match(hint, /ORCA_AGENT_SESSION_ID/, 'the hint prefers the platform-injected session id env')
+  assert.match(hint, /orca bot chats --json/, 'the hint explains the CLI fallback to verify the chat id')
+  assert.match(hint, /^【回传与勿回复（先读）】/, 'guidance is a compact head block, not a tail paragraph')
 })
 
 test('a plugin-relayed taskflow_report is treated as a downstream relay, not a new dispatch', () => {

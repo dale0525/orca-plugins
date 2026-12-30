@@ -19,10 +19,19 @@ import {
   CLEANING_HARD_TIMEOUT_MS,
   CLEANING_SETTLE_GRACE_MS,
   CLOSEOUT_TIMEOUT_MS,
+  ORPHAN_CLEANUP_RETRY_BACKOFF_MS,
   type ChatCleanupFacts,
   type CleanupIo,
 } from '../src/cleanup-orchestrator.ts'
-import type { GitProbe, SessionNode, SessionRelationTree, StoredCardState, WorkerNode } from '../src/protocol.ts'
+import {
+  MAX_ORPHAN_CLEANUP_MARKERS,
+  normalizeOrphanCleanupSentAt,
+  type GitProbe,
+  type SessionNode,
+  type SessionRelationTree,
+  type StoredCardState,
+  type WorkerNode,
+} from '../src/protocol.ts'
 import { WAIT_ITEMS_GRACE_MS } from '../src/cleanup-policy.ts'
 import { buildGraph, type GraphInput } from '../src/graph-builder.ts'
 
@@ -128,6 +137,7 @@ function recorder(
   options: {
     now?: number
     failHandoff?: boolean
+    failHandoffWhen?: (input: { bot?: string; chat?: string; subject?: string; body?: string }) => boolean
     handoffChatId?: string
     /** What the inbox fallback resolves a `--chat new` receipt to. */
     inboxChatId?: string
@@ -168,7 +178,7 @@ function recorder(
       async sendHandoff(input) {
         handoffs.push({ bot: input.bot, chat: input.chat, subject: input.subject, body: input.body })
         events.push(`handoff:${input.chat ?? input.bot}`)
-        if (options.failHandoff) return { ok: false, message: 'boom' }
+        if (options.failHandoff || options.failHandoffWhen?.(input)) return { ok: false, message: 'boom' }
         return { ok: true, message: options.handoffChatId ?? 'chat-closeout' }
       },
       // The inbox fallback: a `--chat new` receipt often carries only a message id.
@@ -1770,7 +1780,9 @@ test('#40 精准关项发出残留 Item ID，核对归零后才关窗', () => {
     now: NOW + 2000,
   })
   assert.equal(sent.targets['chat-pm']?.attempts, 1)
-  assert.equal(sent.targets['chat-pm']?.nextRetryAt, NOW + 2000 + 60_000)
+  assert.match(sent.targets['chat-pm']?.cleanupItemFingerprint ?? '', /^[0-9a-f]{40}$/)
+  assert.equal(sent.targets['chat-pm']?.cleanupSentAt, NOW + 2000)
+  assert.equal(sent.targets['chat-pm']?.nextRetryAt, NOW + 2000 + 5 * 60_000)
   assert.deepEqual(sent.closeChatIds, [])
 
   const zero = advanceCleanup({
@@ -2153,4 +2165,240 @@ test('#85 UX R1 活跃 Worker 阻断原因在详情为空时只显示 agent 名�
   assert.ok(reason)
   assert.match(reason!, /codex，codex\(ctx-real\)/)
   assert.doesNotMatch(reason!, /codex\(\)/)
+})
+
+
+test('orphan cleanup persists its sent marker across executions and respects backoff/change rules', async () => {
+  const { tree: built, inspection } = delegationFixture()
+  const extraChats = [{ botId: 'bot-closeout', botName: 'Closeout', chatId: 'chat-old' }]
+  const cleanupMails = (rec: Recorder) =>
+    rec.handoffs.filter((handoff) => handoff.subject.includes('[task-flow:cleanup]'))
+
+  const firstRec = recorder({ now: NOW, handoffChatId: 'chat-new-1' })
+  const first = await executeCleanup({
+    request: { cardId: 'chat-root', mode: 'delegate_closeout_then_clean' },
+    tree: built,
+    inspection,
+    closeoutBot: { botId: 'bot-closeout', botName: 'Closeout' },
+    fallbackChat: null,
+    extraChats,
+    io: firstRec.io,
+  })
+  assert.deepEqual(cleanupMails(firstRec).map((handoff) => handoff.chat), ['chat-old'])
+  assert.equal(first.state.orphanCleanupSentAt?.['chat-old'], NOW)
+
+  const sameRec = recorder({ now: NOW + 60_000, handoffChatId: 'chat-new-2' })
+  const same = await executeCleanup({
+    request: { cardId: 'chat-root', mode: 'delegate_closeout_then_clean' },
+    tree: built,
+    inspection,
+    closeoutBot: { botId: 'bot-closeout', botName: 'Closeout' },
+    fallbackChat: null,
+    extraChats,
+    previousOrphanCleanupSentAt: first.state.orphanCleanupSentAt,
+    io: sameRec.io,
+  })
+  assert.deepEqual(cleanupMails(sameRec), [], 'the same target is not re-mailed inside the backoff window')
+  assert.equal(same.state.orphanCleanupSentAt?.['chat-old'], NOW, 'the persisted marker is carried forward')
+
+  const changedRec = recorder({ now: NOW + 120_000, handoffChatId: 'chat-new-3' })
+  const changed = await executeCleanup({
+    request: { cardId: 'chat-root', mode: 'delegate_closeout_then_clean' },
+    tree: built,
+    inspection,
+    closeoutBot: { botId: 'bot-closeout', botName: 'Closeout' },
+    fallbackChat: null,
+    extraChats: [...extraChats, { botId: 'bot-closeout', botName: 'Closeout', chatId: 'chat-old-2' }],
+    previousOrphanCleanupSentAt: same.state.orphanCleanupSentAt,
+    io: changedRec.io,
+  })
+  assert.deepEqual(
+    cleanupMails(changedRec).map((handoff) => handoff.chat),
+    ['chat-old-2'],
+    'a changed orphan set mails only the newly-added target',
+  )
+  assert.equal(changed.state.orphanCleanupSentAt?.['chat-old-2'], NOW + 120_000)
+
+  const elapsedRec = recorder({
+    now: NOW + ORPHAN_CLEANUP_RETRY_BACKOFF_MS,
+    handoffChatId: 'chat-new-4',
+  })
+  await executeCleanup({
+    request: { cardId: 'chat-root', mode: 'delegate_closeout_then_clean' },
+    tree: built,
+    inspection,
+    closeoutBot: { botId: 'bot-closeout', botName: 'Closeout' },
+    fallbackChat: null,
+    extraChats,
+    previousOrphanCleanupSentAt: changed.state.orphanCleanupSentAt,
+    io: elapsedRec.io,
+  })
+  assert.deepEqual(
+    cleanupMails(elapsedRec).map((handoff) => handoff.chat),
+    ['chat-old'],
+    'after the timeout backoff elapses the same target may be retried',
+  )
+})
+
+
+test('shared orphan marker normalizer filters dangerous keys, folds handles and keeps newest 16', () => {
+  const raw: Record<string, unknown> = {
+    ['__proto__']: 9999,
+    constructor: 9999,
+    prototype: 9999,
+    'bad/key': 9999,
+    'bad key': 9999,
+    ['k'.repeat(257)]: 9999,
+    empty: 0,
+    negative: -1,
+    nan: Number.NaN,
+    'orca_session_id:Chat-Target': 999,
+    'session:chat-target': 500,
+  }
+  for (let index = 0; index < 18; index += 1) {
+    raw[`chat-${String(index).padStart(2, '0')}`] = index + 1
+  }
+  const normalized = normalizeOrphanCleanupSentAt(raw)
+  assert.equal(Object.keys(normalized).length, MAX_ORPHAN_CLEANUP_MARKERS)
+  assert.equal(normalized['chat-target'], 999, 'normalized duplicate keys keep the newest timestamp')
+  assert.equal(normalized['chat-17'], 18)
+  assert.equal(normalized['chat-00'], undefined, 'oldest markers are evicted once over 16')
+  assert.equal(normalized['chat-01'], undefined)
+  assert.equal(normalized['chat-02'], undefined)
+  assert.equal(normalized['chat-03'], 4, 'the newest 16 survive')
+  assert.equal(Object.prototype.hasOwnProperty.call(normalized, '__proto__'), false)
+  assert.equal(Object.prototype.hasOwnProperty.call(normalized, 'constructor'), false)
+  assert.equal(Object.prototype.hasOwnProperty.call(normalized, 'bad/key'), false)
+  assert.equal(Object.prototype.hasOwnProperty.call(normalized, 'empty'), false)
+})
+
+test('failed minimal cleanup send records no attempts/cleanupSentAt/fingerprint marker', () => {
+  const readiness = {
+    'chat-pm': {
+      chatId: 'chat-pm',
+      closed: false,
+      openItemsCount: 1,
+      itemsUnknown: false,
+      openItemIds: ['item-pm'],
+      activeWorkerCount: 0,
+      runningOrWaitingAgent: false,
+      pendingNeedsYouItemIds: [],
+      unreadCount: 0,
+      unreadUnknown: false,
+    },
+  }
+  const pre = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    readiness,
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 1000,
+  })
+  assert.deepEqual(pre.sendCleanup, [{ chatId: 'chat-pm', itemIds: ['item-pm'] }])
+  const failed = advanceCleanup({
+    state: { ...cleaningState(NOW), targets: pre.targets, pendingChatIds: pre.pendingChatIds },
+    chatsClosed: { 'chat-pm': false },
+    readiness,
+    cleanupSent: { 'chat-pm': false },
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 2000,
+  })
+  const record = failed.targets['chat-pm']
+  assert.equal(record?.state, 'waiting_items')
+  assert.equal(record?.attempts ?? 0, 0, 'a failed send never increments the send count')
+  assert.equal(record?.cleanupSentAt, undefined, 'a failed send never stamps cleanupSentAt')
+  assert.equal(record?.cleanupItemFingerprint, undefined, 'a failed send never records a fingerprint')
+  const retry = advanceCleanup({
+    state: { ...cleaningState(NOW), targets: failed.targets, pendingChatIds: failed.pendingChatIds },
+    chatsClosed: { 'chat-pm': false },
+    readiness,
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 3000,
+  })
+  assert.deepEqual(retry.sendCleanup, [{ chatId: 'chat-pm', itemIds: ['item-pm'] }], 'a failed send can retry immediately')
+})
+
+test('failed orphan cleanup send never writes orphanCleanupSentAt and can retry at the same timestamp', async () => {
+  const { tree: built, inspection } = delegationFixture()
+  const extraChats = [{ botId: 'bot-closeout', botName: 'Closeout', chatId: 'chat-old' }]
+  const cleanupMails = (rec: Recorder) =>
+    rec.handoffs.filter((handoff) => handoff.subject.includes('[task-flow:cleanup]'))
+
+  const failedRec = recorder({
+    now: NOW,
+    handoffChatId: 'chat-new-1',
+    failHandoffWhen: (input) => input.chat === 'chat-old',
+  })
+  const failed = await executeCleanup({
+    request: { cardId: 'chat-root', mode: 'delegate_closeout_then_clean' },
+    tree: built,
+    inspection,
+    closeoutBot: { botId: 'bot-closeout', botName: 'Closeout' },
+    fallbackChat: null,
+    extraChats,
+    io: failedRec.io,
+  })
+  assert.equal(cleanupMails(failedRec).length, 1, 'the orphan handoff was attempted')
+  assert.equal(failed.state.orphanCleanupSentAt, undefined, 'a failed send never records a sent marker')
+  assert.ok(failed.warnings.some((warning) => warning.includes('chat-old')), 'the failure is surfaced as a warning')
+
+  const retryRec = recorder({ now: NOW, handoffChatId: 'chat-new-2' })
+  const retried = await executeCleanup({
+    request: { cardId: 'chat-root', mode: 'delegate_closeout_then_clean' },
+    tree: built,
+    inspection,
+    closeoutBot: { botId: 'bot-closeout', botName: 'Closeout' },
+    fallbackChat: null,
+    extraChats,
+    previousOrphanCleanupSentAt: failed.state.orphanCleanupSentAt,
+    io: retryRec.io,
+  })
+  assert.equal(cleanupMails(retryRec).length, 1, 'the orphan target is retried immediately after a failure')
+  assert.equal(retried.state.orphanCleanupSentAt?.['chat-old'], NOW)
+})
+
+test('two cards with the same orphan target keep isolated sent markers', async () => {
+  const { tree: built, inspection } = delegationFixture()
+  const extraChats = [{ botId: 'bot-closeout', botName: 'Closeout', chatId: 'chat-shared-orphan' }]
+  const cardARec = recorder({ now: NOW, handoffChatId: 'chat-new-a' })
+  const cardA = await executeCleanup({
+    request: { cardId: 'card-a', mode: 'delegate_closeout_then_clean' },
+    tree: built,
+    inspection,
+    closeoutBot: { botId: 'bot-closeout', botName: 'Closeout' },
+    fallbackChat: null,
+    extraChats,
+    io: cardARec.io,
+  })
+  assert.deepEqual(
+    cardARec.handoffs.filter((handoff) => handoff.subject.includes('[task-flow:cleanup]')).map((handoff) => handoff.chat),
+    ['chat-shared-orphan'],
+  )
+  assert.equal(cardA.state.orphanCleanupSentAt?.['chat-shared-orphan'], NOW)
+
+  const cardBRec = recorder({ now: NOW + 1_000, handoffChatId: 'chat-new-b' })
+  const cardB = await executeCleanup({
+    request: { cardId: 'card-b', mode: 'delegate_closeout_then_clean' },
+    tree: built,
+    inspection,
+    closeoutBot: { botId: 'bot-closeout', botName: 'Closeout' },
+    fallbackChat: null,
+    extraChats,
+    io: cardBRec.io,
+  })
+  assert.deepEqual(
+    cardBRec.handoffs.filter((handoff) => handoff.subject.includes('[task-flow:cleanup]')).map((handoff) => handoff.chat),
+    ['chat-shared-orphan'],
+    'card A marker never suppresses card B',
+  )
+  assert.equal(cardB.state.orphanCleanupSentAt?.['chat-shared-orphan'], NOW + 1_000)
 })
