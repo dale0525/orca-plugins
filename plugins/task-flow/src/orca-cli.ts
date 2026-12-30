@@ -600,6 +600,8 @@ export type OrchestrationRequestShowResult = {
   requestId: string | null
   state: string | null
   interpretation: string | null
+  /** Real target chat id when the full receipt exposes one; never a `new` placeholder. */
+  chatId?: string | null
   error?: string
   errorCode?: string
   errorObject?: CliErrorEnvelope
@@ -1134,26 +1136,26 @@ const PRIVATE_KEY_BLOCK_PATTERN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?
 const PRIVATE_KEY_BLOCK_GLOBAL = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi
 /** Complete authorization headers first, so a generic key:value rule never leaves the token behind. */
 const AUTHORIZATION_HEADER_PATTERN =
-  /\b((?:Proxy-)?Authorization)\s*[:：]\s*(?!(?:\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]|(?:Bearer|Basic|Token)\s+\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]))(?:(?:Bearer|Basic|Token)\s+)?(?:"[^"\\\r\n]*"|'[^'\\\r\n]*'|[^\s,;，；)）\]}"']+)/i
+  /\b((?:Proxy-)?Authorization)\s*[:：]\s*(?!(?:\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]|(?:Bearer|Basic|Token)\s+\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]))(?:(?:Bearer|Basic|Token)\s+)?(?:"[^"\\\r\n]*"|'[^'\\\r\n]*'|[^\s,;，；、。：！？)）\]】」』"']+)/i
 const AUTHORIZATION_HEADER_GLOBAL =
-  /\b((?:Proxy-)?Authorization)\s*[:：]\s*(?!(?:\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]|(?:Bearer|Basic|Token)\s+\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]))(?:(?:Bearer|Basic|Token)\s+)?(?:"[^"\\\r\n]*"|'[^'\\\r\n]*'|[^\s,;，；)）\]}"']+)/gi
+  /\b((?:Proxy-)?Authorization)\s*[:：]\s*(?!(?:\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]|(?:Bearer|Basic|Token)\s+\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]))(?:(?:Bearer|Basic|Token)\s+)?(?:"[^"\\\r\n]*"|'[^'\\\r\n]*'|[^\s,;，；、。：！？)）\]】」』"']+)/gi
 /** `authorization=Basic ...` / `authorization=Bearer ...` carry the scheme inside one value. */
-const AUTHORIZATION_ASSIGN_PATTERN = /\b((?:proxy-)?authorization)\s*=\s*(?:(?:bearer|basic|token)\s+)?(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&]+)/i
-const AUTHORIZATION_ASSIGN_GLOBAL = /\b((?:proxy-)?authorization)\s*=\s*(?:(?:bearer|basic|token)\s+)?(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&]+)/gi
+const AUTHORIZATION_ASSIGN_PATTERN = /\b((?:proxy-)?authorization)\s*=\s*(?:(?:bearer|basic|token)\s+)?(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&，。；：！？、）】」』]+)/i
+const AUTHORIZATION_ASSIGN_GLOBAL = /\b((?:proxy-)?authorization)\s*=\s*(?:(?:bearer|basic|token)\s+)?(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&，。；：！？、）】」』]+)/gi
 const PLACEHOLDER_GUARD_SOURCE = `(?!\\[(?:已脱敏|路径已脱敏|凭据已脱敏)\\])`
 const SENSITIVE_JSON_KEY_VALUE_SOURCE = `(["'](?:${SENSITIVE_KEY_NAMES})["']\\s*[:：]\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、)）\\]}]+)`
 const SENSITIVE_JSON_KEY_VALUE_PATTERN = new RegExp(SENSITIVE_JSON_KEY_VALUE_SOURCE, 'i')
 const SENSITIVE_JSON_KEY_VALUE_GLOBAL = new RegExp(SENSITIVE_JSON_KEY_VALUE_SOURCE, 'gi')
-const SENSITIVE_KEY_VALUE_SOURCE = `(^|[\\s,;，；、|"'\`(\\[（{:=：\\u4e00-\\u9fff])((?:${SENSITIVE_KEY_NAMES})\\s*(?:=|:|：)\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、)）\\]}"']+)`
+const SENSITIVE_KEY_VALUE_SOURCE = `(^|[\\s,;，；、|"'\`(\\[（{:=：\\u4e00-\\u9fff])((?:${SENSITIVE_KEY_NAMES})\\s*(?:=|:|：)\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、。：！？)）\\]】」』"']+)`
 const SENSITIVE_KEY_VALUE_PATTERN = new RegExp(SENSITIVE_KEY_VALUE_SOURCE, 'i')
 const SENSITIVE_KEY_VALUE_GLOBAL = new RegExp(SENSITIVE_KEY_VALUE_SOURCE, 'gi')
 const CREDENTIAL_JSON_KEY_VALUE_SOURCE = `(["'](?:${CREDENTIAL_KEY_NAMES})["']\\s*[:：]\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、)）\\]}]+)`
 const CREDENTIAL_JSON_KEY_VALUE_GLOBAL = new RegExp(CREDENTIAL_JSON_KEY_VALUE_SOURCE, 'gi')
-const CREDENTIAL_KEY_VALUE_SOURCE = `(^|[\\s,;，；、|"'\`(\\[（{:=：\\u4e00-\\u9fff])((?:${CREDENTIAL_KEY_NAMES})\\s*(?:=|:|：)\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、)）\\]}"']+)`
+const CREDENTIAL_KEY_VALUE_SOURCE = `(^|[\\s,;，；、|"'\`(\\[（{:=：\\u4e00-\\u9fff])((?:${CREDENTIAL_KEY_NAMES})\\s*(?:=|:|：)\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、。：！？)）\\]】」』"']+)`
 const CREDENTIAL_KEY_VALUE_GLOBAL = new RegExp(CREDENTIAL_KEY_VALUE_SOURCE, 'gi')
 /** URL query credentials: keep the URL and non-sensitive parameters, redact only the value. */
-const URL_CREDENTIAL_PATTERN = new RegExp(`([?&](?:${CREDENTIAL_KEY_NAMES})=)(?!\\[(?:已脱敏|路径已脱敏|凭据已脱敏)\\])[^&#\\s"'<>]+`, 'i')
-const URL_CREDENTIAL_GLOBAL = new RegExp(`([?&](?:${CREDENTIAL_KEY_NAMES})=)(?!\\[(?:已脱敏|路径已脱敏|凭据已脱敏)\\])[^&#\\s"'<>]+`, 'gi')
+const URL_CREDENTIAL_PATTERN = new RegExp(`([?&](?:${CREDENTIAL_KEY_NAMES})=)(?!\\[(?:已脱敏|路径已脱敏|凭据已脱敏)\\])[^&#\\s"'<>，。；：！？、）】」』]+`, 'i')
+const URL_CREDENTIAL_GLOBAL = new RegExp(`([?&](?:${CREDENTIAL_KEY_NAMES})=)(?!\\[(?:已脱敏|路径已脱敏|凭据已脱敏)\\])[^&#\\s"'<>，。；：！？、）】」』]+`, 'gi')
 /** Redact only the failed-command segment, never a Chinese conclusion or numbers after punctuation. */
 const COMMAND_FAILED_GLOBAL = /\bcommand failed\b[^\r\n，。；;！？!?]*/gi
 /** `/Applications` at a real boundary; a URL host segment (`https://example.org/Applications`) stays intact. */
@@ -1425,6 +1427,28 @@ function workerOf(value: unknown): RawWorker | null {
   }
 }
 
+const PLACEHOLDER_CHAT_IDS = new Set([
+  'new',
+  'pending',
+  'unknown',
+  'none',
+  'null',
+  'undefined',
+  'auto',
+  'latest',
+  'current',
+  'default',
+  'placeholder',
+])
+
+/** Route placeholders such as `--chat new` are never real downstream chat ids. */
+export function isPlaceholderChatId(value: string | null | undefined): boolean {
+  const text = String(value ?? '').trim().toLowerCase()
+  if (!text) return true
+  const bare = text.replace(/^(?:orca_session_id:|session:|chat:)/, '').trim()
+  return bare.length === 0 || PLACEHOLDER_CHAT_IDS.has(bare)
+}
+
 /**
  * The chat an `orca orchestration send --json` landed in. The field name has moved around, so every
  * spelling the CLI has used is read, including a nested `chat` record.
@@ -1434,12 +1458,12 @@ export function chatIdOf(value: unknown): string {
   const record = value as Record<string, unknown>
   for (const key of ['chatId', 'chat_id', 'targetChatId', 'chat']) {
     const raw = record[key]
-    if (typeof raw === 'string' && raw.trim().length > 0) return raw.trim()
+    if (typeof raw === 'string' && raw.trim().length > 0 && !isPlaceholderChatId(raw)) return raw.trim()
   }
   const chat = record.chat
   if (chat && typeof chat === 'object') {
     const id = (chat as Record<string, unknown>).id
-    if (typeof id === 'string' && id.trim().length > 0) return id.trim()
+    if (typeof id === 'string' && id.trim().length > 0 && !isPlaceholderChatId(id)) return id.trim()
   }
   return ''
 }
@@ -1602,6 +1626,7 @@ export function parseBindingTableResult(markdown: string): BindingTableParseResu
   let header: (keyof BindingRow)[] | null = null
   const rows: BindingRow[] = []
   let sawTableLine = false
+  let expectSeparator = false
   let ok = true
   let reason: string | undefined
   const markUnknown = (why: string): void => {
@@ -1617,16 +1642,34 @@ export function parseBindingTableResult(markdown: string): BindingTableParseResu
     }
     sawTableLine = true
     const cells = cellsOf(line)
-    if (isSeparatorRow(cells)) continue
+    if (isSeparatorRow(cells)) {
+      if (header && cells.length !== header.length) markUnknown('分隔行宽度与表头不一致')
+      expectSeparator = false
+      continue
+    }
     if (!header) {
       const mapped = cells.map((cell) => BINDING_COLUMNS[cell.toLowerCase().replace(/\s+/g, '_')])
       if (mapped.includes('sessionId')) {
+        const seenColumns = new Set<keyof BindingRow>()
+        let duplicateColumn = false
+        for (const column of mapped) {
+          if (!column) continue
+          if (seenColumns.has(column)) duplicateColumn = true
+          seenColumns.add(column)
+        }
+        if (duplicateColumn) markUnknown('表头存在重复或歧义列名')
         header = mapped as (keyof BindingRow)[]
+        expectSeparator = true
       } else {
         markUnknown('表头缺少 session_id')
       }
       continue
     }
+    if (expectSeparator) {
+      markUnknown('表头后缺少分隔行')
+      expectSeparator = false
+    }
+    if (cells.length !== header.length) markUnknown('行宽与表头不一致')
     const row: Partial<Record<keyof BindingRow, string>> = {}
     cells.forEach((cell, index) => {
       const column = header?.[index]
@@ -2197,7 +2240,7 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
         return { ok: false, requestId: null, state: null, interpretation: null, error: '缺少请求 id' }
       }
       const result = await run(
-        ['orchestration', 'request-show', '--request', request, '--json'],
+        ['orchestration', 'request-show', '--request', request, '--json', '--full'],
         timeoutMs,
         'background',
       )
@@ -2215,11 +2258,18 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
           error: 'orca orchestration request-show 没有返回可解析的 JSON',
         }
       }
+      const rawChatId =
+        chatIdOf(payload) ||
+        chatIdOf(payload.result) ||
+        chatIdOf(payload.request) ||
+        chatIdOf(payload.receipt) ||
+        chatIdOf(payload.response)
       return {
         ok: true,
         requestId: stringOf(payload.requestId) ?? request,
         state: stringOf(payload.state),
         interpretation: stringOf(payload.interpretation),
+        ...(rawChatId ? { chatId: rawChatId } : {}),
       }
     },
     async agentList(agentOptions) {
@@ -2545,7 +2595,7 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
     },
     async readBindings(path) {
       const result = await readBindingsResult(path)
-      return result.ok ? result.rows : []
+      return result.rows
     },
     async readBindingsChecked(path) {
       return await readBindingsResult(path)

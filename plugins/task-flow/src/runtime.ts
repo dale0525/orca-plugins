@@ -116,10 +116,12 @@ import {
   type MobileWebServer,
 } from './web-server.ts'
 import {
+  chatIdOf,
   containsSensitiveText,
   createExecFile,
   createOrcaCli,
   hasAmbiguousUnquotedPathBoundary,
+  isPlaceholderChatId,
   leaksInternalPathOrCommand,
   pathPresenceOf,
   redactCredentialText,
@@ -760,20 +762,66 @@ export function coerceSettings(raw: Record<string, unknown>): SettingsView {
   }
 }
 
+/** A real chat id, never a routing placeholder such as `new`/`pending` or an empty handle. */
+function realChatIdOf(value: string | null | undefined): string {
+  if (isPlaceholderChatId(value)) return ''
+  return normalizeSessionId(value) ?? ''
+}
+
 /**
- * The chat id a `--chat new` handoff created. `orca orchestration send` usually prints no chat id, so
- * the receipt's `messageId` is read back from the inbox row's `to_handle`. '' when neither knows it,
- * which is never treated as a failure.
+ * The chat id a `--chat new` handoff created. Prefer the printed id, then read the receipt's
+ * `messageId`/`requestId` back from the inbox, and finally ask the host's request receipt. '' means
+ * the id is not confirmed yet (callers keep pending state instead of writing the literal `new`).
  */
 export async function resolveNewChatId(cli: OrcaCli, sent: HandoffResult): Promise<string> {
   // A printed id may still carry a `chat:` / `orca_session_id:` prefix; the chat index is keyed by the
   // bare lowercase id, so an unnormalised one would be looked up and never found.
-  const printed = normalizeSessionId(sent.message)
+  const printed = realChatIdOf(sent.message)
   if (printed) return printed
-  if (!sent.messageId) return ''
-  const inbox = await cli.orchestrationInbox(60)
-  const hit = inbox.find((message) => message.id === sent.messageId)
-  return (hit?.to_handle ? normalizeSessionId(hit.to_handle) : null) ?? ''
+  const messageId = String(sent.messageId ?? '').trim()
+  const requestId = String((sent as HandoffResult & { requestId?: string }).requestId ?? '').trim()
+  if ((messageId || requestId) && typeof cli.orchestrationInbox === 'function') {
+    try {
+      const inbox = await cli.orchestrationInbox(60)
+      const byMessage = messageId ? inbox.find((message) => message.id === messageId) : undefined
+      const fromMessage = realChatIdOf(byMessage?.to_handle)
+      if (fromMessage) return fromMessage
+      if (requestId) {
+        const byRequest = inbox.find((message) => {
+          if (message.id === requestId || message.run_id === requestId) return true
+          if (message.payload === undefined) return false
+          try {
+            return JSON.stringify(message.payload).includes(requestId)
+          } catch {
+            return false
+          }
+        })
+        const fromRequest = realChatIdOf(byRequest?.to_handle)
+        if (fromRequest) return fromRequest
+      }
+    } catch {
+      // fall through to request-show; unresolved stays pending/manual per caller
+    }
+  }
+  if (requestId && typeof cli.orchestrationRequestShow === 'function') {
+    try {
+      const shown = await cli.orchestrationRequestShow(requestId)
+      if (shown.ok) {
+        const shownRecord = shown as unknown as Record<string, unknown>
+        const fromShow =
+          realChatIdOf(shown.chatId ?? '') ||
+          realChatIdOf(chatIdOf(shownRecord)) ||
+          realChatIdOf(chatIdOf(shownRecord.result)) ||
+          realChatIdOf(chatIdOf(shownRecord.request)) ||
+          realChatIdOf(chatIdOf(shownRecord.receipt)) ||
+          realChatIdOf(chatIdOf(shownRecord.response))
+        if (fromShow) return fromShow
+      }
+    } catch {
+      // unresolved
+    }
+  }
+  return ''
 }
 
 /**
@@ -5991,9 +6039,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     )
     reportGeneration.set(key, generation)
   }
-  /** Redacts the same leak class as `leaksInternalPathOrCommand`, falling back to a safe default. */
-  const redactLeakOrFallback = (text: string, fallback: string): string =>
-    text.trim().length > 0 && !leaksInternalPathOrCommand(text) ? text : fallback
   /** The last normalized state per agent/session, so a repeated heartbeat is not mistaken for activity. */
   const lastAgentState = new Map<string, string>()
   /** Per-chat backoff for the reclaimed-card residual backfill, so a refusal never re-spams every 15s. */
@@ -10432,20 +10477,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return resolveBot(fresh, needle)
   }
 
-  const sourceBotForChat = async (chatId: string): Promise<string | null> => {
-    const known = botNameForChat(chatId)
-    if (known) return known
-    const bots = lastSnapshot?.bots?.length ? lastSnapshot.bots : await getCli().botList().catch(() => [] as RawBot[])
-    const wanted = normalizeSessionId(chatId) ?? chatId.toLowerCase()
-    for (const bot of bots) {
-      const chats = await getCli().botChats(bot.id, { all: true }).catch(() => [] as RawChat[])
-      if (chats.some((chat) => (normalizeSessionId(chat.id) ?? chat.id.toLowerCase()) === wanted)) {
-        return bot.name
-      }
-    }
-    return null
-  }
-
   /** Stable non-plaintext request identity: differs on original fields even when redaction collides. */
   const decisionRequestFingerprint = (
     input: Pick<RequestDecisionInput, 'ask' | 'options' | 'recommended' | 'multi' | 'context'>,
@@ -10967,6 +10998,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           }
         }
         const client = getCli()
+        const decisionAnswerOperation = 'decision_answer'
+        const decisionAnswerFingerprint = (decisionId: string, safeAnswer: string): string =>
+          shortFingerprint([decisionAnswerOperation, decisionId, safeAnswer])
+        const clearAnswerPending = async (decisionId: string, safeAnswer: string): Promise<void> => {
+          await clearPendingMutationRequest(
+            decisionAnswerOperation,
+            decisionAnswerFingerprint(decisionId, safeAnswer),
+          )
+        }
         const bindingKeyOf = (value: Pick<StoredBinding, 'sessionId' | 'targetChatId'>): string =>
           `${(normalizeSessionId(value.sessionId) ?? value.sessionId.toLowerCase())}\u0000${(normalizeSessionId(value.targetChatId) ?? value.targetChatId.toLowerCase())}`
         const pendingDecisionList = (
@@ -11043,40 +11083,29 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
                   (normalizeSessionId(params.targetDecision.targetChatId) ??
                     params.targetDecision.targetChatId.toLowerCase()),
             )
-            // A duplicate receipt that lands on an existing (sessionId, targetChatId) row must not erase
-            // the dispatch round's evidence (deliveredAt/messageId/kind/dispatchKey/lastRequestId).
-            const keepEvidence = previousForPair
-              ? {
-                  ...(previousForPair.deliveredAt !== undefined
-                    ? { deliveredAt: previousForPair.deliveredAt }
-                    : {}),
-                  ...(previousForPair.deliveredMessageId
-                    ? { deliveredMessageId: previousForPair.deliveredMessageId }
-                    : {}),
-                  ...(previousForPair.deliveredKind ? { deliveredKind: previousForPair.deliveredKind } : {}),
-                  ...(previousForPair.dispatchKey ? { dispatchKey: previousForPair.dispatchKey } : {}),
-                  ...(previousForPair.lastRequestId
-                    ? { lastRequestId: previousForPair.lastRequestId }
-                    : {}),
-                }
-              : {}
+            // A duplicate receipt onto an existing (sessionId, targetChatId) row reuses that row
+            // verbatim: it keeps currentAction, delivered*, dispatchKey/lastRequestId AND its released
+            // status (a closed binding is never revived just because a receipt resolves the same pair).
             const dispatchGeneration = previousForPair
               ? (bindingDispatchGeneration(previousForPair) ?? 1)
               : (bindingDispatchGeneration(previousForDecision) ?? 0) + 1
-            const binding: StoredBindingWithDispatchGeneration = {
-              ...keepEvidence,
-              sessionId: params.targetDecision.sessionId,
-              targetChatId: params.routedToChatId,
-              targetBot: params.targetDecision.targetBot,
-              status: 'active',
-              roleTopic:
-                previousForPair?.roleTopic ??
-                previousForDecision?.roleTopic ??
-                params.targetDecision.ask.slice(0, 200),
-              dispatchGeneration,
-              pendingDecisionRoute: { decisionId: params.targetDecision.decisionId, ...pendingRoute },
-              updatedAt: previousForPair?.updatedAt ?? stamp,
-            }
+            const binding: StoredBindingWithDispatchGeneration = previousForPair
+              ? {
+                  ...previousForPair,
+                  dispatchGeneration,
+                  pendingDecisionRoute: { decisionId: params.targetDecision.decisionId, ...pendingRoute },
+                }
+              : {
+                  sessionId: params.targetDecision.sessionId,
+                  targetChatId: params.routedToChatId,
+                  targetBot: params.targetDecision.targetBot,
+                  status: 'active',
+                  roleTopic:
+                    previousForDecision?.roleTopic ?? params.targetDecision.ask.slice(0, 200),
+                  dispatchGeneration,
+                  pendingDecisionRoute: { decisionId: params.targetDecision.decisionId, ...pendingRoute },
+                  updatedAt: stamp,
+                }
             nextBindings = trimBindings([
               ...stored.bindings.filter((candidate) => bindingKeyOf(candidate) !== bindingKeyOf(binding)),
               binding,
@@ -11089,6 +11118,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             decisions: nextDecisions,
             ...(bindingChanged ? { bindings: nextBindings } : {}),
           }
+          let recoveryPersisted = false
           if (bindingChanged) {
             // Strict ordering: bindings must be confirmed before the decision can be reported resolved.
             const bindingsSaved = await persistShardConfirmed(['bindings'])
@@ -11103,7 +11133,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
                   stamp,
                 ),
               }
-              await persistShardConfirmed(['decisions'])
+              const fallbackSaved = await persistShardConfirmed(['decisions'])
+              if (fallbackSaved) await clearAnswerPending(params.targetDecision.decisionId, params.safeAnswer)
               return {
                 ok: false,
                 error: '拍板结果已送达但保存活跃绑定失败，已保留待恢复状态',
@@ -11111,6 +11142,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
                 pending: true,
               }
             }
+            recoveryPersisted = true
+            await clearAnswerPending(params.targetDecision.decisionId, params.safeAnswer)
           }
           // Persist the recoverable pending receipt first: if the final resolved write dies, a restart
           // can still resume from these delivery credentials without blindly re-sending.
@@ -11132,6 +11165,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               pending: true,
             }
           }
+          if (!recoveryPersisted) {
+            await clearAnswerPending(params.targetDecision.decisionId, params.safeAnswer)
+          }
           stored = { ...stored, decisions: nextDecisions }
           const decisionsSaved = await persistShardConfirmed(['decisions'])
           if (!decisionsSaved) {
@@ -11150,6 +11186,19 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               retryable: true,
               pending: true,
             }
+          }
+          // Confirmation is durable: drop the temporary recovery copy from the persisted binding.
+          let pendingCopies = 0
+          const cleanedBindings = stored.bindings.map((candidate) => {
+            if (candidate.pendingDecisionRoute?.decisionId !== params.targetDecision.decisionId) return candidate
+            pendingCopies += 1
+            const cleaned = { ...candidate }
+            delete cleaned.pendingDecisionRoute
+            return cleaned
+          })
+          if (pendingCopies > 0) {
+            stored = { ...stored, bindings: trimBindings(cleanedBindings) }
+            await persistShardConfirmed(['bindings'])
           }
           return {
             ok: true,
@@ -11177,20 +11226,38 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               pending: true,
             }
           }
-          if (pending.routedToChatId) {
+          const pendingChat = realChatIdOf(pending.routedToChatId)
+          if (pendingChat) {
             return await finalizeAnswer({
               targetDecision: decision,
               safeAnswer: pending.answer,
               where: pending.wasNewChat ? 'new' : 'existing',
-              routedToChatId: pending.routedToChatId,
+              routedToChatId: pendingChat,
               messageId: pending.messageId ?? null,
               requestId: pending.requestId,
             })
           }
-          const resolvedFromReceipt = pending.messageId
-            ? await resolveNewChatId(client, { ok: true, message: '', messageId: pending.messageId })
-            : ''
+          const resolvedFromReceipt = await resolveNewChatId(client, {
+            ok: true,
+            message: '',
+            ...(pending.messageId ? { messageId: pending.messageId } : {}),
+            ...(pending.requestId ? { requestId: pending.requestId } : {}),
+          })
           if (!resolvedFromReceipt) {
+            if (!pending.messageId) {
+              return {
+                ok: false,
+                decisionId: decision.decisionId,
+                status: 'needs_manual',
+                needsManual: true,
+                pending: true,
+                retryable: false,
+                error: '拍板结果已送达，但回执缺少新会话 ID 且无法按原请求自动回查；请人工核对新会话并补写活跃绑定',
+                answer: pending.answer,
+                routedToChatId: null,
+                messageId: null,
+              }
+            }
             return {
               ok: true,
               decisionId: decision.decisionId,
@@ -11244,6 +11311,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           '',
           buildReturnCommandHint(decision.sessionId),
         ].join('\n')
+        const answerFingerprint = decisionAnswerFingerprint(decision.decisionId, safeAnswer)
         const sent = await sendHandoffReliable(redactHandoffNotification({
           bot: botName,
           chat: targetChat,
@@ -11256,7 +11324,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             sessionId: decision.sessionId,
             targetChatId: decision.targetChatId,
           }),
-        }))
+        }), {
+          operation: decisionAnswerOperation,
+          fingerprint: answerFingerprint,
+          deferClear: true,
+        })
         if (!sent.ok) {
           const detail = containsSensitiveText(sent.message) ? '诊断信息已脱敏' : sent.message
           return { ok: false, error: `路由拍板结果失败：${detail}` }
@@ -11276,19 +11348,34 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               targetBot: decision.targetBot,
               sentAt: stamp,
             }
-            const previousStored = stored
             stored = {
               ...stored,
               decisions: pendingDecisionList(decision.decisionId, safeAnswer, pendingRoute, stamp),
             }
             const saved = await persistShardConfirmed(['decisions'])
             if (!saved) {
-              stored = previousStored
+              // Keep the in-memory pending route and the original request id (deferClear kept it in
+              // storage too): a same-process retry resumes this receipt instead of opening a chat twice.
               return {
                 ok: false,
-                error: '拍板结果已送达但保存待确认状态失败，请稍后重试',
+                error: '拍板结果已送达但保存待确认状态失败，已保留待恢复状态，请稍后重试',
                 retryable: true,
                 pending: true,
+              }
+            }
+            await clearAnswerPending(decision.decisionId, safeAnswer)
+            if (!sent.messageId) {
+              return {
+                ok: false,
+                decisionId: decision.decisionId,
+                status: 'needs_manual',
+                needsManual: true,
+                pending: true,
+                retryable: false,
+                error: '拍板结果已送达，但回执缺少新会话 ID 且无法按原请求自动回查；请人工核对新会话并补写活跃绑定',
+                answer: safeAnswer,
+                routedToChatId: null,
+                messageId: null,
               }
             }
             return {

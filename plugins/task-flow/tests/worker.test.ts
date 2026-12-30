@@ -12371,6 +12371,7 @@ test('R1 P1-4: a duplicate answer receipt onto an existing pair never clears del
     dispatchKey: 'sha256:old-evidence',
     lastRequestId: 'req-old',
     dispatchGeneration: 7,
+    currentAction: '既有动作',
   })
   try {
     await settle(worker)
@@ -12395,7 +12396,165 @@ test('R1 P1-4: a duplicate answer receipt onto an existing pair never clears del
     assert.equal(binding?.deliveredKind, 'handoff')
     assert.equal(binding?.dispatchKey, 'sha256:old-evidence')
     assert.equal(binding?.lastRequestId, 'req-old')
+    assert.equal(binding?.currentAction, '既有动作')
     assert.equal((binding as StoredBinding & { dispatchGeneration?: number })?.dispatchGeneration, 7)
+    assert.equal(binding?.pendingDecisionRoute, undefined, 'confirmed decision clears the temporary recovery copy')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R2 P1-2: placeholder receipt chat ids stay pending and never create a literal new binding', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.chatsByBot['bot-pm'] = [
+    { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: true },
+  ]
+  target.handoffReceipt = { message: 'chat-root', messageId: 'msg-request' }
+  const { worker, runtime } = await mountWithActiveBinding(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(runtime)
+    const requested = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '占位符回执测试',
+      options: [{ label: '方案 X' }],
+      sourceBot: 'PM',
+    })
+    const decisionId = String(requested.result.decisionId)
+    const handoffsAfterRequest = target.handoffs.length
+    target.handoffReceipt = { message: 'new', messageId: 'msg-placeholder-answer' }
+    target.inbox = []
+    const pending = await mcpCall(url, 'taskflow_answer_decision', { decisionId, answer: '采用方案 X' })
+    assert.equal(pending.result.status, 'pending')
+    assert.equal(pending.result.routedToChatId, null)
+    const persistedDecisions = persistedState(worker).decisions as Array<{
+      decisionId: string
+      status: string
+      pendingRoute?: { messageId?: string }
+    }>
+    const row = persistedDecisions.find((entry) => entry.decisionId === decisionId)
+    assert.equal(row?.status, 'open')
+    assert.equal(row?.pendingRoute?.messageId, 'msg-placeholder-answer')
+    const afterPendingBindings = persistedState(worker).bindings as StoredBinding[]
+    assert.equal(afterPendingBindings.some((entry) => entry.targetChatId === 'new'), false)
+
+    target.inbox = [
+      {
+        id: 'msg-placeholder-answer',
+        from_handle: 'orca_session_id:chat-pm',
+        to_handle: 'orca_session_id:chat-recovered-new',
+        type: 'handoff',
+        read: 0,
+        created_at: new Date(NOW).toISOString(),
+      },
+    ]
+    const recovered = await mcpCall(url, 'taskflow_answer_decision', { decisionId, answer: '采用方案 X' })
+    assert.equal(recovered.result.ok, true)
+    assert.equal(recovered.result.status, 'resolved')
+    assert.equal(recovered.result.routedToChatId, 'chat-recovered-new')
+    assert.equal(target.handoffs.length, handoffsAfterRequest + 1, 'placeholder receipt never resends')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R2 P1-2: missing chat id and message id without request lookup returns manual non-retryable result', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.chatsByBot['bot-pm'] = [
+    { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: true },
+  ]
+  target.handoffReceipt = { message: 'chat-root', messageId: 'msg-request' }
+  const { worker, runtime } = await mountWithActiveBinding(target)
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(runtime)
+    const requested = await mcpCall(url, 'taskflow_request_decision', {
+      sessionId: 'chat-root',
+      chatId: 'chat-pm',
+      ask: '人工核对测试',
+      options: [{ label: '方案 X' }],
+      sourceBot: 'PM',
+    })
+    const decisionId = String(requested.result.decisionId)
+    target.handoffReceipt = { message: 'new' }
+    target.inbox = []
+    const manual = await mcpCall(url, 'taskflow_answer_decision', { decisionId, answer: '采用方案 X' })
+    assert.equal(manual.result.ok, false)
+    assert.equal(manual.result.status, 'needs_manual')
+    assert.equal(manual.result.needsManual, true)
+    assert.equal(manual.result.retryable, false)
+    assert.match(String(manual.result.error ?? ''), /人工核对/)
+    const row = (persistedState(worker).decisions as Array<{ decisionId: string; status: string }>).find(
+      (entry) => entry.decisionId === decisionId,
+    )
+    assert.equal(row?.status, 'open', 'manual verification leaves the decision open')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('R2 P2-2: duplicate receipt onto a released pair keeps released status and currentAction', async () => {
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.handoffReceipt = { message: 'chat-pm', messageId: 'msg-released-dup' }
+  const key = await storageKeyOf()
+  const host = mockHost({
+    storage: {
+      [key]: {
+        cards: {},
+        watchdog: {},
+        todos: [],
+        onboardingOpened: true,
+        decisions: [
+          {
+            decisionId: 'dec-released-pair',
+            sessionId: 'chat-root',
+            targetChatId: 'chat-pm',
+            targetBot: 'PM',
+            ask: '已释放绑定复核',
+            options: [{ label: '继续' }],
+            status: 'open',
+            createdAt: NOW - 5000,
+            updatedAt: NOW - 5000,
+          },
+        ],
+        bindings: [
+          {
+            sessionId: 'chat-root',
+            targetChatId: 'chat-pm',
+            targetBot: 'PM',
+            status: 'released',
+            currentAction: '既有动作',
+            updatedAt: NOW - 5000,
+          },
+        ],
+      },
+    },
+  })
+  const { worker, runtime } = await mount(target, { mcpPort: 0, host })
+  try {
+    await settle(worker)
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    const url = await waitForMcpUrl(runtime)
+    const answered = await mcpCall(url, 'taskflow_answer_decision', {
+      decisionId: 'dec-released-pair',
+      answer: '继续',
+    })
+    assert.equal(answered.result.ok, true)
+    const binding = (persistedState(worker).bindings as StoredBinding[]).find(
+      (row) => row.targetChatId === 'chat-pm',
+    )
+    assert.equal(binding?.status, 'released', 'duplicate receipt must not revive a released binding')
+    assert.equal(binding?.currentAction, '既有动作')
+    assert.equal(binding?.pendingDecisionRoute, undefined)
   } finally {
     await worker.deactivate()
   }
@@ -12583,4 +12742,34 @@ test('R1 P1-6: a historical 512-char truncated dispatchKey never dedups a change
   } finally {
     await worker.deactivate()
   }
+})
+
+
+test('R2 P1-2: resolveNewChatId rejects placeholders and resolves from requestId request-show chatId', async () => {
+  const inboxCli = {
+    async orchestrationInbox() {
+      return [{ id: 'msg-inbox', to_handle: 'orca_session_id:new' }]
+    },
+  } as unknown as OrcaCli
+  assert.equal(await resolveNewChatId(inboxCli, { ok: true, message: 'new' }), '')
+  assert.equal(
+    await resolveNewChatId(inboxCli, { ok: true, message: 'orca_session_id:new', messageId: 'msg-inbox' }),
+    '',
+  )
+  const showCli = {
+    async orchestrationInbox() {
+      return []
+    },
+    async orchestrationRequestShow(requestId: string) {
+      return { ok: true, requestId, state: 'completed', interpretation: '', chatId: 'chat-from-show' }
+    },
+  } as unknown as OrcaCli
+  assert.equal(
+    await resolveNewChatId(showCli, {
+      ok: true,
+      message: '',
+      requestId: 'req-show',
+    } as never),
+    'chat-from-show',
+  )
 })

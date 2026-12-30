@@ -2343,3 +2343,165 @@ test('R1 P1-5: answerDecision persists bindings before decisions and recovers pe
     }
   }
 })
+
+test('v0.16 R2 P1-1/P2-2: decisions write failure keeps in-memory pending and same-process retry never resends', async () => {
+  const sends: string[] = []
+  let failDecisions = false
+  let inboxMessages: Array<Record<string, unknown>> = []
+  const cli = r2ReportCli(
+    async (input) => {
+      sends.push(String(input.requestId ?? ''))
+      return { ok: true, message: '', messageId: 'msg-cross-fail', requestId: 'host-cross-fail' }
+    },
+    {
+      async botChats(botId: string) {
+        if (botId === 'bot-orch') return [{ id: 'chat-root', title: '根任务', closed: false, home: false }]
+        return [{ id: 'chat-pm', title: 'PM 会话', closed: false, home: false }]
+      },
+      async orchestrationInbox() {
+        return inboxMessages
+      },
+    },
+  )
+  const storage = r2SeedStorage()
+  const stamp = Date.now() - 1000
+  storage[STORAGE_SHARD_KEYS.decisions] = [
+    {
+      decisionId: 'dec-cross-fail',
+      sessionId: 'chat-root',
+      targetChatId: 'chat-missing',
+      targetBot: 'PM',
+      ask: '跨失败重试',
+      options: [{ label: '方案' }],
+      status: 'open',
+      createdAt: stamp,
+      updatedAt: stamp,
+    },
+  ]
+  const mounted = await r2MountRuntime({
+    storage,
+    cli,
+    hooks: {
+      beforeSet: (key) =>
+        failDecisions && key === STORAGE_SHARD_KEYS.decisions ? { ok: false } : undefined,
+    },
+  })
+  try {
+    await r2Settle(mounted.worker)
+    const url = await r2McpUrl(mounted.runtime)
+    failDecisions = true
+    const first = await r2McpCall(url, 'taskflow_answer_decision', {
+      decisionId: 'dec-cross-fail',
+      answer: '方案',
+    })
+    assert.equal(first.result.ok, false)
+    assert.equal(first.result.retryable, true)
+    assert.equal(first.result.pending, true)
+    assert.equal(sends.length, 1)
+    const pendingId = sends[0]!
+    const afterFail = r2Persisted(mounted.host)
+    const cardsAfterFail = afterFail[STORAGE_SHARD_KEYS.cards] as {
+      pendingRequests?: Array<{ requestId: string }>
+    }
+    assert.equal(
+      cardsAfterFail.pendingRequests?.some((row) => row.requestId === pendingId),
+      true,
+      'deferClear keeps the original pending request id after the decisions write fails',
+    )
+    const decisionAfterFail = (afterFail[STORAGE_SHARD_KEYS.decisions] as StoredDecision[]).find(
+      (row) => row.decisionId === 'dec-cross-fail',
+    )
+    assert.equal(decisionAfterFail?.status, 'open')
+
+    failDecisions = false
+    inboxMessages = [
+      {
+        id: 'msg-cross-fail',
+        from_handle: 'orca_session_id:chat-pm',
+        to_handle: 'orca_session_id:chat-recovered-cross',
+        type: 'handoff',
+        read: 0,
+        created_at: new Date().toISOString(),
+      },
+    ]
+    const second = await r2McpCall(url, 'taskflow_answer_decision', {
+      decisionId: 'dec-cross-fail',
+      answer: '方案',
+    })
+    assert.equal(second.result.ok, true)
+    assert.equal(second.result.status, 'resolved')
+    assert.equal(second.result.routedToChatId, 'chat-recovered-cross')
+    assert.equal(sends.length, 1, 'same-process retry reuses the in-memory pending receipt and never resends')
+    const persisted = r2Persisted(mounted.host)
+    const decision = (persisted[STORAGE_SHARD_KEYS.decisions] as StoredDecision[]).find(
+      (row) => row.decisionId === 'dec-cross-fail',
+    )
+    assert.equal(decision?.status, 'resolved')
+    assert.equal(decision?.pendingRoute, undefined)
+    const binding = (persisted[STORAGE_SHARD_KEYS.bindings] as StoredBinding[]).find(
+      (row) => row.targetChatId === 'chat-recovered-cross',
+    )
+    assert.equal(binding?.status, 'active')
+    assert.equal(binding?.pendingDecisionRoute, undefined)
+    const cards = persisted[STORAGE_SHARD_KEYS.cards] as { pendingRequests?: Array<{ requestId: string }> }
+    assert.equal(
+      cards.pendingRequests?.some((row) => row.requestId === pendingId) ?? false,
+      false,
+      'pending request clears once recovery credentials are durable',
+    )
+  } finally {
+    await mounted.worker.deactivate()
+  }
+})
+
+test('v0.16 R2 P1-2: missing message id resolves from request-show chatId and rejects new placeholder', async () => {
+  const sends: string[] = []
+  const cli = r2ReportCli(
+    async (input) => {
+      sends.push(String(input.requestId ?? ''))
+      return { ok: true, message: 'new', requestId: 'host-show' }
+    },
+    {
+      async botChats(botId: string) {
+        if (botId === 'bot-orch') return [{ id: 'chat-root', title: '根任务', closed: false, home: false }]
+        return [{ id: 'chat-pm', title: 'PM 会话', closed: false, home: false }]
+      },
+      async orchestrationRequestShow(requestId: string) {
+        return { ok: true, requestId, state: 'completed', interpretation: '', chatId: 'chat-via-show' }
+      },
+    },
+  )
+  const storage = r2SeedStorage()
+  const stamp = Date.now() - 1000
+  storage[STORAGE_SHARD_KEYS.decisions] = [
+    {
+      decisionId: 'dec-request-show',
+      sessionId: 'chat-root',
+      targetChatId: 'chat-missing',
+      targetBot: 'PM',
+      ask: '回查测试',
+      options: [{ label: '方案' }],
+      status: 'open',
+      createdAt: stamp,
+      updatedAt: stamp,
+    },
+  ]
+  const mounted = await r2MountRuntime({ storage, cli })
+  try {
+    await r2Settle(mounted.worker)
+    const url = await r2McpUrl(mounted.runtime)
+    const answered = await r2McpCall(url, 'taskflow_answer_decision', {
+      decisionId: 'dec-request-show',
+      answer: '方案',
+    })
+    assert.equal(answered.result.ok, true)
+    assert.equal(answered.result.status, 'resolved')
+    assert.equal(answered.result.routedToChatId, 'chat-via-show')
+    assert.equal(sends.length, 1)
+    const bindings = r2Persisted(mounted.host)[STORAGE_SHARD_KEYS.bindings] as StoredBinding[]
+    assert.equal(bindings.some((row) => row.targetChatId === 'new'), false)
+    assert.equal(bindings.some((row) => row.targetChatId === 'chat-via-show'), true)
+  } finally {
+    await mounted.worker.deactivate()
+  }
+})
