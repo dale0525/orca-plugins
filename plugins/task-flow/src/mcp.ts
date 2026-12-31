@@ -116,44 +116,44 @@ const TOOL_DEFINITIONS = [
   {
     name: 'taskflow_dispatch',
     description:
-      '向目标下游 Bot 派发结构化 handoff，并原子写入 Task Flow 的结构化绑定；目标会话已关闭或不存在时自动新建会话。下游回传统一优先调用 MCP 工具 taskflow_report（由插件代发并原子更新看板）；仅当工具不可用时降级为定向命令 orca orchestration send --to orca_session_id:<编排会话> --type handoff，请勿让下游对插件来信使用 orca orchestration reply（会报 terminal_not_found）。',
+      '派发 handoff 给下游并原子写绑定（关闭/无则新建）。回传优先 taskflow_report；仅工具不可用时降级 orca orchestration send --to orca_session_id:<id> --type handoff，请勿对插件来信用 orca orchestration reply（terminal_not_found）。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['sessionId', 'targetBot', 'roleTopic', 'body'],
       properties: {
-        sessionId: { type: 'string', minLength: 1, maxLength: 128, description: '编排会话 chatId' },
-        targetBot: { type: 'string', minLength: 1, maxLength: 128, description: '目标下游 Bot 名称或 id' },
-        roleTopic: { type: 'string', minLength: 1, maxLength: 200, description: '该分支的角色/主题' },
-        body: { type: 'string', minLength: 1, maxLength: 8000, description: '派发给下游的任务正文' },
-        chatId: { type: 'string', maxLength: 128, description: '可选：目标会话 chatId；关闭或不存在时自动新建' },
-        subject: { type: 'string', maxLength: 200, description: '可选：handoff 主题' },
-        currentAction: { type: 'string', maxLength: 300, description: '可选：该分支当前动作摘要' },
+        sessionId: { type: 'string', minLength: 1, maxLength: 128, description: '编排 chatId' },
+        targetBot: { type: 'string', minLength: 1, maxLength: 128, description: '下游 Bot/id' },
+        roleTopic: { type: 'string', minLength: 1, maxLength: 200, description: '角色/主题' },
+        body: { type: 'string', minLength: 1, maxLength: 8000, description: '任务正文' },
+        chatId: { type: 'string', maxLength: 128, description: '目标 chatId（关闭/无则新建）' },
+        subject: { type: 'string', maxLength: 200, description: '主题' },
+        currentAction: { type: 'string', maxLength: 300, description: '当前动作' },
       },
     },
   },
   {
     name: 'taskflow_report',
     description:
-      '下游 Bot 汇报阶段进展 / 阻塞说明 / 最终交付的确定性回传工具。插件先校验 chatId 命中该编排会话名下活跃绑定（防伪造/串会话），再原子更新看板：final 写交付证据、progress/blocked 仅更最新摘要；progress 默认只更新看板摘要与绑定 currentAction 而不唤醒编排会话（传 notify=true 才唤醒），final/blocked 始终以 plugin:task-flow 身份发出 handoff 唤醒编排会话忠实转达 owner（显式 notify=false 对 final/blocked 安全忽略，不会吞掉交付）。下游自身不产生 open_bot_requests，任务结束后可正常关闭。回传消息带 [task-flow:report] 标识，编排会话应直接转达 owner，勿对 plugin:task-flow 回复、勿重复派单。',
+      '回传：当前下游 chatId 须命中/绑定该 sessionId（防伪造/串会话），校验后原子写看板：final 写交付证据，progress/blocked 仅更摘要（progress 另更 currentAction）；progress 默认静默（notify=true 唤醒），final/blocked 恒以 plugin:task-flow 发 handoff 唤醒编排转达 owner（notify=false 忽略）。下游无 open_bot_requests，可关。带 [task-flow:report]；编排会话转达 owner，勿对 plugin:task-flow 回复/重复派单。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['sessionId', 'chatId', 'body'],
       properties: {
-        sessionId: { type: 'string', minLength: 1, maxLength: 128, description: '编排会话 chatId（回传目标）' },
-        chatId: { type: 'string', minLength: 1, maxLength: 128, description: '当前下游会话 chatId（需命中该编排会话的活跃绑定）' },
+        sessionId: { type: 'string', minLength: 1, maxLength: 128, description: '编排 chatId' },
+        chatId: { type: 'string', minLength: 1, maxLength: 128, description: '下游 chatId' },
         body: { type: 'string', minLength: 1, maxLength: 8000, description: '回传正文' },
-        subject: { type: 'string', maxLength: 200, description: '可选：回传主题' },
+        subject: { type: 'string', maxLength: 200, description: '主题' },
         kind: {
           type: 'string',
           enum: ['progress', 'final', 'blocked'],
-          description: "可选：回传类型，progress=阶段进展（默认不唤醒）、final=最终交付（默认）、blocked=阻塞需介入",
+          description: 'progress 默认静默；final 默认；blocked 需介入',
         },
-        sourceBot: { type: 'string', maxLength: 128, description: '可选：来源 Bot 名称，缺省从命中绑定补齐' },
+        sourceBot: { type: 'string', maxLength: 128, description: '来源 Bot（缺省取绑定）' },
         notify: {
           type: 'boolean',
-          description: '可选：仅 progress 生效；progress 缺省 false 不唤醒，true 才唤醒编排会话。final/blocked 始终唤醒，显式 false 会被安全忽略',
+          description: '仅 progress 生效（true 唤醒）；final/blocked 恒唤醒，false 忽略',
         },
       },
     },
@@ -161,15 +161,15 @@ const TOOL_DEFINITIONS = [
   {
     name: 'taskflow_request_decision',
     description:
-      '下游 Bot 上报待 owner 拍板的决策（ask ≤ 140 字符、选项、推荐项与上下文）；插件落盘 decision 并通知编排 Bot 在其会话内创建标准 needs-you 卡片。',
+      '下游上报待 owner 拍板决策（问题/选项/推荐/上下文）；插件落盘并通知编排 Bot 建标准 needs-you 卡片。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['sessionId', 'chatId', 'ask', 'options'],
       properties: {
-        sessionId: { type: 'string', minLength: 1, maxLength: 128, description: '编排会话 chatId' },
-        chatId: { type: 'string', minLength: 1, maxLength: 128, description: '下游会话 chatId' },
-        ask: { type: 'string', minLength: 1, maxLength: 140, description: '待拍板问题，最多 140 字符' },
+        sessionId: { type: 'string', minLength: 1, maxLength: 128, description: '编排 chatId' },
+        chatId: { type: 'string', minLength: 1, maxLength: 128, description: '下游 chatId' },
+        ask: { type: 'string', minLength: 1, maxLength: 140, description: '待拍板问题' },
         options: {
           type: 'array',
           minItems: 1,
@@ -184,17 +184,17 @@ const TOOL_DEFINITIONS = [
             },
           },
         },
-        recommended: { type: 'string', maxLength: 80, description: '可选：推荐选项的 label' },
-        multi: { type: 'boolean', description: '可选：是否允许多选' },
-        context: { type: 'string', maxLength: DECISION_TEXT_MAX_LENGTH, description: '可选：补充背景' },
-        sourceBot: { type: 'string', maxLength: 128, description: '可选：来源 Bot 名称' },
+        recommended: { type: 'string', maxLength: 80, description: '推荐 label' },
+        multi: { type: 'boolean', description: '多选' },
+        context: { type: 'string', maxLength: DECISION_TEXT_MAX_LENGTH, description: '背景' },
+        sourceBot: { type: 'string', maxLength: 128, description: '来源 Bot' },
       },
     },
   },
   {
     name: 'taskflow_answer_decision',
     description:
-      '按 decisionId 把 owner 拍板结果通过确定性 handoff 路由回原下游会话并标记 resolved；下游已关闭时自动新建会话并带上下文摘要。回传承接优先指引调用 MCP 工具 taskflow_report（kind=final/progress）；仅当工具不可用时降级为定向命令 orca orchestration send --to orca_session_id:<编排会话>，请勿让下游对插件来信使用 orca orchestration reply（会报 terminal_not_found）。',
+      '按 decisionId 把 owner 拍板经确定性 handoff 路由回下游并标 resolved；已关闭则新建+上下文摘要。回传优先 taskflow_report（final/progress）；不可用时降级 orca orchestration send --to orca_session_id:<id>，请勿对插件来信用 orca orchestration reply（terminal_not_found）。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -208,51 +208,51 @@ const TOOL_DEFINITIONS = [
   {
     name: 'taskflow_close_downstream',
     description:
-      '复用统一只读就绪度核验目标下游会话：分页确认 0 开放 Item、0 待拍板 needs-you、0 活跃 Worker、无运行/等待中 Agent、无入站未读后调用 bot chats close，并把结构化绑定更新为 released；探针失败严格 fail-safe 拒绝，原因只输出脱敏中文。',
+      '只读核验（分页确认 0 开放 Item/0 needs-you/0 活跃 Worker/无运行等待 Agent/无入站未读）后 bot chats close，绑定置 released；探针失败 fail-safe 拒绝，原因仅脱敏中文。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['chatId'],
       properties: {
         chatId: { type: 'string', minLength: 1, maxLength: 128 },
-        sessionId: { type: 'string', maxLength: 128, description: '可选：编排会话 chatId，用于定位绑定' },
-        bot: { type: 'string', maxLength: 128, description: '可选：目标 Bot 名称或 id' },
+        sessionId: { type: 'string', maxLength: 128, description: '编排 chatId' },
+        bot: { type: 'string', maxLength: 128, description: '目标 Bot' },
       },
     },
   },
   {
     name: 'taskflow_list_decisions',
     description:
-      '只读列出指定编排会话当前所有 open 决策（含 decisionId、问题、选项、可选推荐/多选、截断上下文摘要、来源 Bot 与会话、创建时间）；不写盘、不触发任何下游消息。',
+      '只读列出编排会话 open 决策（decisionId/问题/选项/推荐/多选/上下文摘要/来源 Bot/会话/创建时间）；不写盘、不发消息。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['sessionId'],
       properties: {
-        sessionId: { type: 'string', minLength: 1, maxLength: 128, description: '编排会话 chatId' },
+        sessionId: { type: 'string', minLength: 1, maxLength: 128, description: '编排 chatId' },
       },
     },
   },
   {
     name: 'taskflow_dismiss_decision',
     description:
-      '作废一条 open 决策（例如 owner 已通过新消息直接回答/替代它）：默认先向原下游会话发送 [task-flow:decision] 决策已作废/由 owner 新消息替代 handoff，通知成功后再把决策标记为 dismissed 并落盘；通知失败则保持 open。resolved 决策不可作废；重复作废幂等。',
+      '作废 open 决策（如 owner 新消息替代）：默认先发下游 [task-flow:decision] 作废/被替代 handoff，成功才标 dismissed 落盘，失败留 open；resolved 不可作废，重复幂等。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['decisionId', 'reason'],
       properties: {
         decisionId: { type: 'string', minLength: 1, maxLength: 128 },
-        reason: { type: 'string', minLength: 1, maxLength: 500, description: '作废原因，将脱敏截断后记录' },
-        sessionId: { type: 'string', maxLength: 128, description: '可选：编排会话 chatId，用于校验决策归属' },
-        notifyDownstream: { type: 'boolean', description: '可选：是否先通知下游，默认 true' },
+        reason: { type: 'string', minLength: 1, maxLength: 500, description: '作废原因（脱敏截断）' },
+        sessionId: { type: 'string', maxLength: 128, description: '编排 chatId（校验）' },
+        notifyDownstream: { type: 'boolean', description: '通知下游（默认 true）' },
       },
     },
   },
   {
     name: 'taskflow_resolve_worker_route',
     description:
-      `只读查表：按 profile 解析 Worker 派发路由（精确命中 → 有效 default → 已确认本机默认 Agent），返回固定白名单扁平 cliArgs 数组（可直接逐项作为 argv，勿拼 shell 字符串）、当前 revision 与 warnings。${WORKER_ROUTE_CLI_ARGS_USAGE_NOTE}缺失 profile 会逐级回退并在 warnings 说明；Agent 已卸载或模型失效会回退并告警，仅思考强度失效时省略强度；无可信可用 Agent 时返回 ok:false 且不给参数。本工具不派发任何任务、不写任何文件。`,
+      `只读查表：按 profile 解析（精确→有效 default→已确认本机默认 Agent），返回白名单扁平 cliArgs（逐项作 argv，勿拼 shell）、revision、warnings。${WORKER_ROUTE_CLI_ARGS_USAGE_NOTE}profile 缺失/Agent 卸载/模型失效均回退告警，仅强度失效省略；无可信 Agent 返回 ok:false 且无参数。不派发、不写文件。`,
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -262,13 +262,13 @@ const TOOL_DEFINITIONS = [
           type: 'string',
           minLength: 1,
           maxLength: WORKER_ROUTE_PROFILE_NAME_MAX_LENGTH,
-          description: '语义 profile 名（如 default / review）；未配置时按回退链解析',
+          description: '语义 profile 名',
         },
         worktree: {
           type: 'string',
           minLength: 1,
           maxLength: WORKER_ROUTE_WORKTREE_MAX_LENGTH,
-          description: '可选：工作区选择器（如 current / path:...）；用于按工作区隔离模型能力探测',
+          description: '工作区（current/path:...，隔离探测）',
         },
       },
     },
@@ -276,7 +276,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'taskflow_list_worker_routes',
     description:
-      '只读查表：列出当前 Worker 集中路由的全部规则（profile / agent / model / effort）、逐条本机有效性、当前 revision 与 warnings。可选 worktree 参数按工作区隔离模型能力探测；用于确认某个 profile 是否存在、某条规则在本机是否可用；不派发、不写盘、不返回任何路径或原始探针错误。',
+      '只读列出 Worker 路由规则（profile/agent/model/effort）、本机有效性、revision、warnings；worktree 按工作区隔离探测；确认 profile/规则可用；不派发、不写盘、不返回路径或原始探针错误。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -285,7 +285,7 @@ const TOOL_DEFINITIONS = [
           type: 'string',
           minLength: 1,
           maxLength: WORKER_ROUTE_WORKTREE_MAX_LENGTH,
-          description: '可选：工作区选择器（如 current / path:...）；用于按工作区隔离模型能力探测',
+          description: '工作区（current/path:...）',
         },
       },
     },

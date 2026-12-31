@@ -13234,8 +13234,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             : '请立即把本会话的 needs-you Item 改回 planned'
         const downgradeBody = [
           `${DOWNGRADE_MARKER} 纠正 needs-you`,
-          `本会话的 needs-you Item「${action.itemTitle}」不应留在下游：${correction}，并改用 MCP 工具 taskflow_request_decision 上报 owner 决策（由编排 Bot 在编排会话创建标准待确认卡片）。`,
-          '这是一条单命令纠偏，执行后静默结束本轮。',
+          `本会话的 needs-you Item「${action.itemTitle}」不应留在下游：${correction}；改用 taskflow_request_decision 上报 owner 决策（编排 Bot 建标准待确认卡片）。`,
+          '单命令纠偏，执行后静默结束本轮。',
         ].join('\n')
         const sentDown = await sendHandoffReliable({
           bot: actionBot,

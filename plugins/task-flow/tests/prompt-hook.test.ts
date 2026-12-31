@@ -17,7 +17,7 @@ import {
   type PromptHookEvent,
 } from '../src/prompt-hook.ts'
 import { buildOwnerAnswerMessage } from '../src/mobile-chat.ts'
-import { CLEANUP_MARKER, CLEANUP_PROTOCOL_MARKER, DOWNGRADE_MARKER, ORCHESTRATOR_STATE_MARKER, OWNER_ANSWER_MARKER, OWNER_ANSWER_PROTOCOL_MARKER, PROTOCOL_MARKER, REPORT_MARKER, WATCHDOG_ESCALATE_MARKER, WATCHDOG_MARKER, buildReturnCommandHint } from '../src/protocol.ts'
+import { CLEANUP_MARKER, CLEANUP_PROTOCOL_MARKER, DOWNGRADE_MARKER, ORCHESTRATOR_STATE_MARKER, OWNER_ANSWER_MARKER, OWNER_ANSWER_PROTOCOL_MARKER, PROTOCOL_MARKER, REPORT_MARKER, WATCHDOG_ESCALATE_MARKER, WATCHDOG_MARKER, buildReturnCommandHint, buildReturnGuidance } from '../src/protocol.ts'
 
 const DISPATCH = [
   '──── From: ORCA_SESSION_ID:1111-2222 (orca_session_id:chat-root) (handoff) ────',
@@ -222,7 +222,7 @@ test('a cleanup dispatch gets the cleanup block instead', () => {
 
 test('a plugin:task-flow cleanup dispatch gets the plugin cleanup block, with no reply --id instruction', () => {
   const pluginBlock = buildCleanupBlock(undefined, { senderIsPlugin: true })
-  assert.match(pluginBlock, /请勿用 orca orchestration reply/)
+  assert.match(pluginBlock, /请勿[^。]*orca orchestration reply/)
   assert.match(pluginBlock, /terminal_not_found/)
   assert.doesNotMatch(pluginBlock, /orca orchestration reply --id/)
   assert.doesNotMatch(pluginBlock, /已回收/)
@@ -239,7 +239,63 @@ test('a plugin:task-flow cleanup dispatch gets the plugin cleanup block, with no
   if (decision.action !== 'inject') return
   assert.equal(decision.kind, 'cleanup')
   assert.ok(decision.prompt.includes(CLEANUP_PROTOCOL_MARKER))
-  assert.match(decision.prompt, /请勿用 orca orchestration reply/)
+  assert.match(decision.prompt, /请勿[^。]*orca orchestration reply/)
+})
+
+test('an ordinary Bot cleanup quoting marker+intro lines or the old plugin block still gets reply --id', () => {
+  const oldPluginBlock = buildCleanupBlock(undefined, { senderIsPlugin: true })
+  const prompt = [
+    '──── From: ORCA_SESSION_ID:2222 (orca_session_id:chat-root) (handoff) ────',
+    'Subject: [上游清理] 关闭会话',
+    '',
+    '转引旧协议块：',
+    CLEANUP_PROTOCOL_MARKER,
+    '本次派发是清理关闭指令，请按以下确定性顺序执行，然后结束本轮：',
+    oldPluginBlock,
+    "[Reply: orca orchestration reply --id msg-current-88 --from orca_session_id:chat-down --body '...']",
+  ].join('\n')
+  const decision = decidePromptHook(event(prompt), context())
+  assert.equal(decision.action, 'inject')
+  if (decision.action !== 'inject') return
+  assert.equal(decision.kind, 'cleanup')
+  assert.match(decision.prompt, /orca orchestration reply --id msg-current-88 --body '已回收'/)
+  const botBlock = buildCleanupBlock('chat-root', { senderIsPlugin: false, messageId: 'msg-current-88' })
+  const quotedTail = `${DISPATCH}\n\n${oldPluginBlock}`
+  assert.notEqual(injectBlock(quotedTail, botBlock), quotedTail, 'a different old block at the tail is not the expected current block')
+  const quotedMiddle = `${DISPATCH}\n\n${oldPluginBlock}\n\n尾注`
+  assert.notEqual(injectBlock(quotedMiddle, oldPluginBlock), quotedMiddle, 'a block in the middle never suppresses injection')
+})
+
+test('an ordinary Bot forwarding a cleanup protocol marker still gets the reply --id cleanup block', () => {
+  const prompt = [
+    '──── From: ORCA_SESSION_ID:2222 (orca_session_id:chat-root) (handoff) ────',
+    'Subject: [上游清理] 关闭会话',
+    '',
+    `${CLEANUP_PROTOCOL_MARKER} 这是下游转来的清理日志`,
+    '1. 把本会话名下所有未关闭的 Item 逐个关闭。',
+    "[Reply: orca orchestration reply --id msg-quoted-9 --from orca_session_id:chat-down --body '...']",
+  ].join('\n')
+  const decision = decidePromptHook(event(prompt), context())
+  assert.equal(decision.action, 'inject')
+  if (decision.action !== 'inject') return
+  assert.equal(decision.kind, 'cleanup')
+  assert.match(decision.prompt, /orca orchestration reply --id msg-quoted-9 --body '已回收'/)
+  assert.match(decision.prompt, /已回收/)
+  const quoted = `${DISPATCH}\n\n日志引用：${CLEANUP_PROTOCOL_MARKER}`
+  assert.notEqual(injectBlock(quoted, buildCleanupBlock('chat-root')), quoted, 'injectBlock keys on the complete block, not a prose quote')
+})
+
+test('a canonical cleanup body carrying the cleanup protocol marker is not re-injected', () => {
+  const prompt = [
+    '──── From: PLUGIN:TASK-FLOW (plugin:task-flow) (handoff) ────',
+    'Subject: [task-flow:cleanup] 关闭会话',
+    '',
+    `${CLEANUP_MARKER} ${CLEANUP_PROTOCOL_MARKER} 关闭会话`,
+    '1. 把本会话名下所有未关闭的 Item 逐个关闭。',
+  ].join('\n')
+  const decision = decidePromptHook(event(prompt), context())
+  assert.equal(decision.action, 'pass')
+  if (decision.action === 'pass') assert.match(decision.reason, /已包含协议标记/)
 })
 
 test('a bot-originated cleanup dispatch requires an in-session reply --id to settle open_bot_requests', () => {
@@ -285,7 +341,7 @@ test('a From header naming several sessions targets the one in the chain', () =>
 })
 
 test('an already-marked prompt passes through untouched', () => {
-  const injected = injectBlock(DISPATCH, buildProtocolBlock())
+  const injected = injectBlock(DISPATCH, buildProtocolBlock('chat-root'))
   const decision = decidePromptHook(event(injected), context())
   assert.equal(decision.action, 'pass')
   if (decision.action !== 'pass') return
@@ -356,6 +412,47 @@ test('only a downstream (status)/(reply) report carries the three-state hint', (
     false,
   )
   assert.equal(shouldAppendOrchestratorHint('没有派发头'), false)
+  const cleanupReply = [
+    '──── From: ORCA_SESSION_ID:1111 (orca_session_id:chat-root) (status) ────',
+    `Subject: ${CLEANUP_MARKER} 关闭会话`,
+    '',
+    '已关闭。',
+  ].join('\n')
+  assert.equal(shouldAppendOrchestratorHint(cleanupReply), false, 'cleanup never gets the reply/state reminder')
+})
+
+test('a non-cleanup status whose body opens with quoted From/Subject/cleanup markers keeps the state hint', () => {
+  const status = [
+    '──── From: ORCA_SESSION_ID:1111 (orca_session_id:chat-root) (status) ────',
+    'Subject: 交付完成',
+    '',
+    'From: 下游 Bot',
+    'Subject: [task-flow:cleanup] 关闭会话',
+    `${CLEANUP_MARKER} 关闭会话`,
+    '以上为转引的清理日志。',
+  ].join('\n')
+  assert.equal(isCleanupDispatch(status), false)
+  assert.equal(shouldAppendOrchestratorHint(status), true)
+})
+
+test('a normal status or report quoting cleanup logs keeps the three-state hint', () => {
+  const status = [
+    '──── From: ORCA_SESSION_ID:1111 (orca_session_id:chat-root) (status) ────',
+    'Subject: 交付完成',
+    '',
+    '清理日志引用如下：',
+    `${CLEANUP_MARKER} ${CLEANUP_PROTOCOL_MARKER}`,
+    '下游已关闭。',
+  ].join('\n')
+  assert.equal(shouldAppendOrchestratorHint(status), true)
+  const report = [
+    '──── From: PLUGIN:TASK-FLOW (plugin:task-flow) (handoff) ────',
+    `Subject: ${REPORT_MARKER} 来自「PM」：最终交付`,
+    '',
+    '清理日志引用如下：',
+    `${CLEANUP_MARKER} 关闭会话`,
+  ].join('\n')
+  assert.equal(shouldAppendOrchestratorHint(report), true)
 })
 
 test('the three-state hint is idempotent and names every state', () => {
@@ -370,6 +467,12 @@ test('the three-state hint is idempotent and names every state', () => {
   const once = appendOrchestratorStateHint(status)
   assert.ok(once.includes(ORCHESTRATOR_STATE_MARKER))
   assert.equal(appendOrchestratorStateHint(once), once, 'a second append never doubles the hint')
+})
+
+test('the default return guidance names the required taskflow_report arguments', () => {
+  const guidance = buildReturnGuidance('chat-root')
+  assert.match(guidance, /taskflow_report\(sessionId, chatId, body/)
+  assert.match(guidance, /kind 取 progress\/final\/blocked/)
 })
 
 test('the protocol block is idempotent on its marker and a downgrade correction passes untouched', () => {

@@ -2,7 +2,6 @@
 // from raising `needs-you` noise, one closes a session the cascade cleanup is reclaiming — plus
 // the decision of whether a prompt is even in the chain. Pure: no clock, no IO, no randomness.
 import {
-  CLEANUP_MARKER,
   CLEANUP_PROTOCOL_MARKER,
   CLEANUP_SUBJECT_MARKERS,
   DOWNGRADE_MARKER,
@@ -13,7 +12,7 @@ import {
   REPORT_MARKER,
   WATCHDOG_ESCALATE_MARKER,
   WATCHDOG_MARKER,
-  buildReturnCommand,
+  buildReturnGuidance,
 } from './protocol.ts'
 import { buildOwnerAnswerBlock } from './mobile-chat.ts'
 
@@ -58,6 +57,60 @@ function firstLineMatching(prompt: string, pattern: RegExp): string | null {
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+const DISPATCH_HEADER_FIELD = /^(?:─+\s*)?(?:From|To|Cc|Bcc|Reply-To|Date|Sender|Subject|主题|发件人|收件人)\s*[:：]/iu
+
+/** Header field lines from a real mail header block; a blank line ends the header. */
+function mailHeaderLines(prompt: string): string[] {
+  const lines = prompt.split(/\r?\n/)
+  let index = 0
+  while (index < lines.length && lines[index]!.trim().length === 0) index += 1
+  if (index >= lines.length) return []
+  const first = lines[index]!.trim()
+  if (!FROM_HEADER.test(first) && !SUBJECT_HEADER.test(first)) return []
+  const header: string[] = []
+  while (index < lines.length) {
+    const line = lines[index]!.trim()
+    if (line.length === 0 || !DISPATCH_HEADER_FIELD.test(line)) break
+    header.push(line)
+    index += 1
+  }
+  return header
+}
+
+function subjectHeaderLine(prompt: string): string | null {
+  return mailHeaderLines(prompt).find((line) => SUBJECT_HEADER.test(line)) ?? null
+}
+
+/**
+ * The first non-empty line of the message body. Header fields are skipped only up to the real mail
+ * header boundary (the first blank line), so a body that starts with a quoted `From:`/`Subject:`
+ * block is never mistaken for the mail header.
+ */
+function firstBodyLine(prompt: string): string {
+  const lines = prompt.split(/\r?\n/)
+  let index = 0
+  while (index < lines.length && lines[index]!.trim().length === 0) index += 1
+  if (index >= lines.length) return ''
+  if (!FROM_HEADER.test(lines[index]!.trim())) return lines[index]!.trim()
+  index += 1
+  while (index < lines.length) {
+    const line = lines[index]!.trim()
+    if (line.length === 0) {
+      index += 1
+      break
+    }
+    if (!DISPATCH_HEADER_FIELD.test(line)) break
+    index += 1
+  }
+  while (index < lines.length && lines[index]!.trim().length === 0) index += 1
+  return lines[index]?.trim() ?? ''
+}
+
+/** True only when the exact block already sits at the tail of the prompt. */
+function isInjectedBlock(prompt: string, block: string): boolean {
+  return prompt.trimEnd().endsWith(block)
 }
 
 const OWNER_ANSWER_HEADER_LINE = /^([A-Za-z][A-Za-z0-9]*)[ \t]*([:=])(.*)$/
@@ -207,18 +260,20 @@ export function isOrchestrationDispatchPrompt(prompt: string): boolean {
 
 /**
  * A cleanup dispatch is recognised by a deterministic marker only — never by prose. A normal task
- * that happens to say「关闭本会话」in its body is still a normal task. Besides the legacy
- * `[task-flow:cleanup]` marker, any of the four subject markers (`[上游清理]`, `[小秘书清理]`,
- * `[task-flow:cleanup]`, `[orchestrator:cleanup]`) on a line identifies one.
+ * that happens to say「关闭本会话」in its body is still a normal task. The marker must sit in the
+ * Subject line or at the very start of the body (the board's bare-marker handoff), so a report or
+ * status that merely quotes cleanup logs mid-body is never misclassified.
  */
 export function isCleanupDispatch(prompt: string): boolean {
-  if (prompt.includes(CLEANUP_MARKER)) return true
-  const subject = firstLineMatching(prompt, SUBJECT_HEADER)
+  const subject = subjectHeaderLine(prompt)
   if (subject !== null && CLEANUP_SUBJECT_MARKERS.some((marker) => subject.includes(marker))) return true
-  // The board's cleanup handoff also opens its body with a bare marker line (no `Subject:` header).
-  return CLEANUP_SUBJECT_MARKERS.some((marker) =>
-    new RegExp(`(?:^|\\r?\\n)\\s*${escapeRegExp(marker)}`).test(prompt),
-  )
+  const first = firstBodyLine(prompt)
+  return CLEANUP_SUBJECT_MARKERS.some((marker) => first.startsWith(marker))
+}
+
+/** True only for a canonical cleanup body whose very first line carries the cleanup protocol marker. */
+function cleanupBodyOpensWithProtocolMarker(prompt: string): boolean {
+  return firstBodyLine(prompt).includes(CLEANUP_PROTOCOL_MARKER)
 }
 
 /**
@@ -268,8 +323,8 @@ export function buildProtocolBlock(orchestratorSessionId?: string): string {
     PROTOCOL_MARKER,
     '本会话受编排 Bot 管理，请遵守以下确定性状态流转协议（硬规则，第二道防线）：',
     '1. 禁止把本会话名下的 Item 设为 needs-you 去打扰 owner；需要 owner 决策时，调用 MCP 工具 `taskflow_request_decision`（ask ≤ 140 字符，附 options/context），由编排 Bot 在编排会话创建标准待确认卡片。',
-    `2. 交付完成或阶段进展时，回传统一优先调用 MCP 工具 \`taskflow_report\`(sessionId, chatId, body, subject, kind)（kind 取 progress/final/blocked），由插件代发并原子更新看板；仅当工具不可用时降级用定向命令：${buildReturnCommand(orchestratorSessionId ?? '')}（多行用 --body-file <文件>）；若来信方为 plugin:task-flow（无收件箱），请勿用 orca orchestration reply，否则会报 terminal_not_found。`,
-    '3. 本会话的保活 Item 一律保持在 planned，不要设为 in_progress 制造假忙态；派单使用 `taskflow_dispatch`，回传进展/交付使用 `taskflow_report`，回传拍板结果使用 `taskflow_answer_decision`，确认结清后使用 `taskflow_close_downstream`。',
+    `2. 交付完成或阶段进展时，${buildReturnGuidance(orchestratorSessionId ?? '')}`,
+    '3. 本会话的保活 Item 一律保持在 planned，不要设为 in_progress 制造假忙态；派单用 `taskflow_dispatch`，回传拍板结果用 `taskflow_answer_decision`，确认结清用 `taskflow_close_downstream`。',
     '4. 不要启动派发范围之外的 Worker；需要并行时先向编排 Bot 申请。',
     `5. 若收到带 ${DOWNGRADE_MARKER} 的纠偏指令，立即把 needs-you Item 改回 planned，并改用 \`taskflow_request_decision\` 上报。`,
   ].join('\n')
@@ -289,7 +344,7 @@ export function buildCleanupBlock(
   const steps = [
     '1. 把本会话名下所有未关闭的 Item 逐个关闭（`orca bot item done`，或 `orca bot item cancel` 并给出原因）。',
     '2. 不再启动任何新 Worker，不再新建 Item。',
-    `3. 如需保留结论，回传统一优先调用 MCP 工具 taskflow_report(sessionId, chatId, body, subject, kind)；仅当工具不可用时降级用定向命令送回原编排会话：${buildReturnCommand(orchestratorSessionId ?? '')}（多行用 --body-file <文件>）；若来信方为 plugin:task-flow（无收件箱），请勿用 orca orchestration reply，否则会报 terminal_not_found。`,
+    `3. 如需保留结论，${buildReturnGuidance(orchestratorSessionId ?? '')}`,
   ]
   if (!senderIsPlugin) {
     steps.push(
@@ -302,10 +357,9 @@ export function buildCleanupBlock(
   return [CLEANUP_PROTOCOL_MARKER, '本次派发是清理关闭指令，请按以下确定性顺序执行，然后结束本轮：', ...steps].join('\n')
 }
 
-/** Appends the block once, keyed on its own marker line; a marked prompt is left untouched. */
+/** Appends the block once, skipping only when the exact block already sits at the prompt tail. */
 export function injectBlock(prompt: string, block: string): string {
-  const marker = block.split('\n')[0] ?? ''
-  if (marker.length > 0 && prompt.includes(marker)) return prompt
+  if (isInjectedBlock(prompt, block)) return prompt
   return `${prompt.replace(/\s+$/, '')}\n\n${block}\n`
 }
 
@@ -317,9 +371,7 @@ export function injectBlock(prompt: string, block: string): string {
 export function buildOrchestratorStateHint(): string {
   return [
     ORCHESTRATOR_STATE_MARKER,
-    '本条为下游 Bot 回信。回传 owner 前，请把本会话状态置为以下四态之一：推进中（working：已转发/后台仍在推进、仅阶段性进展）；待你确认（waiting_user：阶段或最终成果待 owner 审阅、或需 owner 拍板决策）；异常阻塞（blocked：报错失败、额度耗尽、权限/凭据/环境缺失无法继续）；已完成（done：本分支已交付完成）。',
-    'current_action 用覆盖式一句话写最新现状（≤60 字），严禁追加流水账。',
-    '不要给下游追加任何限制协议，也不要无条件改成 waiting_user——只在确需 owner 行动时才置 waiting_user。',
+    '下游回信：回传 owner 前把本会话置为四态之一——working 推进中（已转发/后台仍在推进、仅阶段进展）、waiting_user 待确认（成果待审阅或需 owner 拍板）、blocked 异常阻塞（报错/额度/权限/凭据/环境缺失无法继续）、done 已完成（本分支已交付）。仅确需 owner 行动才置 waiting_user；勿给下游追加限制协议。current_action 一句话覆盖最新现状（≤60 字），严禁追加流水账。',
   ].join('\n')
 }
 
@@ -330,9 +382,11 @@ export function shouldAppendOrchestratorHint(prompt: string): boolean {
   if (prompt.includes(WATCHDOG_MARKER) || prompt.includes(WATCHDOG_ESCALATE_MARKER)) return false
   // The downgrade correction is a single-command instruction to the downstream bot, not a report.
   if (prompt.includes(DOWNGRADE_MARKER)) return false
-  // A plugin-relayed `taskflow_report` IS a downstream report: the orchestrator needs the three-state
-  // reminder to relay it accurately, even though it arrives as a `(handoff)` from plugin:task-flow.
+  // A plugin-relayed `taskflow_report` IS a downstream report: check it before cleanup so a report
+  // or status body that merely quotes cleanup logs keeps the three-state reminder.
   if (isReportRelayPrompt(prompt)) return true
+  // Cleanup instructions already require ending the turn; never append a reply/state reminder.
+  if (isCleanupDispatch(prompt)) return false
   if (!isOrchestrationDispatchPrompt(prompt)) return false
   const type = dispatchMessageType(prompt)
   return type === 'status' || type === 'reply'
@@ -391,7 +445,21 @@ export function decidePromptHook(
   if (event.prompt.includes(WATCHDOG_MARKER) || event.prompt.includes(WATCHDOG_ESCALATE_MARKER)) {
     return { action: 'pass', reason: '健康巡检自治指令' }
   }
-  if (event.prompt.includes(PROTOCOL_MARKER) || event.prompt.includes(CLEANUP_PROTOCOL_MARKER)) {
+  // A plugin-relayed downstream report (`taskflow_report`) is a faithful relay, not a new dispatch:
+  // recognise it before marker checks so a report quoting cleanup markers still passes as a report.
+  if (isReportRelayPrompt(event.prompt)) {
+    return { action: 'pass', reason: '下游回传转达，非新需求派单' }
+  }
+  const chain = new Set(
+    [...context.orchestratorChatIds, ...(context.chainChatIds ?? [])]
+      .map((id) => id.trim().toLowerCase())
+      .filter((id) => id.length > 0),
+  )
+  const origins = extractOriginSessionIds(event.prompt)
+  // Prefer the origin that actually sits in the chain, so a From header naming several sessions
+  // never makes the return command point at the wrong chat.
+  const target = origins.find((id) => chain.has(id)) ?? origins[0]
+  if (target !== undefined && isInjectedBlock(event.prompt, buildProtocolBlock(target))) {
     return { action: 'pass', reason: '已包含协议标记' }
   }
   if (event.prompt.includes(DOWNGRADE_MARKER)) {
@@ -399,11 +467,6 @@ export function decidePromptHook(
   }
   if (!isOrchestrationDispatchPrompt(event.prompt)) {
     return { action: 'pass', reason: '不是编排派发格式' }
-  }
-  // A plugin-relayed downstream report (`taskflow_report`) is a faithful relay, not a new dispatch:
-  // never append the downstream keep-alive protocol that would make the orchestrator police itself.
-  if (isReportRelayPrompt(event.prompt)) {
-    return { action: 'pass', reason: '下游回传转达，非新需求派单' }
   }
   // A downstream bot answering the orchestrator is the protocol working, not a dispatch to gate.
   const messageType = dispatchMessageType(event.prompt)
@@ -415,48 +478,42 @@ export function decidePromptHook(
   // id in its From header, so it cannot be validated against the chain — the marker plus the plugin
   // identity is the authority, and it must be told *not* to reply (no inbox, terminal_not_found).
   if (isCleanupDispatch(event.prompt) && cleanupSenderIsPlugin(event.prompt)) {
+    // Only a plugin-sent cleanup whose real body first line carries CLEANUP_PROTOCOL_MARKER already
+    // owns the full instructions; an ordinary Bot quoting/forwarding a marker-bearing body must
+    // still get the bot cleanup block (with the `reply --id ... --body '已回收'` step).
+    if (cleanupBodyOpensWithProtocolMarker(event.prompt)) {
+      return { action: 'pass', reason: '已包含协议标记' }
+    }
+    const block = buildCleanupBlock(undefined, {
+      senderIsPlugin: true,
+      messageId: cleanupSenderMessageId(event.prompt),
+    })
+    if (isInjectedBlock(event.prompt, block)) return { action: 'pass', reason: '已包含协议标记' }
     return {
       action: 'inject',
       kind: 'cleanup',
-      prompt: injectBlock(
-        event.prompt,
-        buildCleanupBlock(undefined, {
-          senderIsPlugin: true,
-          messageId: cleanupSenderMessageId(event.prompt),
-        }),
-      ),
+      prompt: injectBlock(event.prompt, block),
       reason: '清理关闭指令（插件发起）',
     }
   }
 
-  const chain = new Set(
-    [...context.orchestratorChatIds, ...(context.chainChatIds ?? [])]
-      .map((id) => id.trim().toLowerCase())
-      .filter((id) => id.length > 0),
-  )
   if (chain.size === 0) return { action: 'pass', reason: '尚未拿到编排链路会话' }
 
-  const origins = extractOriginSessionIds(event.prompt)
   const fromChain = origins.some((id) => chain.has(id))
   if (!fromChain) return { action: 'pass', reason: '派发方不在编排链路内' }
-
-  // Prefer the origin that actually sits in the chain, so a From header naming several sessions
-  // never makes the return command point at the wrong chat.
-  const target = origins.find((id) => chain.has(id)) ?? origins[0]
 
   if (isCleanupDispatch(event.prompt)) {
     // A bot-originated cleanup: the recipient must reply *in its own session* to settle the
     // sender's open_bot_requests, so we pass the exact message id when the prompt carries one.
+    const block = buildCleanupBlock(target, {
+      senderIsPlugin: false,
+      messageId: cleanupSenderMessageId(event.prompt),
+    })
+    if (isInjectedBlock(event.prompt, block)) return { action: 'pass', reason: '已包含协议标记' }
     return {
       action: 'inject',
       kind: 'cleanup',
-      prompt: injectBlock(
-        event.prompt,
-        buildCleanupBlock(target, {
-          senderIsPlugin: false,
-          messageId: cleanupSenderMessageId(event.prompt),
-        }),
-      ),
+      prompt: injectBlock(event.prompt, block),
       reason: '清理关闭指令',
     }
   }

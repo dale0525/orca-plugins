@@ -2044,7 +2044,7 @@ export const OWNER_ANSWER_MARKER = '[task-flow:owner-answer]'
 /** The idempotency marker of the protocol block appended to owner-answer messages. */
 export const OWNER_ANSWER_PROTOCOL_MARKER = '[task-flow:owner-answer-protocol:v1]'
 /** The plugin release version used for static asset version substitution. */
-export const TASK_FLOW_VERSION = '0.18.3'
+export const TASK_FLOW_VERSION = '0.18.4'
 
 export const PROTOCOL_MARKER = '[task-flow-protocol:v1]'
 export const CLEANUP_MARKER = '[task-flow:cleanup]'
@@ -2167,22 +2167,45 @@ export function buildReturnCommand(sessionId: string): string {
  */
 export const MAX_HANDOFF_BODY_CHARS = 8000
 
+/** Marker of the canonical dispatch-head return/no-reply guidance. */
+const RETURN_HINT_MARKER = '【回传与勿回复（先读）】'
+
+/**
+ * The single canonical no-inbox rule shared by every return-guidance surface (dispatch head,
+ * prompt-hook protocol/cleanup blocks, cleanup handoff bodies). A plugin sender has no inbox, so
+ * `orca orchestration reply` fails with `terminal_not_found`.
+ */
+export const PLUGIN_NO_REPLY_RULE =
+  '若来信方为 plugin:task-flow（无收件箱），请勿对本来信调用 orca orchestration reply，否则会报 terminal_not_found。'
+
+/**
+ * The single source of the return-path rules: `taskflow_report` first, the targeted `send --to`
+ * command only when the tool is unavailable, and never `reply` to a plugin sender. `head` renders
+ * the compact dispatch-head header (with chatId discovery); the default renders the protocol-block
+ * clause.
+ */
+export function buildReturnGuidance(sessionId: string, options: { head?: boolean } = {}): string {
+  const target = bareChatId(sessionId) || '<编排会话chatId>'
+  if (options.head) {
+    return [
+      `${RETURN_HINT_MARKER}优先调用 MCP 工具 taskflow_report(sessionId='${target}', chatId='<本会话 chatId>', body, subject?, kind?, notify?)：由插件代发并原子更新看板；kind 取 progress/final/blocked，progress 默认不唤醒（notify=true 唤醒），final/blocked 恒唤醒。`,
+      'chatId 优先读环境变量 ORCA_AGENT_SESSION_ID，取不到时运行 orca bot chats --json 核对。仅当 MCP 工具不可用时，才降级执行定向回传：',
+      buildReturnCommand(sessionId),
+      `（多行用 --body-file <文件>。）${PLUGIN_NO_REPLY_RULE}`,
+    ].join('\n')
+  }
+  return `回传统一优先调用 MCP 工具 taskflow_report(sessionId, chatId, body, subject?, kind?)（kind 取 progress/final/blocked），由插件代发并原子更新看板；仅当工具不可用时降级定向回传：${buildReturnCommand(sessionId)}（多行用 --body-file <文件>）；${PLUGIN_NO_REPLY_RULE}`
+}
+
 /**
  * The compact header prepended to a downstream dispatch / decision-answer handoff. It stays at the
  * very head of the body so Orca's long-message tail truncation can never cut off the return path.
  * It prefers the deterministic `taskflow_report` MCP tool, explains how to obtain the current chat
  * id (`ORCA_AGENT_SESSION_ID` or `orca bot chats`), and keeps the exact targeted fallback command.
- * `reply` is never used here: the plugin sender has no inbox, so `orca orchestration reply` fails
- * with `terminal_not_found`.
+ * Its return/no-reply clauses come from {@link buildReturnGuidance} so the two surfaces cannot drift.
  */
 export function buildReturnCommandHint(sessionId: string): string {
-  const target = bareChatId(sessionId) || '<编排会话chatId>'
-  return [
-    `【回传与勿回复（先读）】优先调用 MCP 工具 taskflow_report(sessionId='${target}', chatId='<本会话 chatId>', body, subject?, kind?, notify?)：插件会以 plugin:task-flow 身份代你唤醒编排会话并原子更新看板；kind 取 progress / final（默认）/ blocked，progress 默认不唤醒（需唤醒时传 notify=true）。`,
-    '当前会话 chatId 优先读取平台注入的 ORCA_AGENT_SESSION_ID 环境变量；取不到时运行 orca bot chats --json 核对当前会话 id。仅当 MCP 工具不可用时，才降级执行定向回传：',
-    buildReturnCommand(sessionId),
-    '（多行正文请改用 --body-file <文件>。）发件方无收件箱，请勿对本来信调用 orca orchestration reply，否则会报 terminal_not_found。',
-  ].join('\n')
+  return buildReturnGuidance(sessionId, { head: true })
 }
 
 /**
