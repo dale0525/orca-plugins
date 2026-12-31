@@ -9,6 +9,7 @@ import {
   CLOSED_ITEM_STATUSES,
   normalizeOrphanCleanupSentAt,
   isConfirmedNonGit,
+  type BindingRow,
   type CardConvergenceTarget,
   type ChatCloseReadiness,
   type CleanupCloseIssue,
@@ -28,9 +29,11 @@ import {
   type RawChat,
   type SessionRelationTree,
   type StoredCardState,
+  type StoredEdge,
   type WorkerNode,
 } from './protocol.ts'
 import { cleanDisplayTitle, normalizeSessionId } from './graph-builder.ts'
+import { scanCleanupDescendants } from './cleanup-scan.ts'
 import { leaksInternalPathOrCommand, type HandoffInput, type HandoffResult } from './orca-cli.ts'
 import {
   MAX_CLEANUP_ATTEMPTS,
@@ -109,6 +112,16 @@ export type ExecuteCleanupInput = {
   previousCloseoutChatId?: string
   /** Persisted orphan-cleanup sent markers for this card, keyed by target chat id. */
   previousOrphanCleanupSentAt?: Record<string, number>
+  /**
+   * Cleanup-only historical bridge targets (released bindings + persisted edges) that the shared
+   * relation tree intentionally does not contain. Seeded into the first standard cleanup pass with
+   * `requiresSettledTurn: true`; existing targets are never overwritten.
+   */
+  residualTargets?: Record<string, CleanupTargetRecord>
+  /** Targets currently owned by another root/session, protected, or on a truncated branch. */
+  rejectedTargetIds?: Iterable<string>
+  /** Targets hit by the cleanup bridge scan (including shared-tree-first overlaps). */
+  bridgeTargetIds?: Iterable<string>
   io: CleanupIo
 }
 
@@ -707,17 +720,40 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
   // v0.10.0: the standard cascade no longer mails an all-or-nothing cleanup handoff to every chat.
   // It seeds one independent target per still-open downstream chat; `advanceCleanups` then closes the
   // clean ones deterministically and sends a minimal item-scoped cleanup only where items remain.
+  const rejectedTargetIds = new Set(
+    [...(input.rejectedTargetIds ?? [])].map((raw) => normalizeSessionId(raw) ?? raw),
+  )
   const targets: Record<string, CleanupTargetRecord> = {}
   const pendingChatIds: string[] = []
   for (const session of [...plan.handoffs, ...extra]) {
     const chatId = normalizeSessionId(session.chatId) ?? session.chatId
-    if (!chatId || targets[chatId]) continue
+    if (!chatId || targets[chatId] || rejectedTargetIds.has(chatId)) continue
     pendingChatIds.push(chatId)
     targets[chatId] = {
       chatId,
       state: 'pending',
       ...(session.botName ? { botName: session.botName } : {}),
       ...(session.title && session.title !== session.chatId ? { title: session.title } : {}),
+    }
+  }
+  // Cleanup-only historical bridge targets: a legacy `root -> mid` released binding plus persisted
+  // `mid -> grandchild` edges are invisible to the shared graph. Seed them here so the very first
+  // standard cleanup pass tracks them with the settled-turn requirement (never a silent close_now).
+  for (const [rawKey, seed] of Object.entries(input.residualTargets ?? {})) {
+    const chatId = normalizeSessionId(seed.chatId || rawKey) ?? (seed.chatId || rawKey)
+    if (!chatId || rejectedTargetIds.has(chatId)) continue
+    const existing = targets[chatId]
+    if (existing) {
+      if (seed.requiresSettledTurn === true) existing.requiresSettledTurn = true
+      continue
+    }
+    pendingChatIds.push(chatId)
+    targets[chatId] = {
+      ...seed,
+      chatId,
+      state: seed.state ?? 'pending',
+      requiresSettledTurn: true,
+      ...(seed.openItemIds ? { openItemIds: [...seed.openItemIds] } : {}),
     }
   }
 
@@ -845,33 +881,28 @@ export function closeCandidatesFor(input: {
  * Used by both the cleanup poll and the one-click retry so descendants left behind by a closed
  * downstream root (or a legacy `blocked` card with empty targets) are still closed and converged.
  */
+export type CleanupDescendantContext = {
+  rootChatId?: string
+  bindings?: readonly BindingRow[]
+  discoveredEdges?: readonly StoredEdge[]
+  chatsByBot?: Record<string, RawChat[]>
+  protectedChatIds?: Iterable<string>
+}
+
 export function openDescendantTargets(
   tree: SessionRelationTree,
+  context?: CleanupDescendantContext,
 ): Record<string, CleanupTargetRecord> {
-  const out: Record<string, CleanupTargetRecord> = {}
-  for (const node of tree.nodes) {
-    if (node.depth <= 0 || node.home || node.closed) continue
-    const chatId = normalizeSessionId(node.chatId) ?? node.chatId
-    if (!chatId || out[chatId]) continue
-    // A residual target may only be auto-closed once its structured last turn is settled. Missing
-    // or open turn facts are kept as a safe blocker instead of being silently omitted (which would
-    // let an empty target map archive the card) or closed underneath a still-open turn.
-    const settled = node.lastTurn?.state === 'settled'
-    out[chatId] = {
-      chatId,
-      ...(node.botName ? { botName: node.botName } : {}),
-      ...(node.chatTitle ? { title: node.chatTitle } : {}),
-      state: settled ? 'pending' : 'blocked_safety',
-      requiresSettledTurn: true,
-      ...(settled
-        ? {}
-        : {
-            lastReasonKind: 'blocked',
-            lastReasonText: '仍有运行中或等待回复的 Agent',
-          }),
-    }
-  }
-  return out
+  // The cleanup-only scan walks the shared tree AND persisted bindings/edges, applies per-hop
+  // ownership/protection/cycle guards, and keeps unverifiable bridge paths as explicit blockers.
+  return scanCleanupDescendants({
+    rootChatId: context?.rootChatId ?? tree.root.chatId,
+    tree,
+    ...(context?.bindings ? { bindings: context.bindings } : {}),
+    ...(context?.discoveredEdges ? { discoveredEdges: context.discoveredEdges } : {}),
+    ...(context?.chatsByBot ? { chatsByBot: context.chatsByBot } : {}),
+    ...(context?.protectedChatIds ? { protectedChatIds: context.protectedChatIds } : {}),
+  }).targets
 }
 
 export type AdvanceInput = {
@@ -882,6 +913,14 @@ export type AdvanceInput = {
    * overwriting existing target records.
    */
   extraTargets?: Record<string, CleanupTargetRecord>
+  /**
+   * Cleanup-only bridge path nodes whose safety could not be verified from live chat/tree metadata.
+   * They (and every descendant on the same unverifiable path) stay fail-safe blocked_safety so no
+   * target on that branch can be closed or archived until the path becomes verifiable again.
+   */
+  unverifiedBridgeReasons?: Record<string, string>
+  /** Targets currently owned by another root/session, protected, or on a truncated branch. */
+  rejectedTargetIds?: Iterable<string>
   /**
    * Closed flag per chat id, exactly as the snapshot reports it: `true` only when the chat is explicitly
    * closed (`chat.closed === true`). A pending chat absent from this map is treated as still open, so a
@@ -1173,16 +1212,36 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
 
   if (input.state.state === 'cleaning' || input.state.state === 'blocked') {
     const originalTargets = synthesizeTargets(input.state)
+    // Keep an untouched pre-merge baseline for change detection: adding requiresSettledTurn on an
+    // existing target must still report changed=true so runtime persists the marker.
+    const baselineTargets = synthesizeTargets(input.state)
+    const bridgeTargetIds = new Set(
+      [...(input.bridgeTargetIds ?? [])].map((raw) => normalizeSessionId(raw) ?? raw),
+    )
     for (const [chatId, seed] of Object.entries(input.extraTargets ?? {})) {
-      if (originalTargets[chatId]) continue
+      const existing = originalTargets[chatId]
+      if (existing) {
+        // Preserve existing retry state/nextRetryAt, but a target hit by the bridge scan (including
+        // shared-tree-first overlap) must carry the strict settled-turn marker.
+        if (seed.requiresSettledTurn === true && bridgeTargetIds.has(chatId)) {
+          existing.requiresSettledTurn = true
+        }
+        continue
+      }
       originalTargets[chatId] = {
         ...seed,
         chatId,
+        // Newly discovered residual/bridge targets always require an explicit settled turn.
+        requiresSettledTurn: true,
         ...(seed.openItemIds ? { openItemIds: [...seed.openItemIds] } : {}),
       }
     }
+    const rejectedTargetIds = new Set(
+      [...(input.rejectedTargetIds ?? [])].map((raw) => normalizeSessionId(raw) ?? raw),
+    )
     const targets: Record<string, CleanupTargetRecord> = {}
     for (const [chatId, record] of Object.entries(originalTargets)) {
+      if (rejectedTargetIds.has(chatId)) continue
       targets[chatId] = {
         ...record,
         ...(record.openItemIds ? { openItemIds: [...record.openItemIds] } : {}),
@@ -1229,12 +1288,23 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
         continue
       }
 
+      const unverifiedBridgeReason = input.unverifiedBridgeReasons?.[chatId]
+      if (unverifiedBridgeReason) {
+        record.state = 'blocked_safety'
+        record.lastReasonKind = 'blocked'
+        record.lastReasonText = unverifiedBridgeReason
+        delete record.nextRetryAt
+        continue
+      }
+
       if (record.requiresSettledTurn && readiness?.lastTurn?.state !== 'settled') {
         // Residual targets need an explicit settled lastTurn on every round; a missing/open turn
         // stays fail-safe blocked with a stable reason and can never be closed or archived.
         record.state = 'blocked_safety'
         record.lastReasonKind = 'blocked'
-        record.lastReasonText = '仍有运行中或等待回复的 Agent'
+        if (!(record.lastReasonText ?? '').includes('无法核验')) {
+          record.lastReasonText = '仍有运行中或等待回复的 Agent'
+        }
         delete record.nextRetryAt
         continue
       }
@@ -1447,7 +1517,7 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
         : decision.nextState === 'blocked'
           ? input.state.state !== 'blocked'
           : input.state.state !== 'cleaning'
-    const realChanged = !targetsEqual(originalTargets, targets) || stateChanged
+    const realChanged = !targetsEqual(baselineTargets, targets) || stateChanged
 
     if (decision.canArchive) {
       const isolatedCount = decision.isolatedItems.length

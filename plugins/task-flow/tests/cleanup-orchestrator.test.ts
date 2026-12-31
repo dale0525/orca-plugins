@@ -2402,3 +2402,40 @@ test('two cards with the same orphan target keep isolated sent markers', async (
   )
   assert.equal(cardB.state.orphanCleanupSentAt?.['chat-shared-orphan'], NOW + 1_000)
 })
+
+test('adding requiresSettledTurn to an existing retrying target reports changed=true and preserves retry state', () => {
+  const nextRetryAt = NOW + 30_000
+  const result = advanceCleanup({
+    state: {
+      state: 'cleaning',
+      mode: 'auto_clean',
+      startedAt: NOW - 60_000,
+      updatedAt: NOW - 60_000,
+      pendingChatIds: ['chat-gc1'],
+      targets: {
+        'chat-gc1': {
+          chatId: 'chat-gc1',
+          state: 'retrying',
+          attempts: 2,
+          nextRetryAt,
+        },
+      },
+    },
+    extraTargets: {
+      'chat-gc1': {
+        chatId: 'chat-gc1',
+        state: 'pending',
+        requiresSettledTurn: true,
+      },
+    },
+    bridgeTargetIds: ['chat-gc1'],
+    chatsClosed: {},
+    chatFacts: {},
+    now: NOW,
+  })
+  assert.equal(result.changed, true)
+  assert.equal(result.targets['chat-gc1']?.requiresSettledTurn, true)
+  assert.equal(result.targets['chat-gc1']?.state, 'retrying')
+  assert.equal(result.targets['chat-gc1']?.attempts, 2)
+  assert.equal(result.targets['chat-gc1']?.nextRetryAt, nextRetryAt)
+})

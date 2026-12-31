@@ -6,6 +6,14 @@
 
 0.7.0 落地 **设置抽屉双 Tab 的 Agent CLI 管理器（视图 F）**。0.8.0 新增 **手机网页版看板（PWA）**：默认关闭的局域网/Tailscale 免密直连服务、固定端口自动顺延、桌面设置抽屉手机分区（地址/复制/纯地址二维码）、移动端单列 5 泳道全功能操控（待办、看对话与追问、拍板、完成收尾、巡检转交）与离线壳/PWA 资产。0.8.1 把手机网页版聊天升级为**安全 Markdown 渲染**：纯 JS 渲染器只放行 http/https/mailto 链接（`target=_blank rel=noopener noreferrer`）、XSS fail-closed，代码块/表格内部横向滚动、气泡 `min-width:0`，明暗主题 token，PWA/SW 登记 `markdown.js`。0.8.3 修复看板交付态被 0-Item 协助子会话拖累与清理指令卡死发送方关闭的问题。
 
+## 0.18.3 · 清理专用 bindings → edges 桥接遍历闭环
+
+- **清理专用桥接遍历**：新增 `scanCleanupDescendants`，只服务清理/回收链路；已 `released` / `closed` 的下游根仍可沿持久化 `bindings → edges` 扫出孙节点与更深后代，共享图 `buildGraph` 保持零污染。
+- **逐跳安全门禁**：逐跳校验绑定归属隔离，保护所有已知根（含未持久化卡状态的真实任务树与未配置 `orchestratorBot` 的场景），并保留防环去重、本根硬拦截与严格 owner 限定释绑。
+- **不可核验路径 fail-closed**：缺失 `mid` 时保留路径边与不可核验阻塞证据，连续 full scan 也不放行；首次及重叠目标补标 `requiresSettledTurn`，保留已有 `nextRetryAt` 退避与 `changed=true` 持久化。
+- **已知极低频边缘风险**：当历史桥接路径恰好濒临 30 天 TTL 过期、同轮因其他脏边回收触发 `trimDiscoveredEdges`、`mid` 仍缺失且旧 `pending` 无目标记录时，仍可能提前裁剪路径边。
+- **兼容性与权限**：零新增权限（维持原 6 项 `capabilities`）、零新增配置。
+
 ## 0.18.2 · 收尾自激误锁与解绑死锁修复
 
 - **收尾自激误锁**：保留 replay reservation 与清理退避，避免收尾清理反复重放触发自我加锁。

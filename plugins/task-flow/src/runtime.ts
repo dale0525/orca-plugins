@@ -32,7 +32,6 @@ import {
   inspectCleanup,
   inspectionHasWorktreeRisk,
   inspectionNeedsCloseout,
-  openDescendantTargets,
   type BotTarget,
   type ChatCleanupFacts,
   type CleanupIo,
@@ -45,7 +44,9 @@ import {
   agentIsRunningOrWaiting,
   buildReadiness,
   openItemSummary,
+  scanCleanupDescendants,
   unreadCountFromInbox,
+  type CleanupDescendantScanResult,
 } from './cleanup-scan.ts'
 import {
   buildDecisionHandoffBody,
@@ -1460,12 +1461,18 @@ export function reclaimDirtyEdges(
   edges: readonly StoredEdge[],
   presentChatIds: ReadonlySet<string>,
   misses: ReadonlyMap<string, number>,
+  preserveKeys?: ReadonlySet<string>,
 ): { edges: StoredEdge[]; misses: Map<string, number>; changed: boolean } {
   const nextMisses = new Map<string, number>()
   const kept: StoredEdge[] = []
   let changed = false
   for (const edge of edges) {
     const key = `${edge.parent}\u0000${edge.child}`
+    if (preserveKeys?.has(key)) {
+      // Keep unresolved cleanup bridge evidence alive until the missing path is positively verified.
+      kept.push(edge)
+      continue
+    }
     if (presentChatIds.has(edge.parent) && presentChatIds.has(edge.child)) {
       kept.push(edge)
       continue
@@ -7790,7 +7797,60 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     workEdges = lastAsked.edges
     if (lastAsked.changed) edgeStoreChanged = true
     if (fullScan) {
-      const reclaimed = reclaimDirtyEdges(workEdges, presentChatIds, dirtyEdgeMisses)
+      const unverifiedCleanupChatIds = new Set<string>()
+      for (const [cardId, cardState] of Object.entries(stored.cards)) {
+        const cleanup = cardState.cleanup
+        if (!cleanup) continue
+        if (cleanup.state === 'reclaimed') {
+          // Reclaimed cards keep only their pending queue in memory; recompute the live bridge scan
+          // on every full scan so an unverified path (even without a persisted target record) keeps
+          // its edges until the missing mid is positively verified again.
+          const scan = cleanupBridgeScanFor(
+            cardId,
+            lastTrees.get(cardId) ?? null,
+            bots,
+            { bindings, discoveredEdges: workEdges, chatsByBot, trees: lastTrees },
+          )
+          for (const [key, record] of Object.entries(scan.targets)) {
+            if (!record || record.state !== 'blocked_safety') continue
+            if (!(record.lastReasonText ?? '').includes('无法核验')) continue
+            const id =
+              normalizeSessionId(record.chatId || key) ??
+              normalizeSessionId(key) ??
+              (record.chatId || key)
+            if (id) unverifiedCleanupChatIds.add(id)
+          }
+          continue
+        }
+        if (cleanup.state !== 'cleaning' && cleanup.state !== 'blocked') continue
+        for (const [key, record] of Object.entries(cleanup.targets ?? {})) {
+          if (!record || typeof record !== 'object') continue
+          const id =
+            normalizeSessionId(record.chatId || key) ??
+            normalizeSessionId(key) ??
+            (record.chatId || key)
+          if (id && record.state === 'blocked_safety' && (record.lastReasonText ?? '').includes('无法核验')) {
+            unverifiedCleanupChatIds.add(id)
+          }
+        }
+      }
+      const preservedBridgeEdgeKeys = new Set<string>()
+      if (unverifiedCleanupChatIds.size > 0) {
+        for (const edge of workEdges) {
+          const parent = normalizeSessionId(edge.parent)
+          const child = normalizeSessionId(edge.child)
+          if (!parent || !child) continue
+          if (unverifiedCleanupChatIds.has(parent) || unverifiedCleanupChatIds.has(child)) {
+            preservedBridgeEdgeKeys.add(`${edge.parent}\u0000${edge.child}`)
+          }
+        }
+      }
+      const reclaimed = reclaimDirtyEdges(
+        workEdges,
+        presentChatIds,
+        dirtyEdgeMisses,
+        preservedBridgeEdgeKeys,
+      )
       dirtyEdgeMisses = reclaimed.misses
       workEdges = reclaimed.edges
       if (reclaimed.changed) edgeStoreChanged = true
@@ -9627,11 +9687,121 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return rootId
   }
 
+  /** Cleanup-only bridge scan: shared graph stays clean, cleanup entries share this traversal. */
+  const cleanupBridgeScanFor = (
+    cardId: string,
+    tree: SessionRelationTree | null | undefined,
+    bots?: readonly RawBot[] | null,
+    overrides?: {
+      bindings?: readonly BindingRow[]
+      discoveredEdges?: readonly StoredEdge[]
+      chatsByBot?: Record<string, RawChat[]>
+      trees?: ReadonlyMap<string, SessionRelationTree>
+    },
+  ): CleanupDescendantScanResult => {
+    const scanBindings = overrides?.bindings ?? lastBindings
+    const scanEdges = overrides?.discoveredEdges ?? stored.discoveredEdges ?? []
+    const scanChatsByBot = overrides?.chatsByBot ?? lastChatsByBot
+    const scanTrees = overrides?.trees ?? lastTrees
+    const orchestrator = resolveBot([...(bots ?? lastSnapshot?.bots ?? [])], settings.orchestratorBot)
+    const rootId = normalizeSessionId(cardId)
+    const knownRootChatIds = new Set<string>()
+    const addKnownRoot = (raw: string | null | undefined): void => {
+      const id = normalizeSessionId(raw)
+      if (id) knownRootChatIds.add(id)
+    }
+    addKnownRoot(cardId)
+    for (const id of Object.keys(stored.cards)) addKnownRoot(id)
+    const protectedChatIds = new Set<string>()
+    if (orchestrator) {
+      for (const chat of scanChatsByBot[orchestrator.id] ?? []) {
+        const id = normalizeSessionId(chat.id)
+        if (id) protectedChatIds.add(id)
+      }
+    }
+    // Nodes reachable from the current root through shared tree + persisted bindings/edges are this
+    // root's own bridge branch. A buildGraph tree rooted at one of them (e.g. a released/closed mid
+    // 4d31) is only a fallback isolated tree and must not be treated as another real task tree.
+    const currentTreeChildren = new Map<string, string[]>()
+    if (tree) {
+      for (const node of [tree.root, ...(tree.nodes ?? [])]) {
+        const nodeId = normalizeSessionId(node?.chatId)
+        if (!nodeId) continue
+        const children = (node.children ?? [])
+          .map((child) => normalizeSessionId(child.chatId))
+          .filter((child): child is string => Boolean(child))
+        if (children.length > 0) currentTreeChildren.set(nodeId, children)
+      }
+    }
+    const bindingChildrenByOwner = new Map<string, string[]>()
+    for (const binding of scanBindings) {
+      const owner = normalizeSessionId(binding.sessionId)
+      const target = normalizeSessionId(binding.targetChatId)
+      if (!owner || !target || owner === target) continue
+      const list = bindingChildrenByOwner.get(owner) ?? []
+      list.push(target)
+      bindingChildrenByOwner.set(owner, list)
+    }
+    const edgeChildrenByParent = new Map<string, string[]>()
+    for (const edge of scanEdges) {
+      const parent = normalizeSessionId(edge.parent)
+      const child = normalizeSessionId(edge.child)
+      if (!parent || !child || parent === child) continue
+      const list = edgeChildrenByParent.get(parent) ?? []
+      list.push(child)
+      edgeChildrenByParent.set(parent, list)
+    }
+    const bridgeReachable = new Set<string>()
+    if (rootId) {
+      bridgeReachable.add(rootId)
+      const queue = [rootId]
+      while (queue.length > 0) {
+        const current = queue.shift() as string
+        const nexts = [
+          ...(currentTreeChildren.get(current) ?? []),
+          ...(bindingChildrenByOwner.get(current) ?? []),
+          ...(edgeChildrenByParent.get(current) ?? []),
+        ]
+        for (const next of nexts) {
+          if (!next || next === rootId || bridgeReachable.has(next)) continue
+          bridgeReachable.add(next)
+          queue.push(next)
+        }
+      }
+    }
+    const otherRootTrees = [...scanTrees.values()].filter((candidate) => {
+      const candidateRootId = normalizeSessionId(candidate.root.chatId)
+      if (
+        candidate === tree ||
+        candidateRootId === null ||
+        candidateRootId === rootId ||
+        (rootId !== null && bridgeReachable.has(candidateRootId))
+      ) {
+        return false
+      }
+      if (knownRootChatIds.has(candidateRootId)) return true
+      // Unpersisted real task trees with descendants (e.g. [other, dc06]) still count as known
+      // roots when this card has a shared tree; single-node orphan target trees stay closable.
+      return Boolean(tree) && (candidate.nodes?.length ?? 0) > 1
+    })
+    return scanCleanupDescendants({
+      rootChatId: cardId,
+      tree: tree ?? null,
+      otherRootTrees,
+      knownRootChatIds,
+      bindings: scanBindings,
+      discoveredEdges: scanEdges,
+      chatsByBot: scanChatsByBot,
+      protectedChatIds,
+    })
+  }
+
   const cardSafetyFrom = (
     tree: SessionRelationTree,
     targetIds: string[],
     readiness: Record<string, ChatCloseReadiness>,
     exemptRootChatId: string | null = null,
+    extraReasons: string[] = [],
   ): CardConvergenceSafety => {
     const treeChatIds = new Set(
       tree.nodes.map((node) => normalizeSessionId(node.chatId)).filter((id): id is string => Boolean(id)),
@@ -9679,6 +9849,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       pendingNeedsYouItemIds,
       itemsUnknown,
       unreadUnknown,
+      ...(extraReasons.length > 0 ? { reasons: extraReasons } : {}),
     }
   }
 
@@ -9757,6 +9928,60 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const pending = state.cleanup.pendingChatIds ?? []
         if (reclaimedTree && pending.length > 0 && getCli().closeChatsSupported?.() !== false) {
           const at = now()
+          const reclaimedScan = cleanupBridgeScanFor(card.cardId, reclaimedTree, snapshot.bots)
+          const reclaimedRejected = new Set(reclaimedScan.rejectedChatIds)
+          const reclaimedRootId = normalizeSessionId(card.cardId) ?? card.cardId.toLowerCase()
+          const reclaimedUnverified = new Set<string>()
+          const reclaimedStrictSettled = new Set<string>()
+          const noteReclaimedRecord = (
+            rawId: string,
+            record: {
+              chatId?: string
+              state?: string
+              requiresSettledTurn?: boolean
+              lastReasonText?: string
+            } | null | undefined,
+          ): void => {
+            const id = normalizeSessionId(record?.chatId || rawId) ?? (record?.chatId || rawId)
+            if (!id) return
+            if (record?.requiresSettledTurn === true) reclaimedStrictSettled.add(id)
+            if (
+              record?.state === 'blocked_safety' &&
+              (record?.lastReasonText ?? '').includes('无法核验')
+            ) {
+              reclaimedUnverified.add(id)
+            }
+          }
+          for (const [id, record] of Object.entries(reclaimedScan.targets)) {
+            const rid = normalizeSessionId(record.chatId || id) ?? (record.chatId || id)
+            if (
+              rid &&
+              record.state === 'blocked_safety' &&
+              (record.lastReasonText ?? '').includes('无法核验')
+            ) {
+              reclaimedUnverified.add(rid)
+            }
+          }
+          for (const [id, record] of Object.entries(reclaimedScan.bridgedTargets)) {
+            const rid = normalizeSessionId(record.chatId || id) ?? (record.chatId || id)
+            if (rid && record.requiresSettledTurn === true) reclaimedStrictSettled.add(rid)
+          }
+          for (const [id, record] of Object.entries(state.cleanup.targets ?? {})) {
+            noteReclaimedRecord(id, record)
+          }
+          const isAllowedBackfill = (raw: string): boolean => {
+            const id = normalizeSessionId(raw) ?? raw.toLowerCase()
+            return id !== reclaimedRootId && !reclaimedRejected.has(id)
+          }
+          const backfillStrictGate = (raw: string): boolean => {
+            const id = normalizeSessionId(raw) ?? raw.toLowerCase()
+            if (reclaimedUnverified.has(id)) return false
+            if (reclaimedStrictSettled.has(id)) {
+              const fact = residualFacts[id]
+              if (fact?.lastTurn?.state !== 'settled') return false
+            }
+            return true
+          }
           const unreadBackfill = new Set<string>()
           for (const message of lastInbox) {
             if ((message.read ?? 1) !== 0) continue
@@ -9816,6 +10041,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             now: at,
           }).filter(
             (chatId) =>
+              isAllowedBackfill(chatId) &&
+              backfillStrictGate(chatId) &&
               !unreadBackfill.has(chatId) &&
               !boundBackfill.has(chatId) &&
               (reclaimedBackfillCooldown.get(chatId) ?? 0) <= at,
@@ -9828,13 +10055,20 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               const closedChatIds = Object.values(attempt.results)
                 .filter((outcome) => outcome.status === 'closed' || outcome.status === 'already-closed' || outcome.status === 'gone')
                 .map((outcome) => outcome.chatId)
+                .filter(isAllowedBackfill)
               for (const chatId of residualCandidates) {
                 if (closedChatIds.includes(chatId)) reclaimedBackfillCooldown.delete(chatId)
                 else reclaimedBackfillCooldown.set(chatId, at + WATCHDOG_COOLDOWN_MS)
               }
               if (closedChatIds.length > 0) {
                 guard()
-                if (markBindingsReleased({ chatIds: closedChatIds, mode: 'both' })) {
+                if (
+                  markBindingsReleased({
+                    chatIds: closedChatIds,
+                    sessionId: card.cardId,
+                    mode: 'both',
+                  })
+                ) {
                   bindingsChanged = true
                 }
                 const pendingEntry = pendingCards.get(card.cardId)
@@ -9862,6 +10096,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       }
       const tree = lastTrees.get(card.cardId)
       if (!tree) continue
+      const bridgeScan = cleanupBridgeScanFor(card.cardId, tree, snapshot.bots)
 
       if (state.cleanup.state === 'closing_out') {
         const closeoutChatId = state.cleanup.closeoutChatId
@@ -9916,6 +10151,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               fallbackChat: firstLevelChat(card, snapshot),
               extraChats: orphanCloseoutChats(card.cardId, snapshot),
               previousOrphanCleanupSentAt: state.cleanup.orphanCleanupSentAt,
+              residualTargets: bridgeScan.bridgedTargets,
+              rejectedTargetIds: bridgeScan.rejectedChatIds,
               io: cleanupIo(),
             })
             invalidateGitProbes(treeWorktreePaths(tree))
@@ -9981,6 +10218,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             extraChats: orphanCloseoutChats(card.cardId, snapshot),
             previousCloseoutChatId: cleanup.closeoutChatId,
             previousOrphanCleanupSentAt: cleanup.orphanCleanupSentAt,
+            residualTargets: bridgeScan.bridgedTargets,
+            rejectedTargetIds: bridgeScan.rejectedChatIds,
             io: cleanupIo(),
           })
           invalidateGitProbes(treeWorktreePaths(tree))
@@ -10015,21 +10254,60 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         // until a person resolves the real blocker.
         continue
       }
-      // Only expand residual descendants after the blocking-reason whitelist has passed.
-      const residualDescendants =
-        cleanup.state === 'cleaning' || transientSafetyBlocked
-          ? openDescendantTargets(tree)
-          : {}
-      const targetIds = new Set<string>(rawPending)
+      // Only expand residual descendants after the blocking-reason whitelist has passed. The
+      // cleanup-only bridge scan walks shared tree + persisted bindings/edges without polluting the
+      // shared graph consumed by watchdog/orphanReaper/participants.
+      const activeCleanupPass = cleanup.state === 'cleaning' || transientSafetyBlocked
+      const rejectedTargetIds = new Set(bridgeScan.rejectedChatIds)
+      const cleanupRootId = normalizeSessionId(card.cardId)
+      if (cleanupRootId) rejectedTargetIds.add(cleanupRootId)
+      const residualDescendants = activeCleanupPass ? bridgeScan.targets : {}
+      const scanUnverifiedReasons: Record<string, string> = activeCleanupPass
+        ? Object.fromEntries(
+            Object.entries(bridgeScan.targets)
+              .filter(
+                ([, record]) =>
+                  record.state === 'blocked_safety' &&
+                  (record.lastReasonText ?? '').includes('无法核验'),
+              )
+              .map(([chatId, record]) => [chatId, record.lastReasonText ?? '']),
+          )
+        : {}
+      // Keep old unverified-path blockers sticky across full scans that reaped dirty edges, until
+      // the scan positively verifies that chat/path again (paths presence + no unverified target).
+      const carriedUnverifiedReasons: Record<string, string> = {}
+      if (activeCleanupPass) {
+        for (const [key, record] of Object.entries(existingTargets)) {
+          if (!record || typeof record !== 'object') continue
+          const id = normalizeSessionId(record.chatId || key) ?? (record.chatId || key)
+          if (!id || rejectedTargetIds.has(id) || bridgeScan.paths[id]) continue
+          if (record.state === 'blocked_safety' && (record.lastReasonText ?? '').includes('无法核验')) {
+            carriedUnverifiedReasons[id] = record.lastReasonText ?? ''
+          }
+        }
+      }
+      const unverifiedBridgeReasons: Record<string, string> = {
+        ...carriedUnverifiedReasons,
+        ...scanUnverifiedReasons,
+      }
+      const bridgeSafetyReasons = activeCleanupPass
+        ? [...new Set([...bridgeScan.safetyReasons, ...Object.values(carriedUnverifiedReasons)])]
+        : []
+      const targetIds = new Set<string>(
+        rawPending.filter((id) => !rejectedTargetIds.has(id)),
+      )
       for (const [key, record] of Object.entries(existingTargets)) {
         const id = normalizeSessionId(record?.chatId || key) ?? (record?.chatId || key)
-        if (id) targetIds.add(id)
+        if (id && !rejectedTargetIds.has(id)) targetIds.add(id)
       }
-      if (cleanup.state === 'cleaning' || transientSafetyBlocked) {
-        for (const id of Object.keys(residualDescendants)) targetIds.add(id)
+      if (activeCleanupPass) {
+        for (const id of Object.keys(residualDescendants)) {
+          if (!rejectedTargetIds.has(id)) targetIds.add(id)
+        }
       }
       const extraTargets =
         Object.keys(residualDescendants).length > 0 ? residualDescendants : undefined
+      const bridgeTargetIds = Object.keys(bridgeScan.bridgedTargets)
       const dueIds: string[] = []
       for (const chatId of targetIds) {
         const record = existingTargets[chatId] ?? existingTargets[Object.keys(existingTargets).find(
@@ -10059,7 +10337,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         fetchUnreadForChat: (chatId) => fetchUnreadForChatVia(client, chatId),
       })
       const unbindExemptRoot = rootUnbindTurnExempt(tree, card, cleanup, cardState(card.cardId))
-      const cardSafety = cardSafetyFrom(tree, dueIds, readiness, unbindExemptRoot)
+      const cardSafety = cardSafetyFrom(
+        tree,
+        dueIds,
+        readiness,
+        unbindExemptRoot,
+        bridgeSafetyReasons,
+      )
       const chatFactsByChat: Record<string, ChatCleanupFacts> = {}
       const lastActivityByChat = new Map<string, number | null>()
       const lastTurnByChat = new Map<string, RawChat['lastTurn']>()
@@ -10097,6 +10381,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         readiness,
         cardSafety,
         ...(extraTargets ? { extraTargets } : {}),
+        ...(bridgeTargetIds.length > 0 ? { bridgeTargetIds } : {}),
+        ...(Object.keys(unverifiedBridgeReasons).length > 0 ? { unverifiedBridgeReasons } : {}),
+        ...(rejectedTargetIds.size > 0 ? { rejectedTargetIds } : {}),
         chatFacts: chatFactsByChat,
         gitProbes: {},
         worktreePaths: [],
@@ -10105,9 +10392,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         now: at,
       })
 
+      const allowedForCleanup = (raw: string): boolean => {
+        const id = normalizeSessionId(raw) ?? raw.toLowerCase()
+        return !rejectedTargetIds.has(id)
+      }
+      const closeChatIds = pre.closeChatIds.filter(allowedForCleanup)
+      const sendCleanup = pre.sendCleanup.filter((directive) => allowedForCleanup(directive.chatId))
       let closeResults: Record<string, CloseChatOutcome> | undefined
-      if (pre.closeChatIds.length > 0 && closeSupported) {
-        const attempt = await closeChatsForIds(pre.closeChatIds, { priority: 'background' })
+      if (closeChatIds.length > 0 && closeSupported) {
+        const attempt = await closeChatsForIds(closeChatIds, { priority: 'background' })
         if (!attempt.supported) {
           closeSupported = false
           noteCloseUnsupported()
@@ -10117,7 +10410,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       }
 
       const cleanupSent: Record<string, boolean> = {}
-      for (const directive of pre.sendCleanup) {
+      for (const directive of sendCleanup) {
         const node = tree.nodes.find(
           (candidate) => (normalizeSessionId(candidate.chatId) ?? candidate.chatId) === directive.chatId,
         )
@@ -10159,6 +10452,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         readiness,
         cardSafety,
         ...(extraTargets ? { extraTargets } : {}),
+        ...(bridgeTargetIds.length > 0 ? { bridgeTargetIds } : {}),
+        ...(Object.keys(unverifiedBridgeReasons).length > 0 ? { unverifiedBridgeReasons } : {}),
+        ...(rejectedTargetIds.size > 0 ? { rejectedTargetIds } : {}),
         chatFacts: chatFactsByChat,
         cleanupSent,
         ...(closeResults ? { closeResults } : {}),
@@ -10173,8 +10469,16 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const closedChatIds = Object.values(closeResults)
           .filter((outcome) => outcome.status === 'closed' || outcome.status === 'already-closed' || outcome.status === 'gone')
           .map((outcome) => outcome.chatId)
+          .filter(allowedForCleanup)
         guard()
-        if (closedChatIds.length > 0 && markBindingsReleased({ chatIds: closedChatIds, mode: 'both' })) {
+        if (
+          closedChatIds.length > 0 &&
+          markBindingsReleased({
+            chatIds: closedChatIds,
+            sessionId: card.cardId,
+            mode: 'both',
+          })
+        ) {
           bindingsChanged = true
         }
       }
@@ -10184,7 +10488,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           ...advanced.pendingChatIds,
           ...(cleanup.closeoutChatId ? [cleanup.closeoutChatId] : []),
           ...tree.nodes.map((node) => node.chatId),
-        ]
+        ].filter(allowedForCleanup)
         guard()
         if (markBindingsReleased({ chatIds: releasedChatIds, sessionId: card.cardId, mode: 'any' })) {
           bindingsChanged = true
@@ -11220,10 +11524,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     let changed = false
     const next = stored.bindings.map((binding) => {
       if (binding.status === 'released') return binding
+      const owner = normalizeSessionId(binding.sessionId) ?? binding.sessionId.toLowerCase()
+      // With an owning root/session supplied, only that owner's bindings may be released; another
+      // root's binding pointing at this root or any other target is never touched.
+      if (session !== null && owner !== session) return binding
       const matchesChat = chats.has(normalizeSessionId(binding.targetChatId) ?? binding.targetChatId.toLowerCase())
-      const matchesSession =
-        session !== null &&
-        (normalizeSessionId(binding.sessionId) ?? binding.sessionId.toLowerCase()) === session
+      const matchesSession = session !== null && owner === session
       const match =
         mode === 'any'
           ? matchesChat || matchesSession
@@ -15806,7 +16112,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       // red lines so a direct phone trigger can never bypass the desktop「拖到已完成」guard. On any hit,
       // return blocked with plain Chinese reasons and execute nothing (defense in depth).
       const tree = lastTrees.get(cardId)
-      const safetyReasons = tree ? cardSafetyReasonsFor(tree) : []
+      const bridgeSafetyReasons = tree ? cleanupBridgeScanFor(cardId, tree, lastSnapshot?.bots).safetyReasons : []
+      const safetyReasons = [...(tree ? cardSafetyReasonsFor(tree) : []), ...bridgeSafetyReasons]
       if (safetyReasons.length > 0) {
         return {
           cardId,
@@ -16120,7 +16427,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (!tree) return { ok: true as const, lane: card.lane, requiresInspection: true, inspection }
     // v0.10.0 safety redline: active Worker / running-waiting Agent / pending needs-you / open Item /
     // unknown item probe must never auto-archive the card; require an explicit inspection instead.
-    const safetyReasons = cardSafetyReasonsFor(tree)
+    const bridgeScan = cleanupBridgeScanFor(card.cardId, tree, snapshot.bots)
+    const safetyReasons = [...cardSafetyReasonsFor(tree), ...bridgeScan.safetyReasons]
     if (safetyReasons.length > 0) {
       return {
         ok: true as const,
@@ -16150,6 +16458,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       extraChats: orphanCloseoutChats(card.cardId, snapshot),
       previousCloseoutChatId: cardState(card.cardId).cleanup?.closeoutChatId,
       previousOrphanCleanupSentAt: cardState(card.cardId).cleanup?.orphanCleanupSentAt,
+      residualTargets: bridgeScan.bridgedTargets,
+      rejectedTargetIds: bridgeScan.rejectedChatIds,
       io: cleanupIo(),
     })
     invalidateGitProbes(treeWorktreePaths(tree))
@@ -16223,27 +16533,38 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         ...(cleanup.message ? { cleanupMessage: cleanup.message } : {}),
       }
     }
+    // Retry also rescans the cleanup-only descendant view (shared tree + persisted bindings/edges):
+    // descendants behind an already-closed/released downstream root, or a legacy `blocked` row with
+    // empty pending/targets, must be closed, not lost forever. Existing records keep their retry
+    // state/nextRetryAt untouched, but rejected/foreign/protected old targets are filtered first.
+    const retryTree = lastTrees.get(cardId)
+    const retryBridgeScan = cleanupBridgeScanFor(cardId, retryTree, snapshot.bots)
+    const retryRejected = new Set(retryBridgeScan.rejectedChatIds)
+    const retryRootId = normalizeSessionId(cardId)
+    if (retryRootId) retryRejected.add(retryRootId)
     const normalizedTargets: Record<string, CleanupTargetRecord> = {}
     for (const [key, record] of Object.entries(cleanup.targets ?? {})) {
       if (!record || typeof record !== 'object') continue
       const rawId = typeof record.chatId === 'string' && record.chatId.trim() ? record.chatId : key
       const id = normalizeSessionId(rawId) ?? rawId.trim().toLowerCase()
-      if (!id) continue
+      if (!id || retryRejected.has(id)) continue
       normalizedTargets[id] = { ...record, chatId: id }
     }
-    // Retry also rescans the live relation tree: descendants behind an already-closed downstream root
-    // (or a legacy `blocked` row with empty pending/targets) must be closed, not lost forever.
-    const retryTree = lastTrees.get(cardId)
-    if (retryTree) {
-      for (const [id, seed] of Object.entries(openDescendantTargets(retryTree))) {
-        if (normalizedTargets[id]) continue
-        normalizedTargets[id] = { ...seed, chatId: id }
+    for (const [id, seed] of Object.entries(retryBridgeScan.targets)) {
+      if (retryRejected.has(id)) continue
+      const existing = normalizedTargets[id]
+      if (existing) {
+        if (retryBridgeScan.bridgedTargets[id]?.requiresSettledTurn === true) {
+          existing.requiresSettledTurn = true
+        }
+        continue
       }
+      normalizedTargets[id] = { ...seed, chatId: id }
     }
     const targetIds = new Set<string>()
     for (const raw of cleanup.pendingChatIds ?? []) {
       const id = normalizeSessionId(raw) ?? raw.trim().toLowerCase()
-      if (id) targetIds.add(id)
+      if (id && !retryRejected.has(id)) targetIds.add(id)
     }
     for (const id of Object.keys(normalizedTargets)) targetIds.add(id)
     const hasAnyQuarantined = Object.values(normalizedTargets).some(
@@ -16289,6 +16610,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             extraChats: orphanCloseoutChats(cardId, snapshot),
             previousCloseoutChatId: cleanup.closeoutChatId,
             previousOrphanCleanupSentAt: cleanup.orphanCleanupSentAt,
+            residualTargets: retryBridgeScan.bridgedTargets,
+            rejectedTargetIds: retryBridgeScan.rejectedChatIds,
             io: cleanupIo(),
           })
           invalidateGitProbes(treeWorktreePaths(retryTree))
@@ -16421,6 +16744,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         : requestedMode
     const requestedTier: CloseoutTier =
       input.closeoutTier === 'A' ? 'A' : 'B'
+    const bridgeScan = cleanupBridgeScanFor(input.cardId, tree, snapshot.bots)
     const result = await executeCleanup({
       request: {
         cardId: input.cardId,
@@ -16436,6 +16760,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       extraChats: orphanCloseoutChats(input.cardId, snapshot),
       previousCloseoutChatId: cardState(input.cardId).cleanup?.closeoutChatId,
       previousOrphanCleanupSentAt: cardState(input.cardId).cleanup?.orphanCleanupSentAt,
+      residualTargets: bridgeScan.bridgedTargets,
+      rejectedTargetIds: bridgeScan.rejectedChatIds,
       io: cleanupIo(),
     })
     invalidateGitProbes(treeWorktreePaths(tree))
