@@ -6,6 +6,13 @@
 
 0.7.0 落地 **设置抽屉双 Tab 的 Agent CLI 管理器（视图 F）**。0.8.0 新增 **手机网页版看板（PWA）**：默认关闭的局域网/Tailscale 免密直连服务、固定端口自动顺延、桌面设置抽屉手机分区（地址/复制/纯地址二维码）、移动端单列 5 泳道全功能操控（待办、看对话与追问、拍板、完成收尾、巡检转交）与离线壳/PWA 资产。0.8.1 把手机网页版聊天升级为**安全 Markdown 渲染**：纯 JS 渲染器只放行 http/https/mailto 链接（`target=_blank rel=noopener noreferrer`）、XSS fail-closed，代码块/表格内部横向滚动、气泡 `min-width:0`，明暗主题 token，PWA/SW 登记 `markdown.js`。0.8.3 修复看板交付态被 0-Item 协助子会话拖累与清理指令卡死发送方关闭的问题。
 
+## 0.18.2 · 收尾自激误锁与解绑死锁修复
+
+- **收尾自激误锁**：保留 replay reservation 与清理退避，避免收尾清理反复重放触发自我加锁。
+- **解绑重复派发**：解绑 handoff 去重，收紧解绑证据并支持重试恢复，避免同一卡片重复派发收尾。
+- **`blocked` / `targets={}` 死锁与残留回收**：修复 `blocked` 与空 `targets` 下的清理死锁，并回收残留下游孙节点。
+- **兼容性与权限**：零新增权限（维持原 6 项 `capabilities`）、零新增配置。
+
 ## 0.18.1 · 决策通知建卡示例瘦身
 
 - **决策通知建卡示例瘦身**：`buildDecisionHandoffBody` 保留顶部单一紧凑 JSON 全部字段，下方建卡示例改为 `<ask>` / `<context摘要>` / 逐项 `<option.label>` 与 `[--recommended <1-based>]` / `[--multi]` 占位，不再重复抄写具体 ask / context / option 文本。
