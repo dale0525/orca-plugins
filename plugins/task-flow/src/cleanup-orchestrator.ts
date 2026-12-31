@@ -851,16 +851,24 @@ export function openDescendantTargets(
   const out: Record<string, CleanupTargetRecord> = {}
   for (const node of tree.nodes) {
     if (node.depth <= 0 || node.home || node.closed) continue
-    // A residual target may only be auto-closed once its structured last turn is settled: an open
-    // turn that has not yet appeared in the Agent snapshot must never be closed underneath it.
-    if (node.lastTurn?.state !== 'settled') continue
     const chatId = normalizeSessionId(node.chatId) ?? node.chatId
     if (!chatId || out[chatId]) continue
+    // A residual target may only be auto-closed once its structured last turn is settled. Missing
+    // or open turn facts are kept as a safe blocker instead of being silently omitted (which would
+    // let an empty target map archive the card) or closed underneath a still-open turn.
+    const settled = node.lastTurn?.state === 'settled'
     out[chatId] = {
       chatId,
       ...(node.botName ? { botName: node.botName } : {}),
       ...(node.chatTitle ? { title: node.chatTitle } : {}),
-      state: 'pending',
+      state: settled ? 'pending' : 'blocked_safety',
+      requiresSettledTurn: true,
+      ...(settled
+        ? {}
+        : {
+            lastReasonKind: 'blocked',
+            lastReasonText: '仍有运行中或等待回复的 Agent',
+          }),
     }
   }
   return out
@@ -1144,7 +1152,8 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
   const previousIssues = (input.state.closeIssues ?? []).map((issue) =>
     sanitizeIssue(issue, normalizeSessionId(issue.chatId) ?? issue.chatId),
   )
-  const legacyBlocked = input.state.state === 'blocked'
+  const legacyBlocked =
+    input.state.state === 'blocked' || input.state.archiveOnReclaim === true
 
   if (input.state.state === 'reclaimed') {
     const targets = synthesizeTargets(input.state)
@@ -1207,6 +1216,16 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
           delete record.nextRetryAt
           delete record.openItemIds
         }
+        continue
+      }
+
+      if (record.requiresSettledTurn && readiness?.lastTurn?.state !== 'settled') {
+        // Residual targets need an explicit settled lastTurn on every round; a missing/open turn
+        // stays fail-safe blocked with a stable reason and can never be closed or archived.
+        record.state = 'blocked_safety'
+        record.lastReasonKind = 'blocked'
+        record.lastReasonText = '仍有运行中或等待回复的 Agent'
+        delete record.nextRetryAt
         continue
       }
 

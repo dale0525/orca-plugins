@@ -686,6 +686,8 @@ export type StoredCardState = {
     unboundSent?: boolean
     /** When the unbind handoff went out, so the root chat is never closed in the same millisecond. */
     unboundAt?: number
+    /** Preserve archive intent across a blocked-card retry/cleaning convergence. */
+    archiveOnReclaim?: boolean
     /** True when the last blocked state came from the safety redline (not closeout/dirty-worktree blocking). */
     blockedBySafety?: boolean
     /** Set once the orchestrator root chat was closed (or already closed) after reclaim. */
@@ -2266,6 +2268,8 @@ export type CleanupTargetRecord = {
   cleanupSentAt?: number
   /** Epoch ms the target was quarantined (stopped auto-retrying). */
   quarantinedAt?: number
+  /** Discovered residual descendants require an explicit settled lastTurn before close/archive. */
+  requiresSettledTurn?: boolean
 }
 
 /* --- Quarantined cleanup target reason kind -------------------------------------------- */
