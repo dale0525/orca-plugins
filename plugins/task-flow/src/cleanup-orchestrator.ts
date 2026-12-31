@@ -6,7 +6,9 @@
 import {
   CLEANUP_MARKER,
   CLEANUP_PROGRESS_ITEMS_LIMIT,
+  CLEANUP_PROTOCOL_MARKER,
   CLOSED_ITEM_STATUSES,
+  PLUGIN_NO_REPLY_RULE,
   normalizeOrphanCleanupSentAt,
   isConfirmedNonGit,
   type BindingRow,
@@ -345,8 +347,10 @@ export function planStandardCleanup(tree: SessionRelationTree): CleanupPlan {
 }
 
 export function buildCleanupHandoffBody(session: DownstreamSession): string {
+  // The body carries CLEANUP_PROTOCOL_MARKER so the prompt hook does not inject a second copy of
+  // the same cleanup steps; these are the one canonical cleanup instructions.
   return [
-    `${CLEANUP_MARKER} 关闭会话`,
+    `${CLEANUP_MARKER} ${CLEANUP_PROTOCOL_MARKER} 关闭会话`,
     `编排会话正在回收本任务树，请关闭本会话：${session.title}`,
     '',
     '请按顺序执行：',
@@ -354,7 +358,7 @@ export function buildCleanupHandoffBody(session: DownstreamSession): string {
     '2. 不再启动任何新 Worker，不再新建 Item。',
     '3. 如需保留结论，直接在本会话输出最终结论。',
     '4. 请勿自行再向其它会话外发清理 handoff：清理由 task-flow 看板统一发起，不要求、也不鼓励 Bot 转发无回执的清理消息。',
-    '5. 立即结束本轮回复，不要继续调用工具，以便 Orca 原生回收本会话。',
+    `5. 立即结束本轮回复，不要继续调用工具，以便 Orca 原生回收本会话。${PLUGIN_NO_REPLY_RULE}`,
   ].join('\n')
 }
 
@@ -362,14 +366,14 @@ export function buildCleanupHandoffBody(session: DownstreamSession): string {
 export function buildMinimalCleanupBody(session: DownstreamSession, itemIds: string[]): string {
   const ids = [...new Set(itemIds.map((id) => String(id ?? '').trim()).filter((id) => id.length > 0))]
   return [
-    `${CLEANUP_MARKER} 关闭残留 Item`,
+    `${CLEANUP_MARKER} ${CLEANUP_PROTOCOL_MARKER} 关闭残留 Item`,
     `本会话${session.title ? `「${session.title}」` : ''}仍有 ${ids.length} 个未关闭 Item：`,
     ...ids.map((id) => `- ${id}`),
     '',
     '请只做下面这件事：',
     '1. 逐个关闭上面列出的 Item（`orca bot item done <id>`，或 `orca bot item cancel <id>` 并给出原因）。',
     '2. 不要新建 Item、不要启动 Worker，也不要转发清理消息。',
-    '3. 完成后立即结束本轮回复，不要继续调用工具。',
+    `3. 完成后立即结束本轮回复，不要继续调用工具。${PLUGIN_NO_REPLY_RULE}`,
   ].join('\n')
 }
 

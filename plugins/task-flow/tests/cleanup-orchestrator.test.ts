@@ -24,6 +24,7 @@ import {
   type CleanupIo,
 } from '../src/cleanup-orchestrator.ts'
 import {
+  CLEANUP_PROTOCOL_MARKER,
   MAX_ORPHAN_CLEANUP_MARKERS,
   normalizeOrphanCleanupSentAt,
   type GitProbe,
@@ -276,9 +277,14 @@ test('the cleanup handoff carries the marker and the close-out instructions', ()
     primaryItem: { number: 12, status: 'in_progress' },
   })
   assert.ok(body.includes('[task-flow:cleanup]'))
+  assert.ok(
+    body.includes(CLEANUP_PROTOCOL_MARKER),
+    'the body carries the cleanup protocol marker so the hook does not duplicate it',
+  )
   assert.match(body, /orca bot item done/)
   assert.match(body, /结束本轮/)
-  assert.doesNotMatch(body, /orca orchestration reply/, 'the central send layer owns the no-reply hint')
+  assert.match(body, /请勿对本来信调用 orca orchestration reply/, 'the body carries the canonical no-reply rule')
+  assert.match(body, /terminal_not_found/)
   assert.match(body, /清理由 task-flow 看板统一发起/)
   assert.doesNotMatch(body, /orca orchestration reply --id/)
 })

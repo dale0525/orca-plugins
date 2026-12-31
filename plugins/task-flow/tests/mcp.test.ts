@@ -403,6 +403,15 @@ test('dispatch/answer_decision tool descriptions point downstream at a targeted 
   }
 })
 
+test('report description states the downstream chatId must match/bind the sessionId', async () => {
+  const handle = createMcpMessageHandler({ tools: fakeTools() })
+  const list = (await handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' })) as {
+    result: { tools: { name: string; description: string }[] }
+  }
+  const description = list.result.tools.find((tool) => tool.name === 'taskflow_report')?.description ?? ''
+  assert.match(description, /当前下游 chatId 须命中\/绑定该 sessionId/)
+})
+
 test('JSON-RPC handler answers initialize/tools/list and rejects invalid tool input', async () => {
   const tools = fakeTools()
   const handle = createMcpMessageHandler({ tools })
