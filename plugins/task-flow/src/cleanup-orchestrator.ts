@@ -840,8 +840,48 @@ export function closeCandidatesFor(input: {
   return out
 }
 
+/**
+ * Open downstream nodes in the current relation tree that are not yet recorded in a cleanup target map.
+ * Used by both the cleanup poll and the one-click retry so descendants left behind by a closed
+ * downstream root (or a legacy `blocked` card with empty targets) are still closed and converged.
+ */
+export function openDescendantTargets(
+  tree: SessionRelationTree,
+): Record<string, CleanupTargetRecord> {
+  const out: Record<string, CleanupTargetRecord> = {}
+  for (const node of tree.nodes) {
+    if (node.depth <= 0 || node.home || node.closed) continue
+    const chatId = normalizeSessionId(node.chatId) ?? node.chatId
+    if (!chatId || out[chatId]) continue
+    // A residual target may only be auto-closed once its structured last turn is settled. Missing
+    // or open turn facts are kept as a safe blocker instead of being silently omitted (which would
+    // let an empty target map archive the card) or closed underneath a still-open turn.
+    const settled = node.lastTurn?.state === 'settled'
+    out[chatId] = {
+      chatId,
+      ...(node.botName ? { botName: node.botName } : {}),
+      ...(node.chatTitle ? { title: node.chatTitle } : {}),
+      state: settled ? 'pending' : 'blocked_safety',
+      requiresSettledTurn: true,
+      ...(settled
+        ? {}
+        : {
+            lastReasonKind: 'blocked',
+            lastReasonText: '仍有运行中或等待回复的 Agent',
+          }),
+    }
+  }
+  return out
+}
+
 export type AdvanceInput = {
   state: NonNullable<StoredCardState['cleanup']>
+  /**
+   * Open downstream nodes discovered from the relation tree after the cleanup targets were first
+   * persisted (e.g. grandchildren behind an already-closed downstream root). Merged without
+   * overwriting existing target records.
+   */
+  extraTargets?: Record<string, CleanupTargetRecord>
   /**
    * Closed flag per chat id, exactly as the snapshot reports it: `true` only when the chat is explicitly
    * closed (`chat.closed === true`). A pending chat absent from this map is treated as still open, so a
@@ -903,6 +943,8 @@ export type AdvanceResult = {
   sendCleanup: { chatId: string; itemIds: string[] }[]
   /** True only on a real state transition / actual retry — keeps 15s persistence quiet. */
   changed: boolean
+  /** True when `blocked` was produced by the per-target safety red line (not closeout/Git blocking). */
+  blockedBySafety?: boolean
   archived?: boolean
   archivedAt?: number
   isolatedItems: IsolatedWindowDecision[]
@@ -966,6 +1008,7 @@ function readinessFromFacts(facts: ChatCleanupFacts | undefined): ChatCloseReadi
     ...(facts.openItemsCount !== null && facts.openItemsCount > 0 ? {} : { openItemIds: [] }),
     activeWorkerCount: facts.activeWorkerCount,
     runningOrWaitingAgent: facts.hasWorkingAgent,
+    ...(facts.lastTurn ? { lastTurn: facts.lastTurn } : {}),
     pendingNeedsYouItemIds: [],
     unreadCount: 0,
     unreadUnknown: false,
@@ -1109,7 +1152,8 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
   const previousIssues = (input.state.closeIssues ?? []).map((issue) =>
     sanitizeIssue(issue, normalizeSessionId(issue.chatId) ?? issue.chatId),
   )
-  const legacyBlocked = input.state.state === 'blocked'
+  const legacyBlocked =
+    input.state.state === 'blocked' || input.state.archiveOnReclaim === true
 
   if (input.state.state === 'reclaimed') {
     const targets = synthesizeTargets(input.state)
@@ -1127,28 +1171,16 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
     }
   }
 
-  if (
-    input.state.state === 'blocked' &&
-    pendingChatIds.length === 0 &&
-    !input.state.targets &&
-    previousIssues.length === 0
-  ) {
-    return {
-      state: 'blocked',
-      actions: ['none'],
-      message: input.state.message ?? '',
-      pendingChatIds,
-      issues: previousIssues,
-      targets: {},
-      closeChatIds: [],
-      sendCleanup: [],
-      changed: false,
-      isolatedItems: [],
-    }
-  }
-
   if (input.state.state === 'cleaning' || input.state.state === 'blocked') {
     const originalTargets = synthesizeTargets(input.state)
+    for (const [chatId, seed] of Object.entries(input.extraTargets ?? {})) {
+      if (originalTargets[chatId]) continue
+      originalTargets[chatId] = {
+        ...seed,
+        chatId,
+        ...(seed.openItemIds ? { openItemIds: [...seed.openItemIds] } : {}),
+      }
+    }
     const targets: Record<string, CleanupTargetRecord> = {}
     for (const [chatId, record] of Object.entries(originalTargets)) {
       targets[chatId] = {
@@ -1187,6 +1219,26 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
         continue
       }
 
+      if (
+        record.state === 'retrying' &&
+        record.nextRetryAt !== undefined &&
+        input.now < record.nextRetryAt
+      ) {
+        // Runtime intentionally skips readiness probes for targets still inside their backoff
+        // window; never mistake that skipped probe for a missing lastTurn or clear nextRetryAt.
+        continue
+      }
+
+      if (record.requiresSettledTurn && readiness?.lastTurn?.state !== 'settled') {
+        // Residual targets need an explicit settled lastTurn on every round; a missing/open turn
+        // stays fail-safe blocked with a stable reason and can never be closed or archived.
+        record.state = 'blocked_safety'
+        record.lastReasonKind = 'blocked'
+        record.lastReasonText = '仍有运行中或等待回复的 Agent'
+        delete record.nextRetryAt
+        continue
+      }
+
       if (!closeSupported) {
         // Older Orca without `bot chats close`: degrade to Condition A/B, never invent a quarantine.
         const facts = input.chatFacts?.[chatId]
@@ -1198,6 +1250,7 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
             readiness!.openItemsCount === 0 &&
             readiness!.activeWorkerCount === 0 &&
             !readiness!.runningOrWaitingAgent &&
+            readiness!.lastTurn?.state !== 'open' &&
             readiness!.pendingNeedsYouItemIds.length === 0 &&
             !readiness!.unreadUnknown &&
             readiness!.unreadCount === 0 &&
@@ -1209,14 +1262,6 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
         } else if (record.state === 'closed' && !facts) {
           record.state = 'pending'
         }
-        continue
-      }
-
-      if (
-        record.state === 'retrying' &&
-        record.nextRetryAt !== undefined &&
-        input.now < record.nextRetryAt
-      ) {
         continue
       }
 
@@ -1431,6 +1476,7 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
       return {
         state: 'blocked',
         actions: ['blocked'],
+        blockedBySafety: true,
         message,
         pendingChatIds: finalPending,
         issues: blockingIssues,

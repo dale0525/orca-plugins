@@ -4,6 +4,7 @@ import {
   CLOSED_ITEM_STATUSES,
   normalizeChatHandle,
   type ChatCloseReadiness,
+  type RawChat,
   type RawInboxMessage,
   type RawItem,
 } from './protocol.ts'
@@ -91,6 +92,7 @@ export function buildReadiness(input: {
   itemsUnknown: boolean
   activeWorkerCount: number
   agentStates: string[]
+  lastTurn?: RawChat['lastTurn']
   unreadCount: number | null
   unreadUnknown: boolean
 }): ChatCloseReadiness {
@@ -109,6 +111,7 @@ export function buildReadiness(input: {
     openItemIds: summary.openItemIds,
     activeWorkerCount: input.activeWorkerCount,
     runningOrWaitingAgent: agentStates.some(agentIsRunningOrWaiting),
+    ...(input.lastTurn ? { lastTurn: input.lastTurn } : {}),
     pendingNeedsYouItemIds: summary.pendingNeedsYouItemIds,
     unreadCount: unreadUnknown ? null : input.unreadCount,
     unreadUnknown,

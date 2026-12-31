@@ -172,6 +172,8 @@ export type SessionNode = {
   /** Distance from the orchestrator chat: 0 is the root. */
   depth: number
   lastActivityAt: number | null
+  /** Structured last-turn state of this chat, when Orca reports it. */
+  lastTurn?: RawChat['lastTurn']
   items: ItemNode[]
   /** Item 列表是否读取成功；读取失败时下游交付态判定须 fail-safe，绝不误判已交付。 */
   itemsKnown?: boolean
@@ -636,9 +638,34 @@ export type StoredDecision = {
   dismissNotified?: boolean
 }
 
+/** One persisted unbind reservation/receipt record, keyed by operation key. */
+export type UnbindHandoffRecord = {
+  /** Stable card/session/scope operation key (`cardId` + session + whole/target scope). */
+  operationKey: string
+  /** Deterministic host request id persisted BEFORE the send so retries/crash recovery stay idempotent. */
+  requestId: string
+  /** Stable reservation cycle id, so an old unresolved pending row can never override a new cycle. */
+  cycleId?: string
+  /** `sending` is persisted before the host call; `sent` only after the host confirms delivery. */
+  state: 'sending' | 'sent' | 'skipped'
+  updatedAt: number
+  /** Local send timestamp persisted with the receipt evidence for the self-triggered turn exemption. */
+  sentAt?: number
+  /** Host receipt message id persisted with the receipt evidence. */
+  messageId?: string
+}
+
 /** The persisted cleanup/archive state of one card. */
 export type StoredCardState = {
   archivedAt?: number
+  /**
+   * Card/session scoped operation marker for the finish-line `[task-flow:unbind]` handoff. It lives
+   * outside `cleanup` so rebuilding the cleanup transition cannot forget a handoff that was already
+   * reserved or delivered; dragging a card out of「已完成」clears it for a fresh binding cycle.
+   */
+  unbindHandoff?: UnbindHandoffRecord
+  /** Per-operation unbind reservations/receipts; `unbindHandoff` mirrors the latest for compatibility. */
+  unbindHandoffs?: Record<string, UnbindHandoffRecord>
   cleanup?: {
     state: CleanupState
     mode: CleanupActionMode
@@ -659,6 +686,10 @@ export type StoredCardState = {
     unboundSent?: boolean
     /** When the unbind handoff went out, so the root chat is never closed in the same millisecond. */
     unboundAt?: number
+    /** Preserve archive intent across a blocked-card retry/cleaning convergence. */
+    archiveOnReclaim?: boolean
+    /** True when the last blocked state came from the safety redline (not closeout/dirty-worktree blocking). */
+    blockedBySafety?: boolean
     /** Set once the orchestrator root chat was closed (or already closed) after reclaim. */
     orchestratorRootClosed?: boolean
     /** Why Orca refused to close a downstream chat, carried for the board's hint and retry button. */
@@ -2013,7 +2044,7 @@ export const OWNER_ANSWER_MARKER = '[task-flow:owner-answer]'
 /** The idempotency marker of the protocol block appended to owner-answer messages. */
 export const OWNER_ANSWER_PROTOCOL_MARKER = '[task-flow:owner-answer-protocol:v1]'
 /** The plugin release version used for static asset version substitution. */
-export const TASK_FLOW_VERSION = '0.18.1'
+export const TASK_FLOW_VERSION = '0.18.2'
 
 export const PROTOCOL_MARKER = '[task-flow-protocol:v1]'
 export const CLEANUP_MARKER = '[task-flow:cleanup]'
@@ -2237,6 +2268,8 @@ export type CleanupTargetRecord = {
   cleanupSentAt?: number
   /** Epoch ms the target was quarantined (stopped auto-retrying). */
   quarantinedAt?: number
+  /** Discovered residual descendants require an explicit settled lastTurn before close/archive. */
+  requiresSettledTurn?: boolean
 }
 
 /* --- Quarantined cleanup target reason kind -------------------------------------------- */
@@ -2262,6 +2295,8 @@ export type ChatCloseReadiness = {
   activeWorkerCount: number
   /** True when the chat has a running/waiting agent (from worktrees[].agents or agent list). */
   runningOrWaitingAgent: boolean
+  /** Structured last-turn state; an open turn blocks even before the Agent snapshot catches up. */
+  lastTurn?: RawChat['lastTurn']
   /** Open items in `needs-you` status: safety red line, never auto-closed. */
   pendingNeedsYouItemIds: string[]
   /** Inbound (`to_handle` only) unread count; `null` when the probe failed. */
