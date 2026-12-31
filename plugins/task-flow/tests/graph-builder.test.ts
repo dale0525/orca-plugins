@@ -22,6 +22,7 @@ import {
 } from '../src/graph-builder.ts'
 import type { BindingRow, GitProbe, ItemNode, SessionNode, StoredBinding, WorkerNode } from '../src/protocol.ts'
 import { applyReportToBinding } from '../src/protocol.ts'
+import { collectWatchdogInput } from '../src/watchdog.ts'
 
 const NOW = 1_700_000_000_000
 
@@ -2718,6 +2719,83 @@ test('a released binding is ignored by drift, relation edges and active-bound st
     rootTree.nodes.some((node) => node.chatId === 'chat-pm'),
     false,
     'a released binding does not keep a relation edge to the downstream chat',
+  )
+})
+
+/** A bindings-only released root->mid plus persisted mid->grandchild edges, with `mid` closed. */
+function releasedBridgeInput(patch: Partial<GraphInput> = {}): GraphInput {
+  return chainInput({
+    workers: [],
+    workerDetails: {},
+    itemsByBot: { 'bot-orch': [], 'bot-pm': [], 'bot-exp': [] },
+    worktrees: [],
+    chatsByBot: {
+      'bot-orch': [{ id: 'chat-root', title: '根任务', lastActivityAt: NOW - 1000, home: false, closed: false }],
+      'bot-pm': [{ id: 'chat-pm', title: '中间任务', lastActivityAt: NOW - 2000, home: false, closed: true }],
+      'bot-exp': [
+        { id: 'chat-gc1', title: '孙一', lastActivityAt: NOW - 3000, home: false, closed: false },
+        { id: 'chat-ggc1', title: '曾孙一', lastActivityAt: NOW - 4000, home: false, closed: false },
+        { id: 'chat-gc2', title: '孙二', lastActivityAt: NOW - 5000, home: false, closed: false },
+      ],
+    },
+    bindings: [
+      {
+        sessionId: 'chat-root',
+        targetChatId: 'chat-pm',
+        targetBot: 'PM',
+        status: 'released',
+        updatedAt: new Date(NOW).toISOString(),
+      },
+    ],
+    discoveredEdges: [
+      { parent: 'chat-pm', child: 'chat-gc1', updatedAt: NOW - 100, source: 'inbox' },
+      { parent: 'chat-gc1', child: 'chat-ggc1', updatedAt: NOW - 90, source: 'inbox' },
+      { parent: 'chat-pm', child: 'chat-gc2', updatedAt: NOW - 80, source: 'inbox' },
+    ],
+    ...patch,
+  })
+}
+
+test('released binding bridge evidence never pollutes shared graph participants, sessions or watchdog', () => {
+  const input = releasedBridgeInput()
+  const graph = buildGraph(input)
+  const tree = graph.trees.find((candidate) => candidate.root.chatId === 'chat-root')
+  assert.ok(tree)
+  assert.deepEqual(
+    tree.nodes.map((node) => node.chatId),
+    ['chat-root'],
+    'the shared graph keeps original semantics: released binding + persisted edges are not tree edges',
+  )
+  const bridgedIds = new Set(['chat-pm', 'chat-gc1', 'chat-ggc1', 'chat-gc2'])
+  assert.equal(
+    graph.cards.flatMap((card) => card.participants).some((participant) => bridgedIds.has(participant.chatId)),
+    false,
+    'participants never include a released-binding bridge subtree',
+  )
+  assert.equal(
+    graph.sessions.some((session) => bridgedIds.has(session.chatId)),
+    false,
+    'sessions never include a released-binding bridge subtree',
+  )
+  const watchdogInput = collectWatchdogInput({
+    orchestratorBot: input.orchestratorBot,
+    bots: input.bots,
+    chatsByBot: input.chatsByBot,
+    worktrees: input.worktrees,
+    workers: input.workers,
+    workerDetails: input.workerDetails,
+    agents: input.agents,
+    inbox: input.inbox,
+    bindings: input.bindings,
+    gitProbes: input.gitProbes,
+    trees: graph.trees,
+    cards: graph.cards,
+    itemsByBot: input.itemsByBot,
+  })
+  assert.deepEqual(
+    watchdogInput.sessions.map((session) => session.chatId),
+    ['chat-root'],
+    'watchdog/orphanReaper never sees bridge-only descendants in its session input',
   )
 })
 

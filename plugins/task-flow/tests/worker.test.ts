@@ -3701,6 +3701,91 @@ async function seedBlockedSafetyUnbindHost(
   }
 }
 
+/** Removes synthetic dispatch item links so the relation tree can only reach grandchildren via the released binding bridge. */
+function detachBridgeItemLinks(target: FakeState): void {
+  for (const item of target.itemsByBot['bot-orch'] ?? []) delete item.links
+  for (const item of target.itemsByBot['bot-pm'] ?? []) delete item.links
+}
+
+/** Blocked safety card whose root->mid binding is released-only and mid->grandchild edges persist. */
+async function seedReleasedBridgeHost(options: {
+  withMarker?: boolean
+  bindings?: unknown[]
+  edges?: unknown[]
+  cleanup?: Record<string, unknown>
+} = {}): Promise<{
+  host: MockHost
+  started: number
+  sentAt: number
+  requestId: string
+  messageId: string
+}> {
+  const key = await storageKeyOf()
+  const started = Date.now() - 60_000
+  const sentAt = started + 1000
+  const requestId = 'req-unbind-bridge'
+  const messageId = 'msg-unbind-bridge'
+  const withMarker = options.withMarker !== false
+  return {
+    host: mockHost({
+      settings: { orchestratorBot: 'Orch' },
+      storage: {
+        [key]: {
+          cards: {
+            'chat-root': {
+              cleanup: options.cleanup ?? {
+                state: 'blocked',
+                mode: 'auto_clean',
+                startedAt: started,
+                updatedAt: started,
+                pendingChatIds: [],
+                targets: {},
+                blockedBySafety: true,
+                unboundSent: true,
+                unboundAt: sentAt,
+                message: '仍有运行中或等待回复的 Agent',
+              },
+              ...(withMarker
+                ? {
+                    unbindHandoff: {
+                      operationKey: 'chat-root::chat-root::all',
+                      requestId,
+                      cycleId: requestId,
+                      state: 'sent',
+                      updatedAt: sentAt,
+                      sentAt,
+                      messageId,
+                    },
+                  }
+                : {}),
+            },
+          },
+          bindings: options.bindings ?? [
+            {
+              sessionId: 'chat-root',
+              targetChatId: 'chat-pm',
+              targetBot: 'PM',
+              status: 'released',
+              updatedAt: started,
+            },
+          ],
+          discoveredEdges: options.edges ?? [
+            { parent: 'chat-pm', child: 'chat-gc1', updatedAt: started + 1, source: 'inbox' },
+            { parent: 'chat-pm', child: 'chat-gc2', updatedAt: started + 2, source: 'inbox' },
+          ],
+          watchdog: {},
+          todos: [],
+          onboardingOpened: true,
+        },
+      },
+    }),
+    started,
+    sentAt,
+    requestId,
+    messageId,
+  }
+}
+
 function waitingRootState(): FakeState {
   const target = state()
   target.chatsByBot['bot-orch'] = [
@@ -4088,6 +4173,678 @@ test('a residual target already in the cleanup table refuses close when lastTurn
     persisted = persistedState(worker) as typeof persisted
     assert.equal(persisted.cards?.['chat-root']?.cleanup?.state, 'reclaimed')
     assert.ok(typeof persisted.cards?.['chat-root']?.archivedAt === 'number')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a bindings-only released root bridges persisted edges and closes residual grandchildren and great-grandchildren', async () => {
+  const seeded = await seedReleasedBridgeHost({
+    edges: [
+      { parent: 'chat-pm', child: 'chat-gc1', updatedAt: Date.now() - 50_000, source: 'inbox' },
+      { parent: 'chat-pm', child: 'chat-gc2', updatedAt: Date.now() - 49_000, source: 'inbox' },
+      { parent: 'chat-gc1', child: 'chat-ggc1', updatedAt: Date.now() - 48_000, source: 'inbox' },
+    ],
+  })
+  const target = state()
+  openGrandchildrenUnderClosedDownstream(target)
+  target.chatsByBot['bot-exp']!.push({
+    id: 'chat-ggc1',
+    title: '曾孙任务',
+    lastActivityAt: NOW - 5000,
+    lastTurn: { state: 'settled', outcome: 'success', at: NOW - 5000 },
+    home: false,
+    closed: false,
+  })
+  target.itemsByBot['bot-exp']!.push({
+    uid: 'item-ggc1',
+    title: '曾孙 Item',
+    status: 'done',
+    chat: { id: 'chat-ggc1' },
+    links: [{ kind: 'dispatch', ref: 'ctx_ggc1' }],
+  })
+  target.workers.push({
+    dispatchId: 'ctx_ggc1',
+    state: 'succeeded',
+    liveness: 'exited',
+    agent: 'pi',
+    workspace: 'wt-ggc1::/repo/.worktrees/ggc1',
+    startedAt: NOW - 30_000,
+    terminal: 'term-ggc1',
+    terminalState: 'active',
+  })
+  target.workerDetails.ctx_ggc1 = {
+    worker: { effects: [{ kind: 'terminal', sessionId: 'chat-ggc1' }] },
+    dispatch: { status: 'succeeded' },
+  }
+  detachBridgeItemLinks(target)
+  const { worker, runtime } = await mount(target, { host: seeded.host })
+  try {
+    await settle(worker)
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      await runtime()?.refresh()
+      const snapshot = await worker.request('taskflow.getSnapshot', {})
+      const card = snapshot.cards.find((candidate) => candidate.cardId === 'chat-root')
+      if (card?.lane === 'done') break
+    }
+    const expClose = target.closeChatsCalls.find((call) => call.botId === 'bot-exp')
+    assert.ok(expClose, 'the bridged grandchildren are closed through their owning Bot')
+    assert.deepEqual(
+      [...expClose.chatIds].sort(),
+      ['chat-gc1', 'chat-gc2', 'chat-ggc1'],
+      'the closed mid root does not stop traversal to grandchildren and great-grandchildren',
+    )
+    assert.deepEqual(
+      target.closeChatsCalls.filter((call) => call.botId === 'bot-orch').map((call) => call.chatIds),
+      [['chat-root']],
+      'the root closes only after the bridged residual descendants are settled',
+    )
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    const card = snapshot.cards.find((candidate) => candidate.cardId === 'chat-root')
+    assert.equal(card?.lane, 'done')
+    assert.equal(card?.archived, true)
+    const persisted = persistedState(worker) as {
+      cards?: Record<string, { archivedAt?: number; cleanup?: { state?: string } }>
+    }
+    assert.equal(persisted.cards?.['chat-root']?.cleanup?.state, 'reclaimed')
+    assert.ok(typeof persisted.cards?.['chat-root']?.archivedAt === 'number')
+    assert.equal(
+      target.handoffs.filter((handoff) => (handoff.subject ?? '').includes('[task-flow:unbind]')).length,
+      0,
+      'the bridged subtree never triggers a duplicate unbind handoff',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('bridged grandchildren still obey every safety gate and are never closed while blocked', async () => {
+  const gcIds = ['chat-gc1', 'chat-gc2', 'chat-gc3', 'chat-gc4', 'chat-gc5', 'chat-gc6']
+  const seeded = await seedReleasedBridgeHost({
+    edges: gcIds.map((child, index) => ({
+      parent: 'chat-pm',
+      child,
+      updatedAt: Date.now() - 50_000 + index,
+      source: 'inbox',
+    })),
+  })
+  const target = state()
+  openGrandchildrenUnderClosedDownstream(target)
+  target.chatsByBot['bot-exp'] = gcIds.map((id, index) => ({
+    id,
+    title: `孙任务 ${index + 1}`,
+    lastActivityAt: NOW - 3000 - index * 100,
+    ...(id === 'chat-gc6' ? {} : { lastTurn: { state: 'settled' as const, outcome: 'success' as const, at: NOW - 3000 } }),
+    home: false,
+    closed: false,
+  }))
+  target.itemsByBot['bot-exp'] = gcIds.map((id, index) => ({
+    uid: `item-${id}`,
+    title: `孙 Item ${index + 1}`,
+    status: id === 'chat-gc1' ? 'in_progress' : id === 'chat-gc2' ? 'needs_you' : 'done',
+    chat: { id },
+    ...(id === 'chat-gc3' ? { links: [{ kind: 'dispatch', ref: 'ctx_gc3' }] } : {}),
+  }))
+  target.workers.push({
+    dispatchId: 'ctx_gc3',
+    state: 'working',
+    liveness: 'live',
+    agent: 'pi',
+    workspace: 'wt-gc3::/repo/.worktrees/gc3',
+    startedAt: NOW - 10_000,
+    terminal: 'term-gc3',
+  })
+  target.workerDetails.ctx_gc3 = {
+    worker: { effects: [{ kind: 'terminal', sessionId: 'chat-gc3' }] },
+  }
+  target.agents.push({ orcaSessionId: 'chat-gc4', state: 'waiting', kind: 'pi' })
+  target.inbox.push({
+    id: 'msg-gc5-unread',
+    from_handle: 'orca_session_id:chat-root',
+    to_handle: 'orca_session_id:chat-gc5',
+    type: 'reply',
+    subject: '未读回复',
+    body: '未读',
+    created_at: new Date(NOW - 1000).toISOString(),
+    read: 0,
+  })
+  detachBridgeItemLinks(target)
+  const { worker, runtime } = await mount(target, { host: seeded.host })
+  try {
+    await settle(worker)
+    await runtime()?.refresh()
+    const closedIds = target.closeChatsCalls.flatMap((call) => call.chatIds)
+    for (const id of gcIds) {
+      assert.equal(closedIds.includes(id), false, `${id} must not be closed while its safety gate is red`)
+    }
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    const card = snapshot.cards.find((candidate) => candidate.cardId === 'chat-root')
+    assert.notEqual(card?.archived, true)
+    const persisted = persistedState(worker) as {
+      cards?: Record<string, {
+        archivedAt?: number
+        cleanup?: { state?: string; targets?: Record<string, { state?: string; requiresSettledTurn?: boolean }> }
+      }>
+    }
+    assert.equal(persisted.cards?.['chat-root']?.cleanup?.state, 'blocked')
+    assert.notEqual(persisted.cards?.['chat-root']?.cleanup?.state, 'reclaimed')
+    assert.equal(persisted.cards?.['chat-root']?.archivedAt, undefined)
+    const targets = persisted.cards?.['chat-root']?.cleanup?.targets ?? {}
+    for (const id of gcIds) {
+      assert.ok(targets[id], `${id} is reached by the bridge and recorded as a residual target`)
+      assert.notEqual(targets[id]?.state, 'closed', `${id} stays open while its gate is red`)
+    }
+    assert.equal(targets['chat-gc6']?.state, 'blocked_safety')
+    assert.equal(targets['chat-gc6']?.requiresSettledTurn, true)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('another session released binding never pulls its edges subtree into this card cleanup', async () => {
+  const seeded = await seedReleasedBridgeHost({
+    bindings: [
+      {
+        sessionId: 'chat-other-root',
+        targetChatId: 'chat-pm',
+        targetBot: 'PM',
+        status: 'released',
+        updatedAt: Date.now() - 50_000,
+      },
+    ],
+  })
+  const target = state()
+  openGrandchildrenUnderClosedDownstream(target)
+  target.chatsByBot['bot-orch']!.push({
+    id: 'chat-other-root',
+    title: '其他任务',
+    lastActivityAt: NOW - 2000,
+    home: false,
+    closed: false,
+  })
+  detachBridgeItemLinks(target)
+  const { worker, runtime } = await mount(target, { host: seeded.host })
+  try {
+    await settle(worker)
+    await runtime()?.refresh()
+    const closedIds = target.closeChatsCalls.flatMap((call) => call.chatIds)
+    for (const id of ['chat-pm', 'chat-gc1', 'chat-gc2']) {
+      assert.equal(closedIds.includes(id), false, `${id} belongs to another session and must not be closed`)
+    }
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    assert.equal(snapshot.tree?.root.chatId, 'chat-root')
+    assert.deepEqual(snapshot.tree?.nodes.map((node) => node.chatId), ['chat-root'])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a bridged released subtree still preserves the unbind-turn exemption and blocked recovery', async () => {
+  const seeded = await seedReleasedBridgeHost({
+    edges: [{ parent: 'chat-pm', child: 'chat-gc1', updatedAt: Date.now() - 50_000, source: 'inbox' }],
+  })
+  const target = waitingRootState()
+  target.bots.push({ id: 'bot-exp', name: 'Expert', agent: 'pi' })
+  target.chatsByBot['bot-exp'] = [
+    {
+      id: 'chat-gc1',
+      title: '孙任务',
+      lastActivityAt: NOW - 3000,
+      lastTurn: { state: 'settled', outcome: 'success', at: NOW - 3000 },
+      home: false,
+      closed: false,
+    },
+  ]
+  target.itemsByBot['bot-exp'] = [
+    { uid: 'item-gc1', title: '孙 Item', status: 'done', chat: { id: 'chat-gc1' } },
+  ]
+  target.workers.push({
+    dispatchId: 'ctx_gc1',
+    state: 'succeeded',
+    liveness: 'exited',
+    agent: 'pi',
+    workspace: 'wt-gc1::/repo/.worktrees/gc1',
+    startedAt: NOW - 50_000,
+    terminal: 'term-gc1',
+    terminalState: 'active',
+  })
+  target.workerDetails.ctx_gc1 = {
+    worker: { effects: [{ kind: 'terminal', sessionId: 'chat-gc1' }] },
+    dispatch: { status: 'succeeded' },
+  }
+  target.inbox = [
+    unbindInboxReceipt({
+      requestId: seeded.requestId,
+      messageId: seeded.messageId,
+      sentAt: seeded.sentAt,
+    }) as never,
+  ]
+  detachBridgeItemLinks(target)
+  const { worker, runtime } = await mount(target, { host: seeded.host })
+  try {
+    await settle(worker)
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      await runtime()?.refresh()
+      if (target.closeChatsCalls.some((call) => call.botId === 'bot-exp')) break
+    }
+    assert.ok(
+      target.closeChatsCalls.some(
+        (call) => call.botId === 'bot-exp' && call.chatIds.includes('chat-gc1'),
+      ),
+      'the bridged residual grandchild is closed while the root unbind turn stays exempt',
+    )
+    const snapshot = await worker.request('taskflow.getSnapshot', {})
+    const card = snapshot.cards.find((candidate) => candidate.cardId === 'chat-root')
+    assert.notEqual(card?.lane, 'blocked', 'the unbind-triggered root turn is still exempt from the redline')
+    assert.doesNotMatch(card?.subStatus ?? '', /清理异常|运行中|等待/)
+    assert.equal(
+      target.handoffs.filter((handoff) => (handoff.subject ?? '').includes('[task-flow:unbind]')).length,
+      0,
+      'the persisted sent marker suppresses a duplicate unbind after bridging',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('real bindings/edges shard recovery finds grandchildren when mid is missing and blocks archiving', async () => {
+  const started = Date.now() - 60_000
+  const host = mockHost({
+    settings: { orchestratorBot: 'Orch' },
+    storage: {
+      [STORAGE_SHARD_KEYS.meta]: { schemaVersion: 2, onboardingOpened: true },
+      [STORAGE_SHARD_KEYS.cards]: {
+        cards: {
+          'chat-root': {
+            cleanup: {
+              state: 'blocked',
+              mode: 'auto_clean',
+              startedAt: started,
+              updatedAt: started,
+              pendingChatIds: [],
+              targets: {},
+              blockedBySafety: true,
+              unboundSent: true,
+              unboundAt: started + 1000,
+              message: '仍有运行中或等待回复的 Agent',
+            },
+          },
+        },
+        todos: [],
+      },
+      [STORAGE_SHARD_KEYS.bindings]: [
+        {
+          sessionId: 'chat-root',
+          targetChatId: 'chat-pm',
+          targetBot: 'PM',
+          status: 'released',
+          updatedAt: started,
+        },
+      ],
+      [STORAGE_SHARD_KEYS.edges]: [
+        { parent: 'chat-pm', child: 'chat-gc1', updatedAt: started + 1, source: 'inbox' },
+        { parent: 'chat-gc1', child: 'chat-ggc1', updatedAt: started + 2, source: 'inbox' },
+        { parent: 'chat-pm', child: 'chat-gc2', updatedAt: started + 3, source: 'inbox' },
+      ],
+      [STORAGE_SHARD_KEYS.watchdog]: {},
+      [STORAGE_SHARD_KEYS.decisions]: [],
+    } as never,
+  })
+  const target = state()
+  openGrandchildrenUnderClosedDownstream(target)
+  // The real closed mid is absent from the live chats/chatIndex snapshot.
+  target.chatsByBot['bot-pm'] = []
+  target.chatsByBot['bot-exp']!.push({
+    id: 'chat-ggc1',
+    title: '曾孙任务',
+    lastActivityAt: NOW - 5000,
+    lastTurn: { state: 'settled', outcome: 'success', at: NOW - 5000 },
+    home: false,
+    closed: false,
+  })
+  target.itemsByBot['bot-exp']!.push({
+    uid: 'item-ggc1',
+    title: '曾孙 Item',
+    status: 'done',
+    chat: { id: 'chat-ggc1' },
+    links: [{ kind: 'dispatch', ref: 'ctx_ggc1' }],
+  })
+  target.workers.push({
+    dispatchId: 'ctx_ggc1',
+    state: 'succeeded',
+    liveness: 'exited',
+    agent: 'pi',
+    workspace: 'wt-ggc1::/repo/.worktrees/ggc1',
+    startedAt: NOW - 30_000,
+    terminal: 'term-ggc1',
+    terminalState: 'active',
+  })
+  target.workerDetails.ctx_ggc1 = {
+    worker: { effects: [{ kind: 'terminal', sessionId: 'chat-ggc1' }] },
+    dispatch: { status: 'succeeded' },
+  }
+  detachBridgeItemLinks(target)
+  const { worker, runtime } = await mount(target, { host })
+  try {
+    await settle(worker)
+    await runtime()?.refresh()
+    const persisted = persistedState(worker) as {
+      cards?: Record<string, {
+        archivedAt?: number
+        cleanup?: {
+          state?: string
+          message?: string
+          targets?: Record<string, { state?: string; requiresSettledTurn?: boolean; lastReasonText?: string }>
+        }
+      }>
+    }
+    const cleanup = persisted.cards?.['chat-root']?.cleanup
+    assert.equal(cleanup?.state, 'blocked')
+    assert.equal(persisted.cards?.['chat-root']?.archivedAt, undefined)
+    const targets = cleanup?.targets ?? {}
+    for (const id of ['chat-pm', 'chat-gc1', 'chat-gc2', 'chat-ggc1']) {
+      assert.ok(targets[id], `${id} stays in path evidence instead of being silently dropped`)
+    }
+    assert.equal(targets['chat-pm']?.state, 'blocked_safety')
+    assert.equal(targets['chat-pm']?.requiresSettledTurn, true)
+    assert.match(targets['chat-pm']?.lastReasonText ?? '', /无法核验桥接路径会话 chat-pm/)
+    assert.match(cleanup?.message ?? '', /无法核验桥接路径会话.*的安全状态/)
+    const closedIds = target.closeChatsCalls.flatMap((call) => call.chatIds)
+    for (const id of ['chat-gc1', 'chat-gc2', 'chat-ggc1']) {
+      assert.equal(closedIds.includes(id), false, `${id} is never closed while the bridge path is unverifiable`)
+    }
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('first standard cleanup gives bridge targets requiresSettledTurn and blocks on missing lastTurn', async () => {
+  const started = Date.now() - 60_000
+  const host = mockHost({
+    settings: { orchestratorBot: 'Orch' },
+    storage: {
+      [STORAGE_SHARD_KEYS.meta]: { schemaVersion: 2, onboardingOpened: true },
+      [STORAGE_SHARD_KEYS.cards]: { cards: {}, todos: [] },
+      [STORAGE_SHARD_KEYS.bindings]: [
+        {
+          sessionId: 'chat-root',
+          targetChatId: 'chat-pm',
+          targetBot: 'PM',
+          status: 'released',
+          updatedAt: started,
+        },
+      ],
+      [STORAGE_SHARD_KEYS.edges]: [
+        { parent: 'chat-pm', child: 'chat-gc1', updatedAt: started + 1, source: 'inbox' },
+        { parent: 'chat-gc1', child: 'chat-ggc1', updatedAt: started + 2, source: 'inbox' },
+      ],
+      [STORAGE_SHARD_KEYS.watchdog]: {},
+      [STORAGE_SHARD_KEYS.decisions]: [],
+    } as never,
+  })
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.bots.push({ id: 'bot-exp', name: 'Expert', agent: 'pi' })
+  target.chatsByBot['bot-orch']![0]!.closed = false
+  target.chatsByBot['bot-pm'] = [
+    { id: 'chat-pm', title: '中间任务', lastActivityAt: NOW - 2000, home: false, closed: true },
+  ]
+  target.chatsByBot['bot-exp'] = [
+    {
+      id: 'chat-gc1',
+      title: '孙任务',
+      lastActivityAt: NOW - 3000,
+      home: false,
+      closed: false,
+    },
+    {
+      id: 'chat-ggc1',
+      title: '曾孙任务',
+      lastActivityAt: NOW - 4000,
+      lastTurn: { state: 'settled', outcome: 'success', at: NOW - 4000 },
+      home: false,
+      closed: false,
+    },
+  ]
+  target.itemsByBot['bot-orch'] = [
+    { uid: 'item-root', title: '根 Item', status: 'done', chat: { id: 'chat-root' } },
+  ]
+  target.itemsByBot['bot-pm'] = [
+    { uid: 'item-pm', title: 'PM Item', status: 'done', chat: { id: 'chat-pm' } },
+  ]
+  target.itemsByBot['bot-exp'] = [
+    { uid: 'item-gc1', title: '孙 Item', status: 'done', chat: { id: 'chat-gc1' } },
+    { uid: 'item-ggc1', title: '曾孙 Item', status: 'done', chat: { id: 'chat-ggc1' } },
+  ]
+  target.workers = []
+  target.workerDetails = {}
+  const { worker, runtime } = await mount(target, { host })
+  try {
+    await settle(worker)
+    const result = await worker.request('taskflow.executeCleanup', {
+      cardId: 'chat-root',
+      mode: 'auto_clean',
+    })
+    await runtime()?.refresh()
+    const persisted = persistedState(worker) as {
+      cards?: Record<string, {
+        archivedAt?: number
+        cleanup?: {
+          state?: string
+          message?: string
+          targets?: Record<string, { state?: string; requiresSettledTurn?: boolean }>
+        }
+      }>
+    }
+    const cleanup = persisted.cards?.['chat-root']?.cleanup
+    assert.equal(cleanup?.state, 'blocked')
+    assert.equal(persisted.cards?.['chat-root']?.archivedAt, undefined)
+    assert.equal(cleanup?.targets?.['chat-gc1']?.requiresSettledTurn, true)
+    assert.equal(cleanup?.targets?.['chat-gc1']?.state, 'blocked_safety')
+    assert.equal(cleanup?.targets?.['chat-ggc1']?.requiresSettledTurn, true)
+    assert.match(cleanup?.message ?? '', /运行中或等待回复的 Agent/)
+    assert.equal(
+      target.closeChatsCalls.flatMap((call) => call.chatIds).includes('chat-gc1'),
+      false,
+      'missing lastTurn never reaches close_now on the first standard cleanup pass',
+    )
+    assert.equal(result.cleanupState, 'cleaning', 'first cleanup seeds pending bridge targets before the blocked convergence')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a released-but-not-closed mid stays a strict settled-turn target and is never wrongly closed', async () => {
+  const seeded = await seedReleasedBridgeHost({
+    edges: [{ parent: 'chat-pm', child: 'chat-gc1', updatedAt: Date.now() - 50_000, source: 'inbox' }],
+  })
+  const target = state()
+  openGrandchildrenUnderClosedDownstream(target)
+  target.chatsByBot['bot-pm'] = [
+    {
+      id: 'chat-pm',
+      title: '执行任务',
+      lastActivityAt: NOW - 2000,
+      lastTurn: { state: 'open', at: NOW - 1000 },
+      home: false,
+      closed: false,
+    },
+  ]
+  target.chatsByBot['bot-exp'] = [
+    {
+      id: 'chat-gc1',
+      title: '孙任务',
+      lastActivityAt: NOW - 3000,
+      lastTurn: { state: 'settled', outcome: 'success', at: NOW - 3000 },
+      home: false,
+      closed: false,
+    },
+  ]
+  target.itemsByBot['bot-exp'] = [
+    { uid: 'item-gc1', title: '孙 Item', status: 'done', chat: { id: 'chat-gc1' } },
+  ]
+  detachBridgeItemLinks(target)
+  const { worker, runtime } = await mount(target, { host: seeded.host })
+  try {
+    await settle(worker)
+    await runtime()?.refresh()
+    const persisted = persistedState(worker) as {
+      cards?: Record<string, {
+        archivedAt?: number
+        cleanup?: {
+          state?: string
+          message?: string
+          targets?: Record<string, { state?: string; requiresSettledTurn?: boolean }>
+        }
+      }>
+    }
+    const cleanup = persisted.cards?.['chat-root']?.cleanup
+    assert.equal(cleanup?.state, 'blocked')
+    assert.equal(persisted.cards?.['chat-root']?.archivedAt, undefined)
+    assert.equal(cleanup?.targets?.['chat-pm']?.requiresSettledTurn, true)
+    assert.equal(cleanup?.targets?.['chat-pm']?.state, 'blocked_safety')
+    assert.match(cleanup?.message ?? '', /运行中或等待回复的 Agent/)
+    const closedIds = target.closeChatsCalls.flatMap((call) => call.chatIds)
+    assert.equal(closedIds.includes('chat-pm'), false, 'a released binding never marks its open mid closed')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a bridged target in a backoff window preserves nextRetryAt and still suppresses duplicate unbind', async () => {
+  const clock = { value: Date.now() }
+  const nextRetryAt = clock.value + 30_000
+  const seeded = await seedReleasedBridgeHost({
+    cleanup: {
+      state: 'cleaning',
+      mode: 'auto_clean',
+      startedAt: clock.value - 60_000,
+      updatedAt: clock.value - 60_000,
+      pendingChatIds: ['chat-gc1'],
+      targets: {
+        'chat-gc1': {
+          chatId: 'chat-gc1',
+          botName: 'Expert',
+          state: 'retrying',
+          attempts: 1,
+          nextRetryAt,
+          requiresSettledTurn: true,
+        },
+      },
+      unboundSent: true,
+      unboundAt: clock.value - 59_000,
+    },
+    edges: [{ parent: 'chat-pm', child: 'chat-gc1', updatedAt: clock.value - 50_000, source: 'inbox' }],
+  })
+  const target = state()
+  openGrandchildrenUnderClosedDownstream(target)
+  target.chatsByBot['bot-exp'] = [
+    {
+      id: 'chat-gc1',
+      title: '孙任务',
+      lastActivityAt: clock.value - 5000,
+      lastTurn: { state: 'settled', outcome: 'success', at: clock.value - 5000 },
+      home: false,
+      closed: false,
+    },
+  ]
+  target.itemsByBot['bot-exp'] = [
+    { uid: 'item-gc1', title: '孙 Item', status: 'done', chat: { id: 'chat-gc1' } },
+  ]
+  detachBridgeItemLinks(target)
+  const { worker, runtime } = await mount(target, { host: seeded.host, now: () => clock.value })
+  try {
+    await settle(worker)
+    let persisted = persistedState(worker) as {
+      cards?: Record<string, {
+        archivedAt?: number
+        cleanup?: {
+          state?: string
+          message?: string
+          targets?: Record<string, { state?: string; nextRetryAt?: number; lastReasonText?: string }>
+        }
+      }>
+    }
+    let cleanup = persisted.cards?.['chat-root']?.cleanup
+    assert.equal(cleanup?.state, 'cleaning')
+    assert.equal(cleanup?.targets?.['chat-gc1']?.state, 'retrying')
+    assert.equal(cleanup?.targets?.['chat-gc1']?.nextRetryAt, nextRetryAt)
+    assert.equal(cleanup?.targets?.['chat-gc1']?.lastReasonText, undefined)
+    assert.deepEqual(target.closeChatsCalls, [], 'the bridge scan never overwrites the retry backoff window')
+    assert.equal(
+      target.handoffs.filter((handoff) => (handoff.subject ?? '').includes('[task-flow:unbind]')).length,
+      0,
+      'the persisted unbind marker still suppresses a duplicate handoff',
+    )
+
+    clock.value += 30_000
+    await runtime()?.refresh()
+    await runtime()?.refresh()
+    const closedIds = target.closeChatsCalls.flatMap((call) => call.chatIds)
+    assert.ok(closedIds.includes('chat-gc1'), 'once the backoff expires the bridged target retries and closes')
+    persisted = persistedState(worker) as typeof persisted
+    cleanup = persisted.cards?.['chat-root']?.cleanup
+    assert.equal(cleanup?.state, 'reclaimed')
+    assert.equal(
+      target.handoffs.filter((handoff) => (handoff.subject ?? '').includes('[task-flow:unbind]')).length,
+      0,
+      'single-entry unbind is preserved after the bridged subtree converges',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a foreign-owner grandchild binding truncates its whole bridge branch in cleanup', async () => {
+  const seeded = await seedReleasedBridgeHost({
+    bindings: [
+      {
+        sessionId: 'chat-root',
+        targetChatId: 'chat-pm',
+        targetBot: 'PM',
+        status: 'released',
+        updatedAt: Date.now() - 50_000,
+      },
+      {
+        sessionId: 'chat-other-root',
+        targetChatId: 'chat-gc1',
+        targetBot: 'Expert',
+        status: 'released',
+        updatedAt: Date.now() - 49_000,
+      },
+    ],
+    edges: [
+      { parent: 'chat-pm', child: 'chat-gc1', updatedAt: Date.now() - 48_000, source: 'inbox' },
+      { parent: 'chat-gc1', child: 'chat-ggc1', updatedAt: Date.now() - 47_000, source: 'inbox' },
+      { parent: 'chat-pm', child: 'chat-gc2', updatedAt: Date.now() - 46_000, source: 'inbox' },
+    ],
+  })
+  const target = state()
+  openGrandchildrenUnderClosedDownstream(target)
+  target.chatsByBot['bot-exp']!.push({
+    id: 'chat-ggc1',
+    title: '曾孙任务',
+    lastActivityAt: NOW - 5000,
+    lastTurn: { state: 'settled', outcome: 'success', at: NOW - 5000 },
+    home: false,
+    closed: false,
+  })
+  target.itemsByBot['bot-exp']!.push({
+    uid: 'item-ggc1',
+    title: '曾孙 Item',
+    status: 'done',
+    chat: { id: 'chat-ggc1' },
+  })
+  detachBridgeItemLinks(target)
+  const { worker, runtime } = await mount(target, { host: seeded.host })
+  try {
+    await settle(worker)
+    await runtime()?.refresh()
+    const closedIds = target.closeChatsCalls.flatMap((call) => call.chatIds)
+    assert.equal(closedIds.includes('chat-gc1'), false, 'foreign-owner grandchild is truncated')
+    assert.equal(closedIds.includes('chat-ggc1'), false, 'its deeper descendants are truncated with it')
+    assert.ok(closedIds.includes('chat-gc2'), 'the still-owned sibling branch can converge normally')
   } finally {
     await worker.deactivate()
   }
@@ -15527,6 +16284,1171 @@ test('cards persist trims oldest orphan markers to stay within 256KiB while pres
     const newestKey = sortedBefore.at(-1)!.key
     assert.equal(markersAfter[oldestKey], undefined, 'the oldest marker is dropped first')
     assert.ok(newestKey in markersAfter, 'the newest marker is retained')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a missing mid keeps its unverified path and blocking evidence across at least three full scans', async () => {
+  const clock = { value: Date.now() }
+  const seeded = await seedReleasedBridgeHost({
+    cleanup: {
+      state: 'blocked',
+      mode: 'auto_clean',
+      startedAt: clock.value - 60_000,
+      updatedAt: clock.value - 60_000,
+      pendingChatIds: [],
+      targets: {},
+      blockedBySafety: true,
+      unboundSent: true,
+      unboundAt: clock.value - 59_000,
+      message: '仍有运行中或等待回复的 Agent',
+    },
+    edges: [{ parent: 'chat-pm', child: 'chat-gc1', updatedAt: clock.value - 50_000, source: 'inbox' }],
+  })
+  const target = state()
+  openGrandchildrenUnderClosedDownstream(target)
+  target.chatsByBot['bot-pm'] = []
+  target.chatsByBot['bot-exp'] = [
+    {
+      id: 'chat-gc1',
+      title: '孙任务',
+      lastActivityAt: clock.value - 3000,
+      lastTurn: { state: 'settled', outcome: 'success', at: clock.value - 3000 },
+      home: false,
+      closed: false,
+    },
+  ]
+  target.itemsByBot['bot-exp'] = [
+    { uid: 'item-gc1', title: '孙 Item', status: 'done', chat: { id: 'chat-gc1' } },
+  ]
+  detachBridgeItemLinks(target)
+  const { worker, runtime } = await mount(target, { host: seeded.host, now: () => clock.value })
+  try {
+    await settle(worker)
+    for (let round = 0; round < 4; round += 1) {
+      await runtime()?.refresh(true)
+      await settlePolls(target)
+    }
+    assert.equal(
+      target.closeChatsCalls.flatMap((call) => call.chatIds).includes('chat-gc1'),
+      false,
+      'no full-scan round may drop the unverified path and close the grandchild',
+    )
+    const persisted = persistedState(worker) as {
+      cards?: Record<string, {
+        archivedAt?: number
+        cleanup?: {
+          state?: string
+          targets?: Record<string, { state?: string; requiresSettledTurn?: boolean; lastReasonText?: string }>
+        }
+      }>
+      discoveredEdges?: Array<{ parent: string; child: string }>
+    }
+    const cleanup = persisted.cards?.['chat-root']?.cleanup
+    assert.equal(cleanup?.state, 'blocked')
+    assert.equal(persisted.cards?.['chat-root']?.archivedAt, undefined)
+    assert.equal(cleanup?.targets?.['chat-gc1']?.state, 'blocked_safety')
+    assert.equal(cleanup?.targets?.['chat-gc1']?.requiresSettledTurn, true)
+    assert.match(cleanup?.targets?.['chat-gc1']?.lastReasonText ?? '', /无法核验桥接路径会话/)
+    assert.ok(
+      (persisted.discoveredEdges ?? []).some(
+        (edge) => edge.parent === 'chat-pm' && edge.child === 'chat-gc1',
+      ),
+      'the path edge is retained while its mid is unverifiable',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('old registered targets reassigned to another root are skipped without releasing foreign bindings', async () => {
+  const clock = { value: Date.now() }
+  const seeded = await seedReleasedBridgeHost({
+    cleanup: {
+      state: 'cleaning',
+      mode: 'auto_clean',
+      startedAt: clock.value - 60_000,
+      updatedAt: clock.value - 60_000,
+      pendingChatIds: ['chat-gc1', 'chat-other-root'],
+      targets: {
+        'chat-gc1': {
+          chatId: 'chat-gc1',
+          botName: 'Expert',
+          state: 'pending',
+          requiresSettledTurn: true,
+        },
+        'chat-other-root': {
+          chatId: 'chat-other-root',
+          state: 'pending',
+        },
+      },
+    },
+    bindings: [
+      {
+        sessionId: 'chat-root',
+        targetChatId: 'chat-pm',
+        targetBot: 'PM',
+        status: 'released',
+        updatedAt: clock.value - 50_000,
+      },
+      {
+        sessionId: 'chat-other-root',
+        targetChatId: 'chat-gc1',
+        targetBot: 'Expert',
+        status: 'active',
+        updatedAt: clock.value - 49_000,
+      },
+    ],
+    edges: [{ parent: 'chat-pm', child: 'chat-gc1', updatedAt: clock.value - 48_000, source: 'inbox' }],
+  })
+  const target = state()
+  openGrandchildrenUnderClosedDownstream(target)
+  target.chatsByBot['bot-orch']!.push({
+    id: 'chat-other-root',
+    title: '另一个根',
+    lastActivityAt: clock.value - 1000,
+    lastTurn: { state: 'settled', outcome: 'success', at: clock.value - 1000 },
+    home: false,
+    closed: false,
+  })
+  target.chatsByBot['bot-exp'] = [
+    {
+      id: 'chat-gc1',
+      title: '孙任务',
+      lastActivityAt: clock.value - 3000,
+      lastTurn: { state: 'settled', outcome: 'success', at: clock.value - 3000 },
+      home: false,
+      closed: false,
+    },
+  ]
+  target.itemsByBot['bot-exp'] = [
+    { uid: 'item-gc1', title: '孙 Item', status: 'done', chat: { id: 'chat-gc1' } },
+  ]
+  detachBridgeItemLinks(target)
+  const { worker, runtime } = await mount(target, { host: seeded.host, now: () => clock.value })
+  try {
+    await settle(worker)
+    await runtime()?.refresh()
+    const closedIds = target.closeChatsCalls.flatMap((call) => call.chatIds)
+    assert.equal(closedIds.includes('chat-gc1'), false, 'reassigned grandchild is never closed')
+    assert.equal(closedIds.includes('chat-other-root'), false, 'another root target is never closed')
+    const persisted = persistedState(worker) as {
+      bindings?: Array<{ sessionId: string; targetChatId: string; status: string }>
+      cards?: Record<string, { archivedAt?: number; cleanup?: { targets?: Record<string, unknown> } }>
+    }
+    assert.equal(
+      persisted.bindings?.find(
+        (row) => row.sessionId === 'chat-other-root' && row.targetChatId === 'chat-gc1',
+      )?.status,
+      'active',
+      'the foreign binding is never released by this root cleanup',
+    )
+    assert.equal(persisted.cards?.['chat-root']?.cleanup?.targets?.['chat-gc1'], undefined)
+    assert.equal(persisted.cards?.['chat-root']?.archivedAt, undefined)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a binding-less grandchild shared with another root emits no close', async () => {
+  const key = await storageKeyOf()
+  const started = Date.now() - 60_000
+  const host = mockHost({
+    settings: { orchestratorBot: 'Orch' },
+    storage: {
+      [STORAGE_SHARD_KEYS.meta]: { schemaVersion: 2, onboardingOpened: true },
+      [STORAGE_SHARD_KEYS.cards]: {
+        cards: {
+          'chat-root': {
+            cleanup: {
+              state: 'cleaning',
+              mode: 'auto_clean',
+              startedAt: started,
+              updatedAt: started,
+              pendingChatIds: [],
+              targets: {},
+            },
+          },
+          'chat-other-root': {},
+        },
+        todos: [],
+      },
+      [STORAGE_SHARD_KEYS.bindings]: [
+        {
+          sessionId: 'chat-root',
+          targetChatId: 'chat-pm',
+          targetBot: 'PM',
+          status: 'released',
+          updatedAt: started,
+        },
+      ],
+      [STORAGE_SHARD_KEYS.edges]: [
+        { parent: 'chat-pm', child: 'chat-gc1', updatedAt: started + 1, source: 'inbox' },
+        { parent: 'chat-other-root', child: 'chat-gc1', updatedAt: started + 2, source: 'inbox' },
+      ],
+      [STORAGE_SHARD_KEYS.watchdog]: {},
+      [STORAGE_SHARD_KEYS.decisions]: [],
+    } as never,
+  })
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  settleDownstreamItem(target)
+  target.bots.push({ id: 'bot-exp', name: 'Expert', agent: 'pi' })
+  target.chatsByBot['bot-pm'] = [
+    {
+      id: 'chat-pm',
+      title: '中间任务',
+      lastActivityAt: NOW - 2000,
+      lastTurn: { state: 'settled', outcome: 'success', at: NOW - 2000 },
+      home: false,
+      closed: false,
+    },
+  ]
+  target.chatsByBot['bot-exp'] = [
+    {
+      id: 'chat-gc1',
+      title: '共享孙任务',
+      lastActivityAt: NOW - 3000,
+      lastTurn: { state: 'settled', outcome: 'success', at: NOW - 3000 },
+      home: false,
+      closed: false,
+    },
+  ]
+  target.itemsByBot['bot-exp'] = [
+    { uid: 'item-gc1', title: '共享孙 Item', status: 'done', chat: { id: 'chat-gc1' } },
+  ]
+  detachBridgeItemLinks(target)
+  const { worker, runtime } = await mount(target, { host })
+  try {
+    await settle(worker)
+    await runtime()?.refresh()
+    const closedIds = target.closeChatsCalls.flatMap((call) => call.chatIds)
+    assert.equal(closedIds.includes('chat-gc1'), false, 'cross-root shared grandchild emits no close')
+    assert.ok(closedIds.includes('chat-pm'), 'the unshared mid branch still progresses')
+    const persisted = persistedState(worker) as {
+      cards?: Record<string, { archivedAt?: number; cleanup?: { targets?: Record<string, unknown> } }>
+    }
+    assert.equal(persisted.cards?.['chat-root']?.cleanup?.targets?.['chat-gc1'], undefined)
+    assert.equal(persisted.cards?.['chat-root']?.archivedAt, undefined)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('without orchestratorBot config every known root is protected from cleanup', async () => {
+  const key = await storageKeyOf()
+  const started = Date.now() - 60_000
+  const host = mockHost({
+    settings: {},
+    storage: {
+      [STORAGE_SHARD_KEYS.meta]: { schemaVersion: 2, onboardingOpened: true },
+      [STORAGE_SHARD_KEYS.cards]: {
+        cards: {
+          'chat-root': {
+            cleanup: {
+              state: 'cleaning',
+              mode: 'auto_clean',
+              startedAt: started,
+              updatedAt: started,
+              pendingChatIds: [],
+              targets: {},
+            },
+          },
+          'chat-other-root': {},
+        },
+        todos: [],
+      },
+      [STORAGE_SHARD_KEYS.bindings]: [
+        {
+          sessionId: 'chat-root',
+          targetChatId: 'chat-pm',
+          targetBot: 'PM',
+          status: 'released',
+          updatedAt: started,
+        },
+      ],
+      [STORAGE_SHARD_KEYS.edges]: [
+        { parent: 'chat-pm', child: 'chat-gc1', updatedAt: started + 1, source: 'inbox' },
+        { parent: 'chat-other-root', child: 'chat-gc1', updatedAt: started + 2, source: 'inbox' },
+      ],
+      [STORAGE_SHARD_KEYS.watchdog]: {},
+      [STORAGE_SHARD_KEYS.decisions]: [],
+    } as never,
+  })
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  settleDownstreamItem(target)
+  target.bots.push({ id: 'bot-exp', name: 'Expert', agent: 'pi' })
+  target.chatsByBot['bot-orch']!.push({
+    id: 'chat-other-root',
+    title: '另一个根',
+    lastActivityAt: NOW - 1000,
+    lastTurn: { state: 'settled', outcome: 'success', at: NOW - 1000 },
+    home: false,
+    closed: false,
+  })
+  target.chatsByBot['bot-pm'] = [
+    {
+      id: 'chat-pm',
+      title: '中间任务',
+      lastActivityAt: NOW - 2000,
+      lastTurn: { state: 'settled', outcome: 'success', at: NOW - 2000 },
+      home: false,
+      closed: false,
+    },
+  ]
+  target.chatsByBot['bot-exp'] = [
+    {
+      id: 'chat-gc1',
+      title: '共享孙任务',
+      lastActivityAt: NOW - 3000,
+      lastTurn: { state: 'settled', outcome: 'success', at: NOW - 3000 },
+      home: false,
+      closed: false,
+    },
+  ]
+  target.itemsByBot['bot-exp'] = [
+    { uid: 'item-gc1', title: '共享孙 Item', status: 'done', chat: { id: 'chat-gc1' } },
+  ]
+  detachBridgeItemLinks(target)
+  const { worker, runtime } = await mount(target, { host })
+  try {
+    await settle(worker)
+    await runtime()?.refresh()
+    const closedIds = target.closeChatsCalls.flatMap((call) => call.chatIds)
+    assert.equal(closedIds.includes('chat-gc1'), false, 'shared grandchild is rejected')
+    assert.equal(closedIds.includes('chat-other-root'), false, 'known root is protected without config')
+    assert.ok(closedIds.includes('chat-pm'), 'the cleanup itself still runs')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a shared-tree-first overlapping active binding + edge target needs a settled turn on first cleanup and old pending rescans', async () => {
+  const buildState = (): FakeState => {
+    const target = state()
+    keepRootOpen(target)
+    settleDownstreamWorker(target)
+    target.bots.push({ id: 'bot-exp', name: 'Expert', agent: 'pi' })
+    target.chatsByBot['bot-pm'] = [
+      {
+        id: 'chat-pm',
+        title: '中间任务',
+        lastActivityAt: NOW - 2000,
+        lastTurn: { state: 'settled', outcome: 'success', at: NOW - 2000 },
+        home: false,
+        closed: false,
+      },
+    ]
+    target.chatsByBot['bot-exp'] = [
+      {
+        id: 'chat-gc1',
+        title: '孙任务',
+        lastActivityAt: NOW - 3000,
+        home: false,
+        closed: false,
+      },
+    ]
+    target.itemsByBot['bot-orch'] = [
+      {
+        uid: 'item-root',
+        title: '根 Item',
+        status: 'done',
+        chat: { id: 'chat-root' },
+        links: [{ kind: 'dispatch', ref: 'ctx_pm' }],
+      },
+    ]
+    target.itemsByBot['bot-pm'] = [
+      {
+        uid: 'item-pm',
+        title: 'PM Item',
+        status: 'done',
+        chat: { id: 'chat-pm' },
+        links: [{ kind: 'dispatch', ref: 'ctx_gc1' }],
+      },
+    ]
+    target.itemsByBot['bot-exp'] = [
+      { uid: 'item-gc1', title: '孙 Item', status: 'done', chat: { id: 'chat-gc1' } },
+    ]
+    target.workers.push({
+      dispatchId: 'ctx_gc1',
+      state: 'succeeded',
+      liveness: 'exited',
+      agent: 'pi',
+      workspace: 'wt-gc1::/repo/.worktrees/gc1',
+      startedAt: NOW - 50_000,
+      terminal: 'term-gc1',
+      terminalState: 'active',
+    })
+    target.workerDetails.ctx_gc1 = {
+      worker: { effects: [{ kind: 'terminal', sessionId: 'chat-gc1' }] },
+      dispatch: { status: 'succeeded' },
+    }
+    return target
+  }
+  const makeHost = async (cleanup?: Record<string, unknown>): Promise<MockHost> => {
+    const key = await storageKeyOf()
+    const started = Date.now() - 60_000
+    return mockHost({
+      settings: { orchestratorBot: 'Orch' },
+      storage: {
+        [STORAGE_SHARD_KEYS.meta]: { schemaVersion: 2, onboardingOpened: true },
+        [STORAGE_SHARD_KEYS.cards]: {
+          cards: cleanup ? { 'chat-root': { cleanup } } : {},
+          todos: [],
+        },
+        [STORAGE_SHARD_KEYS.bindings]: [
+          {
+            sessionId: 'chat-root',
+            targetChatId: 'chat-pm',
+            targetBot: 'PM',
+            status: 'active',
+            updatedAt: started,
+          },
+        ],
+        [STORAGE_SHARD_KEYS.edges]: [
+          { parent: 'chat-pm', child: 'chat-gc1', updatedAt: started + 1, source: 'inbox' },
+        ],
+        [STORAGE_SHARD_KEYS.watchdog]: {},
+        [STORAGE_SHARD_KEYS.decisions]: [],
+      } as never,
+    })
+  }
+
+  const firstTarget = buildState()
+  const first = await mount(firstTarget, { host: await makeHost() })
+  try {
+    await settle(first.worker)
+    await first.worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
+    await first.runtime()?.refresh()
+    const persisted = persistedState(first.worker) as {
+      cards?: Record<string, {
+        archivedAt?: number
+        cleanup?: { state?: string; targets?: Record<string, { state?: string; requiresSettledTurn?: boolean }> }
+      }>
+    }
+    const cleanup = persisted.cards?.['chat-root']?.cleanup
+    assert.equal(cleanup?.targets?.['chat-gc1']?.requiresSettledTurn, true)
+    assert.equal(cleanup?.targets?.['chat-gc1']?.state, 'blocked_safety')
+    assert.equal(cleanup?.state, 'blocked')
+    assert.equal(persisted.cards?.['chat-root']?.archivedAt, undefined)
+    assert.equal(
+      firstTarget.closeChatsCalls.flatMap((call) => call.chatIds).includes('chat-gc1'),
+      false,
+      'first cleanup never closes the shared-tree overlap with missing lastTurn',
+    )
+  } finally {
+    await first.worker.deactivate()
+  }
+
+  const started = Date.now() - 60_000
+  const oldPendingHost = await makeHost({
+    state: 'cleaning',
+    mode: 'auto_clean',
+    startedAt: started,
+    updatedAt: started,
+    pendingChatIds: ['chat-gc1'],
+    targets: {
+      'chat-gc1': {
+        chatId: 'chat-gc1',
+        botName: 'Expert',
+        state: 'pending',
+        attempts: 0,
+      },
+    },
+  })
+  const secondTarget = buildState()
+  const second = await mount(secondTarget, { host: oldPendingHost })
+  try {
+    await settle(second.worker)
+    await second.runtime()?.refresh()
+    const persisted = persistedState(second.worker) as {
+      cards?: Record<string, {
+        archivedAt?: number
+        cleanup?: { state?: string; targets?: Record<string, { state?: string; requiresSettledTurn?: boolean }> }
+      }>
+    }
+    const cleanup = persisted.cards?.['chat-root']?.cleanup
+    assert.equal(cleanup?.targets?.['chat-gc1']?.requiresSettledTurn, true)
+    assert.equal(cleanup?.targets?.['chat-gc1']?.state, 'blocked_safety')
+    assert.equal(persisted.cards?.['chat-root']?.archivedAt, undefined)
+    assert.equal(
+      secondTarget.closeChatsCalls.flatMap((call) => call.chatIds).includes('chat-gc1'),
+      false,
+      'old pending overlap rescan never closes with missing lastTurn',
+    )
+  } finally {
+    await second.worker.deactivate()
+  }
+})
+
+test('missing mid plus an unexpired retry backoff keeps nextRetryAt and emits no close', async () => {
+  const clock = { value: Date.now() }
+  const nextRetryAt = clock.value + 30_000
+  const seeded = await seedReleasedBridgeHost({
+    cleanup: {
+      state: 'cleaning',
+      mode: 'auto_clean',
+      startedAt: clock.value - 60_000,
+      updatedAt: clock.value - 60_000,
+      pendingChatIds: ['chat-gc1'],
+      targets: {
+        'chat-gc1': {
+          chatId: 'chat-gc1',
+          botName: 'Expert',
+          state: 'retrying',
+          attempts: 1,
+          nextRetryAt,
+          requiresSettledTurn: true,
+        },
+      },
+      unboundSent: true,
+      unboundAt: clock.value - 59_000,
+    },
+    edges: [{ parent: 'chat-pm', child: 'chat-gc1', updatedAt: clock.value - 50_000, source: 'inbox' }],
+  })
+  const target = state()
+  openGrandchildrenUnderClosedDownstream(target)
+  target.chatsByBot['bot-pm'] = []
+  target.chatsByBot['bot-exp'] = [
+    {
+      id: 'chat-gc1',
+      title: '孙任务',
+      lastActivityAt: clock.value - 3000,
+      lastTurn: { state: 'settled', outcome: 'success', at: clock.value - 3000 },
+      home: false,
+      closed: false,
+    },
+  ]
+  target.itemsByBot['bot-exp'] = [
+    { uid: 'item-gc1', title: '孙 Item', status: 'done', chat: { id: 'chat-gc1' } },
+  ]
+  detachBridgeItemLinks(target)
+  const { worker, runtime } = await mount(target, { host: seeded.host, now: () => clock.value })
+  try {
+    await settle(worker)
+    await runtime()?.refresh()
+    assert.equal(
+      target.closeChatsCalls.flatMap((call) => call.chatIds).includes('chat-gc1'),
+      false,
+      'missing mid + backoff never emits close',
+    )
+    const persisted = persistedState(worker) as {
+      cards?: Record<string, {
+        archivedAt?: number
+        cleanup?: {
+          state?: string
+          targets?: Record<string, { state?: string; nextRetryAt?: number; lastReasonText?: string }>
+        }
+      }>
+    }
+    const cleanup = persisted.cards?.['chat-root']?.cleanup
+    assert.equal(cleanup?.targets?.['chat-gc1']?.state, 'retrying')
+    assert.equal(cleanup?.targets?.['chat-gc1']?.nextRetryAt, nextRetryAt)
+    assert.equal(cleanup?.targets?.['chat-gc1']?.lastReasonText, undefined)
+    assert.equal(persisted.cards?.['chat-root']?.archivedAt, undefined)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('reclaimed old pending without target records keeps unverified bridge paths across four full scans', async () => {
+  const key = await storageKeyOf()
+  const started = Date.now() - 10 * 60_000
+  const host = mockHost({
+    settings: { orchestratorBot: 'Orch' },
+    storage: {
+      [key]: {
+        cards: {
+          'chat-root': {
+            cleanup: {
+              state: 'reclaimed',
+              mode: 'auto_clean',
+              startedAt: started,
+              updatedAt: started,
+              pendingChatIds: ['chat-dc06', 'chat-strict', 'chat-ok'],
+              targets: {
+                'chat-strict': {
+                  chatId: 'chat-strict',
+                  state: 'pending',
+                  requiresSettledTurn: true,
+                },
+              },
+              unboundSent: true,
+              orchestratorRootClosed: true,
+            },
+          },
+        },
+        bindings: [
+          {
+            sessionId: 'chat-root',
+            targetChatId: 'chat-pm',
+            targetBot: 'PM',
+            status: 'released',
+            updatedAt: started,
+          },
+        ],
+        discoveredEdges: [
+          { parent: 'chat-pm', child: 'chat-dc06', updatedAt: started + 1, source: 'inbox' },
+          { parent: 'ghost-a', child: 'ghost-b', updatedAt: started + 2, source: 'inbox' },
+        ],
+        watchdog: {},
+        todos: [],
+        onboardingOpened: true,
+      },
+    },
+  })
+  const target = state()
+  keepRootOpen(target)
+  target.bots.push({ id: 'bot-exp', name: 'Expert', agent: 'pi' })
+  target.chatsByBot['bot-pm'] = []
+  target.chatsByBot['bot-exp'] = [
+    {
+      id: 'chat-dc06',
+      title: 'dc06',
+      lastActivityAt: NOW - 1000,
+      lastTurn: { state: 'settled', outcome: 'success', at: NOW - 1000 },
+      home: false,
+      closed: false,
+    },
+    { id: 'chat-strict', title: 'strict', lastActivityAt: NOW - 1000, home: false, closed: false },
+    {
+      id: 'chat-ok',
+      title: 'ok',
+      lastActivityAt: NOW - 1000,
+      lastTurn: { state: 'settled', outcome: 'success', at: NOW - 1000 },
+      home: false,
+      closed: false,
+    },
+  ]
+  target.itemsByBot['bot-exp'] = [
+    { uid: 'item-dc06', title: 'dc06 Item', status: 'done', chat: { id: 'chat-dc06' } },
+    { uid: 'item-strict', title: 'strict Item', status: 'done', chat: { id: 'chat-strict' } },
+    { uid: 'item-ok', title: 'ok Item', status: 'done', chat: { id: 'chat-ok' } },
+  ]
+  detachBridgeItemLinks(target)
+  const { worker, runtime } = await mount(target, { host })
+  try {
+    await settle(worker)
+    for (let round = 0; round < 4; round += 1) {
+      await runtime()?.refresh(true)
+      await settlePolls(target)
+    }
+    const closed = target.closeChatsCalls.flatMap((call) => call.chatIds)
+    assert.equal(closed.includes('chat-dc06'), false, 'missing-mid pending never enters close candidates')
+    assert.equal(closed.includes('chat-strict'), false, 'requiresSettledTurn without lastTurn never closes')
+    assert.ok(closed.includes('chat-ok'), 'the backfill path still closes ordinary settled pending targets')
+    const persisted = persistedState(worker) as {
+      cards?: Record<string, { cleanup?: { pendingChatIds?: string[] } }>
+      discoveredEdges?: Array<{ parent: string; child: string }>
+    }
+    const pending = persisted.cards?.['chat-root']?.cleanup?.pendingChatIds ?? []
+    assert.ok(pending.includes('chat-dc06'), 'unverified pending stays pending')
+    assert.ok(pending.includes('chat-strict'), 'strict-gated pending stays pending')
+    const edges = persisted.discoveredEdges ?? []
+    assert.ok(
+      edges.some((edge) => edge.parent === 'chat-pm' && edge.child === 'chat-dc06'),
+      'the unverified path edge is retained across at least four full scans',
+    )
+    assert.equal(
+      edges.some((edge) => edge.parent === 'ghost-a' && edge.child === 'ghost-b'),
+      false,
+      'a normal dirty edge with no unverified bridge path is still reaped',
+    )
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('old pending containing the root never closes it and never releases a foreign active binding', async () => {
+  const key = await storageKeyOf()
+  const started = Date.now() - 60_000
+  const host = mockHost({
+    settings: { orchestratorBot: 'Orch', closeOrchestratorOnReclaim: false },
+    storage: {
+      [key]: {
+        cards: {
+          'chat-root': {
+            cleanup: {
+              state: 'cleaning',
+              mode: 'auto_clean',
+              startedAt: started,
+              updatedAt: started,
+              pendingChatIds: ['chat-root'],
+              targets: {
+                'chat-root': { chatId: 'chat-root', state: 'pending' },
+              },
+            },
+          },
+        },
+        bindings: [
+          {
+            sessionId: 'chat-other-root',
+            targetChatId: 'chat-root',
+            targetBot: 'Orch',
+            status: 'active',
+            updatedAt: started,
+          },
+        ],
+        watchdog: {},
+        todos: [],
+        onboardingOpened: true,
+      },
+    },
+  })
+  const target = state()
+  keepRootOpen(target)
+  const { worker, runtime } = await mount(target, { host })
+  try {
+    await settle(worker)
+    await runtime()?.refresh()
+    const closed = target.closeChatsCalls.flatMap((call) => call.chatIds)
+    assert.equal(closed.includes('chat-root'), false, 'the root is never a downstream close target')
+    const persisted = persistedState(worker) as {
+      cards?: Record<string, { cleanup?: { targets?: Record<string, unknown> } }>
+      bindings?: Array<{ sessionId: string; targetChatId: string; status: string }>
+    }
+    assert.equal(
+      persisted.bindings?.find(
+        (row) => row.sessionId === 'chat-other-root' && row.targetChatId === 'chat-root',
+      )?.status,
+      'active',
+      'a foreign binding pointing at the root is never released',
+    )
+    assert.equal(persisted.cards?.['chat-root']?.cleanup?.targets?.['chat-root'], undefined)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('unpersisted other root trees sharing a grandchild block close with and without orchestratorBot config', async () => {
+  const buildState = (): FakeState => {
+    const target = state()
+    target.bots = [
+      { id: 'bot-orch', name: 'Orch', agent: 'pi' },
+      { id: 'bot-exp', name: 'Expert', agent: 'pi' },
+    ]
+    target.chatsByBot = {
+      'bot-orch': [
+        {
+          id: '3ad6',
+          title: '根任务',
+          lastActivityAt: NOW - 1000,
+          lastTurn: { state: 'settled', outcome: 'success', at: NOW - 1000 },
+          home: false,
+          closed: false,
+        },
+        {
+          id: 'other',
+          title: '另一任务',
+          lastActivityAt: NOW - 2000,
+          lastTurn: { state: 'settled', outcome: 'success', at: NOW - 2000 },
+          home: false,
+          closed: false,
+        },
+      ],
+      'bot-exp': [
+        {
+          id: 'dc06',
+          title: '孙任务',
+          lastActivityAt: NOW - 4000,
+          lastTurn: { state: 'settled', outcome: 'success', at: NOW - 4000 },
+          home: false,
+          closed: false,
+        },
+        {
+          id: 'ae75',
+          title: '另一孙任务',
+          lastActivityAt: NOW - 5000,
+          lastTurn: { state: 'settled', outcome: 'success', at: NOW - 5000 },
+          home: false,
+          closed: false,
+        },
+      ],
+      'bot-closeout': [],
+    }
+    target.itemsByBot = {
+      'bot-orch': [
+        { uid: 'item-root', title: '根 Item', status: 'done', chat: { id: '3ad6' } },
+        {
+          uid: 'item-other',
+          title: '另一根 Item',
+          status: 'in_progress',
+          chat: { id: 'other' },
+          links: [{ kind: 'dispatch', ref: 'ctx_dc06' }],
+        },
+      ],
+      'bot-exp': [
+        { uid: 'item-dc06', title: '孙 Item', status: 'done', chat: { id: 'dc06' } },
+        { uid: 'item-ae75', title: '另一孙 Item', status: 'done', chat: { id: 'ae75' } },
+      ],
+      'bot-closeout': [],
+    }
+    target.workers = [
+      {
+        dispatchId: 'ctx_dc06',
+        state: 'succeeded',
+        liveness: 'exited',
+        agent: 'pi',
+        workspace: 'wt-dc::/repo/.worktrees/dc',
+        startedAt: NOW - 6000,
+        terminal: 'term-dc',
+        terminalState: 'active',
+      },
+    ]
+    target.workerDetails = {
+      ctx_dc06: {
+        worker: { effects: [{ kind: 'terminal', sessionId: 'dc06' }] },
+        dispatch: { status: 'succeeded' },
+      },
+    }
+    target.worktrees.find((worktree) => worktree.botHome === true)!.agents = [
+      { orcaSessionId: '3ad6' },
+      { orcaSessionId: 'other' },
+    ]
+    return target
+  }
+  const makeHost = async (settings: Record<string, unknown>): Promise<MockHost> => {
+    const key = await storageKeyOf()
+    const started = Date.now() - 60_000
+    return mockHost({
+      settings,
+      storage: {
+        [STORAGE_SHARD_KEYS.meta]: { schemaVersion: 2, onboardingOpened: true },
+        [STORAGE_SHARD_KEYS.cards]: {
+          cards: {
+            '3ad6': {
+              cleanup: {
+                state: 'cleaning',
+                mode: 'auto_clean',
+                startedAt: started,
+                updatedAt: started,
+                pendingChatIds: ['dc06', 'ae75'],
+                targets: {
+                  dc06: {
+                    chatId: 'dc06',
+                    state: 'pending',
+                    requiresSettledTurn: true,
+                  },
+                  ae75: {
+                    chatId: 'ae75',
+                    state: 'pending',
+                    requiresSettledTurn: true,
+                  },
+                },
+              },
+            },
+          },
+          todos: [],
+        },
+        [STORAGE_SHARD_KEYS.bindings]: [],
+        [STORAGE_SHARD_KEYS.edges]: [],
+        [STORAGE_SHARD_KEYS.watchdog]: {},
+        [STORAGE_SHARD_KEYS.decisions]: [],
+      } as never,
+    })
+  }
+
+  for (const [label, settings] of [
+    ['configured orchestrator', { orchestratorBot: 'Orch' }],
+    ['no orchestrator config', {}],
+  ] as Array<[string, Record<string, unknown>]>) {
+    const target = buildState()
+    const { worker, runtime } = await mount(target, { host: await makeHost(settings) })
+    try {
+      await settle(worker)
+      await runtime()?.refresh()
+      const closed = target.closeChatsCalls.flatMap((call) => call.chatIds)
+      assert.equal(closed.includes('dc06'), false, `${label}: shared grandchild never closes`)
+      assert.equal(closed.includes('other'), false, `${label}: the other root is protected`)
+      assert.ok(closed.includes('ae75'), `${label}: an unrelated settled target still converges`)
+    } finally {
+      await worker.deactivate()
+    }
+  }
+})
+
+test('a closed mid fallback isolated tree does not reject legitimate bridged grandchildren', async () => {
+  const key = await storageKeyOf()
+  const started = Date.now() - 60_000
+  const host = mockHost({
+    settings: {},
+    storage: {
+      [STORAGE_SHARD_KEYS.meta]: { schemaVersion: 2, onboardingOpened: true },
+      [STORAGE_SHARD_KEYS.cards]: {
+        cards: {
+          '3ad6': {
+            cleanup: {
+              state: 'cleaning',
+              mode: 'auto_clean',
+              startedAt: started,
+              updatedAt: started,
+              pendingChatIds: [],
+              targets: {},
+            },
+          },
+        },
+        todos: [],
+      },
+      [STORAGE_SHARD_KEYS.bindings]: [
+        {
+          sessionId: '3ad6',
+          targetChatId: '4d31',
+          targetBot: 'PM',
+          status: 'released',
+          updatedAt: started,
+        },
+      ],
+      [STORAGE_SHARD_KEYS.edges]: [
+        { parent: '4d31', child: 'dc06', updatedAt: started + 1, source: 'inbox' },
+        { parent: '4d31', child: 'ae75', updatedAt: started + 2, source: 'inbox' },
+      ],
+      [STORAGE_SHARD_KEYS.watchdog]: {},
+      [STORAGE_SHARD_KEYS.decisions]: [],
+    } as never,
+  })
+  const target = state()
+  target.bots = [
+    { id: 'bot-orch', name: 'Orch', agent: 'pi' },
+    { id: 'bot-pm', name: 'PM', agent: 'pi' },
+    { id: 'bot-exp', name: 'Expert', agent: 'pi' },
+  ]
+  target.chatsByBot = {
+    'bot-orch': [
+      {
+        id: '3ad6',
+        title: '根任务',
+        lastActivityAt: NOW - 1000,
+        lastTurn: { state: 'settled', outcome: 'success', at: NOW - 1000 },
+        home: false,
+        closed: false,
+      },
+    ],
+    'bot-pm': [
+      {
+        id: '4d31',
+        title: '中间任务',
+        lastActivityAt: NOW - 3000,
+        lastTurn: { state: 'settled', outcome: 'success', at: NOW - 3000 },
+        home: false,
+        closed: true,
+      },
+    ],
+    'bot-exp': [
+      {
+        id: 'dc06',
+        title: '孙任务',
+        lastActivityAt: NOW - 4000,
+        lastTurn: { state: 'settled', outcome: 'success', at: NOW - 4000 },
+        home: false,
+        closed: false,
+      },
+      {
+        id: 'ae75',
+        title: '另一孙任务',
+        lastActivityAt: NOW - 5000,
+        lastTurn: { state: 'settled', outcome: 'success', at: NOW - 5000 },
+        home: false,
+        closed: false,
+      },
+    ],
+    'bot-closeout': [],
+  }
+  target.itemsByBot = {
+    'bot-orch': [{ uid: 'item-root', title: '根 Item', status: 'done', chat: { id: '3ad6' } }],
+    'bot-pm': [
+      {
+        uid: 'item-mid',
+        title: '中间 Item',
+        status: 'done',
+        chat: { id: '4d31' },
+        links: [
+          { kind: 'dispatch', ref: 'ctx_dc06' },
+          { kind: 'dispatch', ref: 'ctx_ae75' },
+        ],
+      },
+    ],
+    'bot-exp': [
+      { uid: 'item-dc06', title: '孙 Item', status: 'done', chat: { id: 'dc06' } },
+      { uid: 'item-ae75', title: '另一孙 Item', status: 'done', chat: { id: 'ae75' } },
+    ],
+    'bot-closeout': [],
+  }
+  target.workers = [
+    {
+      dispatchId: 'ctx_dc06',
+      state: 'succeeded',
+      liveness: 'exited',
+      agent: 'pi',
+      workspace: 'wt-dc::/repo/.worktrees/dc',
+      startedAt: NOW - 6000,
+      terminal: 'term-dc',
+      terminalState: 'active',
+    },
+    {
+      dispatchId: 'ctx_ae75',
+      state: 'succeeded',
+      liveness: 'exited',
+      agent: 'pi',
+      workspace: 'wt-ae::/repo/.worktrees/ae',
+      startedAt: NOW - 7000,
+      terminal: 'term-ae',
+      terminalState: 'active',
+    },
+  ]
+  target.workerDetails = {
+    ctx_dc06: {
+      worker: { effects: [{ kind: 'terminal', sessionId: 'dc06' }] },
+      dispatch: { status: 'succeeded' },
+    },
+    ctx_ae75: {
+      worker: { effects: [{ kind: 'terminal', sessionId: 'ae75' }] },
+      dispatch: { status: 'succeeded' },
+    },
+  }
+  const { worker, runtime } = await mount(target, { host })
+  try {
+    await settle(worker)
+    await runtime()?.refresh()
+    const closed = target.closeChatsCalls.flatMap((call) => call.chatIds)
+    assert.ok(closed.includes('dc06'), 'the legitimate grandchild closes despite the fallback tree')
+    assert.ok(closed.includes('ae75'), 'the sibling legitimate grandchild closes too')
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a retrying bridge target gains requiresSettledTurn, persists it, and keeps retry state', async () => {
+  const clock = { value: Date.now() }
+  const started = clock.value - 60_000
+  const nextRetryAt = clock.value + 30_000
+  const key = await storageKeyOf()
+  const host = mockHost({
+    settings: { orchestratorBot: 'Orch' },
+    storage: {
+      [STORAGE_SHARD_KEYS.meta]: { schemaVersion: 2, onboardingOpened: true },
+      [STORAGE_SHARD_KEYS.cards]: {
+        cards: {
+          'chat-root': {
+            cleanup: {
+              state: 'cleaning',
+              mode: 'auto_clean',
+              startedAt: started,
+              updatedAt: started,
+              pendingChatIds: ['chat-gc1'],
+              targets: {
+                'chat-gc1': {
+                  chatId: 'chat-gc1',
+                  botName: 'Expert',
+                  state: 'retrying',
+                  attempts: 2,
+                  nextRetryAt,
+                },
+              },
+            },
+          },
+        },
+        todos: [],
+      },
+      [STORAGE_SHARD_KEYS.bindings]: [
+        {
+          sessionId: 'chat-root',
+          targetChatId: 'chat-pm',
+          targetBot: 'PM',
+          status: 'active',
+          updatedAt: started,
+        },
+      ],
+      [STORAGE_SHARD_KEYS.edges]: [
+        { parent: 'chat-pm', child: 'chat-gc1', updatedAt: started + 1, source: 'inbox' },
+      ],
+      [STORAGE_SHARD_KEYS.watchdog]: {},
+      [STORAGE_SHARD_KEYS.decisions]: [],
+    } as never,
+  })
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  target.bots.push({ id: 'bot-exp', name: 'Expert', agent: 'pi' })
+  target.chatsByBot['bot-pm'] = [
+    {
+      id: 'chat-pm',
+      title: '中间任务',
+      lastActivityAt: NOW - 2000,
+      lastTurn: { state: 'settled', outcome: 'success', at: NOW - 2000 },
+      home: false,
+      closed: false,
+    },
+  ]
+  target.chatsByBot['bot-exp'] = [
+    {
+      id: 'chat-gc1',
+      title: '孙任务',
+      lastActivityAt: NOW - 3000,
+      lastTurn: { state: 'settled', outcome: 'success', at: NOW - 3000 },
+      home: false,
+      closed: false,
+    },
+  ]
+  target.itemsByBot['bot-orch'] = [
+    {
+      uid: 'item-root',
+      title: '根 Item',
+      status: 'done',
+      chat: { id: 'chat-root' },
+      links: [{ kind: 'dispatch', ref: 'ctx_pm' }],
+    },
+  ]
+  target.itemsByBot['bot-pm'] = [
+    {
+      uid: 'item-pm',
+      title: 'PM Item',
+      status: 'done',
+      chat: { id: 'chat-pm' },
+      links: [{ kind: 'dispatch', ref: 'ctx_gc1' }],
+    },
+  ]
+  target.itemsByBot['bot-exp'] = [
+    { uid: 'item-gc1', title: '孙 Item', status: 'done', chat: { id: 'chat-gc1' } },
+  ]
+  target.workers.push({
+    dispatchId: 'ctx_gc1',
+    state: 'succeeded',
+    liveness: 'exited',
+    agent: 'pi',
+    workspace: 'wt-gc1::/repo/.worktrees/gc1',
+    startedAt: NOW - 50_000,
+    terminal: 'term-gc1',
+    terminalState: 'active',
+  })
+  target.workerDetails.ctx_gc1 = {
+    worker: { effects: [{ kind: 'terminal', sessionId: 'chat-gc1' }] },
+    dispatch: { status: 'succeeded' },
+  }
+  const { worker, runtime } = await mount(target, { host, now: () => clock.value })
+  try {
+    await settle(worker)
+    await runtime()?.refresh()
+    const persisted = persistedState(worker) as {
+      cards?: Record<string, {
+        cleanup?: {
+          targets?: Record<string, { state?: string; attempts?: number; nextRetryAt?: number; requiresSettledTurn?: boolean }>
+        }
+      }>
+    }
+    const record = persisted.cards?.['chat-root']?.cleanup?.targets?.['chat-gc1']
+    assert.equal(record?.requiresSettledTurn, true, 'the added marker is persisted')
+    assert.equal(record?.state, 'retrying')
+    assert.equal(record?.attempts, 2)
+    assert.equal(record?.nextRetryAt, nextRetryAt)
+    assert.equal(
+      target.closeChatsCalls.flatMap((call) => call.chatIds).includes('chat-gc1'),
+      false,
+      'the backoff window is still respected',
+    )
   } finally {
     await worker.deactivate()
   }
