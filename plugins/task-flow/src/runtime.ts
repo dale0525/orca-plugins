@@ -6585,7 +6585,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       /** Final async re-check right before every host send attempt (after probes/persist). */
       beforeAttempt?: () => Promise<boolean> | boolean
     },
-  ): Promise<HandoffResult & { requestId?: string; hostRequestId?: string; pendingKey?: string }> => {
+  ): Promise<
+    HandoffResult & {
+      requestId?: string
+      hostRequestId?: string
+      pendingKey?: string
+      hostAttempted?: boolean
+    }
+  > => {
     const client = getCli()
     const operation = options?.operation ?? 'handoff'
     const fingerprint = options?.fingerprint ?? handoffRequestFingerprint(input)
@@ -6684,7 +6691,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const finalizeSuccess = async (
       value: HandoffResult,
       id: string,
-    ): Promise<HandoffResult & { requestId?: string; hostRequestId?: string; pendingKey?: string }> => {
+    ): Promise<
+      HandoffResult & {
+        requestId?: string
+        hostRequestId?: string
+        pendingKey?: string
+        hostAttempted?: boolean
+      }
+    > => {
       const hostRequestId = extractHostRequestId(value)
       if (!options?.deferClear) await clearPendingMutationRequestByKey(key)
       options?.onRequestId?.(id)
@@ -6701,7 +6715,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       // This attempt never reached the host. Only release a pending row created by this call; an
       // older unknown row must stay pinned to its original request id.
       if (!hadPendingBefore) await clearPendingMutationRequestByKey(key)
-      return { ...result, requestId, pendingKey: key }
+      return { ...result, requestId, pendingKey: key, hostAttempted: false }
     }
     if (mutationFailureCode(result) === 'request_mismatch') {
       // A payload mismatch is not proof the original request never landed: never delete the pending
@@ -6723,7 +6737,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const replay = await attempt(requestId)
       if (replay.ok) return await finalizeSuccess(replay, requestId)
       if (mutationFailureCode(replay) === 'cycle_changed') {
-        return { ...replay, requestId, pendingKey: key }
+        // The first attempt already reached the host (timeout/unknown) before this replay was
+        // aborted, so it must stay an unknown outcome that preserves the original reservation.
+        return { ...replay, requestId, pendingKey: key, hostAttempted: true }
       }
       if (mutationFailureCode(replay) === 'request_mismatch') {
         // Keep the original pending row and stop replaying automatically on a host payload mismatch.
@@ -8612,7 +8628,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         ...(sent.hostRequestId ? { hostRequestId: sent.hostRequestId } : {}),
       }
     }
-    if (mutationFailureCode(sent) === 'cycle_changed') return { status: 'aborted' }
+    if (mutationFailureCode(sent) === 'cycle_changed') {
+      if (sent.hostAttempted === true) {
+        return {
+          status: 'failed',
+          unknown: true,
+          ...(sent.requestId ? { requestId: sent.requestId } : {}),
+          message: sent.message,
+        }
+      }
+      return { status: 'aborted' }
+    }
     const unknown =
       isUnknownMutationFailure(sent) || mutationFailureCode(sent) === 'request_mismatch'
     return {
@@ -9199,6 +9225,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   ): boolean =>
     cleanup.blockedBySafety === true ||
     (cleanup.message ?? '').trim() === '仍有运行中或等待回复的 Agent'
+
+  const cleanupArchiveIntent = (
+    state: StoredCardState,
+    cleanup: NonNullable<StoredCardState['cleanup']>,
+  ): boolean =>
+    cleanup.state === 'blocked' ||
+    state.archivedAt !== undefined ||
+    cleanup.archiveOnReclaim === true
 
   const cleanupAllowsUnbind = (state: StoredCardState): boolean => {
     const cleanup = state.cleanup
@@ -9933,8 +9967,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           continue
         }
         if (inspection && inspectionHasWorktreeRisk(inspection)) {
-          const archiveIntent =
-            cleanup.archiveOnReclaim === true || state.archivedAt !== undefined
+          const archiveIntent = cleanupArchiveIntent(state, cleanup)
           const closeoutResult = await executeCleanup({
             request: {
               cardId: card.cardId,
@@ -16223,10 +16256,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     ) {
       return { ok: false, message: '没有待关闭的下游会话', cleanupState: cleanup.state }
     }
-    const archiveIntent =
-      cleanup.state === 'blocked' ||
-      state.archivedAt !== undefined ||
-      cleanup.archiveOnReclaim === true
+    const archiveIntent = cleanupArchiveIntent(state, cleanup)
     retryingCloseCards.add(cardId)
     try {
       if (cleanup.state === 'blocked' && transientSafetyBlocked && retryTree) {

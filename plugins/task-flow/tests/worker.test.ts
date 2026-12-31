@@ -162,6 +162,12 @@ type FakeState = {
   bindingsCheckedPaths: string[]
   /** When true, `botItemsForChat` throws instead of returning an unknown probe. */
   botItemsForChatThrows: boolean
+  /** State returned by the fake `orchestration request-show` lookup (null → absent). */
+  requestShowState: string | null
+  /** Optional async hook fired while request-show is being queried (to interleave a card update). */
+  requestShowHook: ((requestId: string) => void | Promise<void>) | null
+  /** Every request id passed to request-show. */
+  requestShowCalls: string[]
   /** Chat ids whose paged per-chat `bot item` probe should report unknown (a transient probe hiccup). */
   itemsForChatUnknown: Set<string>
   /** Read-only probes that fail this round (empty list + probeFailures flag), like a real CLI hiccup. */
@@ -265,6 +271,9 @@ function state(): FakeState {
     unbindProbeGate: null,
     bindingsCheckedPaths: [],
     botItemsForChatThrows: false,
+    requestShowState: null,
+    requestShowHook: null,
+    requestShowCalls: [],
     repos: [],
     repoListError: null,
     botChatsFail: false,
@@ -392,6 +401,12 @@ function fakeCli(target: FakeState): OrcaCli {
     },
     async orchestrationInbox() {
       return target.inboxFails ? [] : clone(target.inbox)
+    },
+    async orchestrationRequestShow(requestId) {
+      target.requestShowCalls.push(requestId)
+      const state = target.requestShowState ?? 'absent'
+      if (target.requestShowHook) await target.requestShowHook(requestId)
+      return { ok: true, requestId, state, interpretation: '', chatId: '' }
     },
     async orchestrationWorkerList() {
       return target.workerListFails ? [] : clone(target.workers)
@@ -4032,12 +4047,14 @@ test('a residual target already in the cleanup table refuses close when lastTurn
   const target = state()
   openGrandchildrenUnderClosedDownstream(target)
   target.closeChatsError = 'synthetic transient close failure'
-  const { worker, runtime } = await mount(target, { host: seeded.host })
+  const clock = { value: Date.now() }
+  const { worker, runtime } = await mount(target, { host: seeded.host, now: () => clock.value })
   try {
     await settle(worker)
     assert.equal(target.closeChatsCalls.length, 1, 'the first pass tries to close the settled residual set')
     target.closeChatsError = null
     for (const chat of target.chatsByBot['bot-exp'] ?? []) delete chat.lastTurn
+    clock.value += 30_000
     await runtime()?.refresh()
     assert.equal(
       target.closeChatsCalls.length,
@@ -4543,7 +4560,9 @@ test('auto recovery of a safety-blocked card re-checks Git and delegates a dirty
     await settle(worker)
     await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
     await runtime()?.refresh()
-    const after = persistedState(worker) as { cards?: Record<string, { cleanup?: { state?: string } }> }
+    const after = persistedState(worker) as {
+      cards?: Record<string, { cleanup?: { state?: string; closeoutChatId?: string } }>
+    }
     assert.equal(after.cards?.['chat-root']?.cleanup?.state, 'closing_out')
     assert.ok(
       target.handoffs.some((handoff) => (handoff.subject ?? '').includes('[task-flow:closeout:')),
@@ -4552,6 +4571,46 @@ test('auto recovery of a safety-blocked card re-checks Git and delegates a dirty
     assert.deepEqual(
       target.closeChatsCalls.map((call) => ({ botId: call.botId, chatIds: call.chatIds })),
       [],
+    )
+    const closeoutChatId = after.cards?.['chat-root']?.cleanup?.closeoutChatId
+    assert.ok(closeoutChatId, 'the closeout chat is tracked for the reply check')
+    // The closeout succeeds, the worktree is clean again, and the root is no longer a redline.
+    target.chatsByBot['bot-pm'] = [
+      {
+        id: 'chat-pm',
+        title: '执行任务',
+        lastActivityAt: Date.now() + 5000,
+        lastTurn: { state: 'settled', outcome: 'success', at: Date.now() + 5000 },
+        home: false,
+        closed: false,
+      },
+      {
+        id: closeoutChatId,
+        title: '收尾',
+        lastSaid: '已提交并推送，worktree 已清理',
+        lastActivityAt: Date.now() + 5000,
+        lastTurn: { state: 'settled', outcome: 'success', at: Date.now() + 5000 },
+        closed: false,
+      },
+    ]
+    target.probes['/repo/.worktrees/pm'] = cleanProbe('/repo/.worktrees/pm', 'feat/pm')
+    target.itemsByBot['bot-orch']![0]!.status = 'done'
+    keepRootOpen(target)
+    await settlePolls(target)
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      await runtime()?.refresh(true)
+      const card = (persistedState(worker) as {
+        cards?: Record<string, { cleanup?: { state?: string }; archivedAt?: number }>
+      }).cards?.['chat-root']
+      if (card?.cleanup?.state === 'reclaimed' && typeof card.archivedAt === 'number') break
+    }
+    const final = persistedState(worker) as {
+      cards?: Record<string, { cleanup?: { state?: string; message?: string; targets?: unknown }; archivedAt?: number }>
+    }
+    assert.equal(final.cards?.['chat-root']?.cleanup?.state, 'reclaimed')
+    assert.ok(
+      typeof final.cards?.['chat-root']?.archivedAt === 'number',
+      'auto recovery preserves archive intent across closing_out → cleaning and stamps archivedAt',
     )
   } finally {
     await worker.deactivate()
@@ -4596,6 +4655,77 @@ test('an unknown unbind send outcome keeps the reservation and retries with the 
     assert.equal(persisted.cards?.['chat-root']?.cleanup?.unboundSent, true)
     await runtime()?.refresh()
     assert.equal(target.handoffs.filter(isUnbind).length, 2)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a replay abort after an unknown unbind send keeps the original reservation and request id', async () => {
+  const target = state()
+  settleDownstreamWorker(target)
+  settleDownstreamItem(target)
+  target.worktrees.find((worktree) => worktree.botHome === true)!.agents = [
+    { orcaSessionId: 'chat-root', state: 'working' },
+  ]
+  const { worker, runtime } = await mount(target)
+  const isUnbind = (handoff: { subject?: string | null }): boolean =>
+    (handoff.subject ?? '').includes('[task-flow:unbind]')
+  try {
+    await settle(worker)
+    await worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
+    target.chatsByBot['bot-pm'] = [
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: true },
+    ]
+    await worker.request('taskflow.saveSettings', { orchestratorBot: 'Orch' })
+    target.handoffError = 'timed out'
+    target.requestShowState = 'pending'
+    let hooked = false
+    target.requestShowHook = async () => {
+      if (hooked) return
+      hooked = true
+      // A new pending cleanup appears while the host request-show query is in flight, so the replay
+      // beforeAttempt check fails with cycle_changed after the first attempt already reached the host.
+      target.chatsByBot['bot-pm'] = [
+        { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: false },
+      ]
+      await worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
+    }
+    await worker.request('taskflow.executeCleanup', { cardId: 'chat-root', mode: 'auto_clean' })
+    const first = target.handoffs.filter(isUnbind)
+    assert.equal(first.length, 1, 'only the first timed-out attempt reached the host; replay was aborted')
+    const firstRequestId = first[0]?.requestId
+    assert.ok(firstRequestId)
+    assert.deepEqual(target.requestShowCalls, [firstRequestId], 'request-show queried the original id')
+    let persisted = persistedState(worker) as {
+      cards?: Record<string, {
+        unbindHandoff?: { state?: string; requestId?: string; cycleId?: string }
+      }>
+    }
+    assert.equal(persisted.cards?.['chat-root']?.unbindHandoff?.state, 'sending')
+    assert.equal(persisted.cards?.['chat-root']?.unbindHandoff?.requestId, firstRequestId)
+    assert.equal(
+      persisted.cards?.['chat-root']?.unbindHandoff?.cycleId,
+      firstRequestId,
+      'the replay abort keeps the original cycle id instead of minting a fresh one',
+    )
+
+    // The next round retries with the preserved request id rather than sending a new UUID.
+    target.requestShowHook = null
+    target.requestShowState = null
+    target.handoffError = null
+    keepRootOpen(target)
+    target.chatsByBot['bot-pm'] = [
+      { id: 'chat-pm', title: '执行任务', lastActivityAt: NOW - 2000, home: false, closed: true },
+    ]
+    await runtime()?.refresh(true)
+    await runtime()?.refresh(true)
+    const all = target.handoffs.filter(isUnbind)
+    assert.equal(all.length, 2, 'the retry reaches the host once with the preserved id')
+    assert.equal(all[1]?.requestId, firstRequestId, 'the retry reuses the original --retry-request UUID')
+    persisted = persistedState(worker) as typeof persisted
+    assert.equal(persisted.cards?.['chat-root']?.unbindHandoff?.state, 'sent')
+    assert.equal(persisted.cards?.['chat-root']?.unbindHandoff?.requestId, firstRequestId)
+    assert.equal(persisted.cards?.['chat-root']?.unbindHandoff?.cycleId, firstRequestId)
   } finally {
     await worker.deactivate()
   }
@@ -14767,6 +14897,98 @@ test('retryCloseChats keeps blocked_safety minimal-cleanup evidence after an ite
     assert.equal(afterRetry?.cleanupItemFingerprint, fingerprint)
     assert.equal(afterRetry?.nextRetryAt, nextRetryAt)
     assert.deepEqual(afterRetry?.openItemIds, ['item-pm'])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('a residual target inside its backoff window keeps nextRetryAt and never reports missing lastTurn', async () => {
+  const key = await storageKeyOf()
+  const clock = { value: Date.now() }
+  const nextRetryAt = clock.value + 30_000
+  const host = mockHost({
+    settings: { orchestratorBot: 'Orch' },
+    storage: {
+      [key]: {
+        cards: {
+          'chat-root': {
+            cleanup: {
+              state: 'cleaning',
+              mode: 'auto_clean',
+              startedAt: clock.value - 60_000,
+              updatedAt: clock.value - 60_000,
+              pendingChatIds: ['chat-pm'],
+              targets: {
+                'chat-pm': {
+                  chatId: 'chat-pm',
+                  botName: 'PM',
+                  state: 'retrying',
+                  attempts: 1,
+                  nextRetryAt,
+                  requiresSettledTurn: true,
+                },
+              },
+            },
+          },
+        },
+        watchdog: {},
+        todos: [],
+        onboardingOpened: true,
+      },
+    },
+  })
+  const target = state()
+  keepRootOpen(target)
+  settleDownstreamWorker(target)
+  settleDownstreamItem(target)
+  target.chatsByBot['bot-pm'] = [
+    {
+      id: 'chat-pm',
+      title: '执行任务',
+      lastActivityAt: clock.value - 5000,
+      lastTurn: { state: 'settled', outcome: 'success', at: clock.value - 5000 },
+      home: false,
+      closed: false,
+    },
+  ]
+  const { worker, runtime } = await mount(target, { host, now: () => clock.value })
+  try {
+    await settle(worker)
+    const persisted = persistedState(worker) as {
+      cards?: Record<string, {
+        cleanup?: {
+          state?: string
+          message?: string
+          targets?: Record<string, {
+            state?: string
+            nextRetryAt?: number
+            lastReasonKind?: string
+            lastReasonText?: string
+          }>
+        }
+      }>
+    }
+    const cleanup = persisted.cards?.['chat-root']?.cleanup
+    const record = cleanup?.targets?.['chat-pm']
+    assert.equal(cleanup?.state, 'cleaning')
+    assert.equal(record?.state, 'retrying')
+    assert.equal(record?.nextRetryAt, nextRetryAt, 'the not-yet-due backoff window is preserved')
+    assert.equal(record?.lastReasonKind, undefined, 'the skipped probe is not misreported as missing lastTurn')
+    assert.equal(record?.lastReasonText, undefined)
+    assert.doesNotMatch(cleanup?.message ?? '', /运行中或等待回复的 Agent/)
+    assert.deepEqual(
+      target.closeChatsCalls.map((call) => ({ botId: call.botId, chatIds: call.chatIds })),
+      [],
+      'no close is dispatched before nextRetryAt',
+    )
+
+    clock.value += 30_000
+    await runtime()?.refresh()
+    assert.deepEqual(
+      target.closeChatsCalls.map((call) => ({ botId: call.botId, chatIds: call.chatIds })),
+      [{ botId: 'bot-pm', chatIds: ['chat-pm'] }],
+      'once the backoff window expires the settled target retries and closes',
+    )
   } finally {
     await worker.deactivate()
   }

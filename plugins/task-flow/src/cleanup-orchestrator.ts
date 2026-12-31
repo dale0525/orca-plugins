@@ -1219,6 +1219,16 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
         continue
       }
 
+      if (
+        record.state === 'retrying' &&
+        record.nextRetryAt !== undefined &&
+        input.now < record.nextRetryAt
+      ) {
+        // Runtime intentionally skips readiness probes for targets still inside their backoff
+        // window; never mistake that skipped probe for a missing lastTurn or clear nextRetryAt.
+        continue
+      }
+
       if (record.requiresSettledTurn && readiness?.lastTurn?.state !== 'settled') {
         // Residual targets need an explicit settled lastTurn on every round; a missing/open turn
         // stays fail-safe blocked with a stable reason and can never be closed or archived.
@@ -1252,14 +1262,6 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
         } else if (record.state === 'closed' && !facts) {
           record.state = 'pending'
         }
-        continue
-      }
-
-      if (
-        record.state === 'retrying' &&
-        record.nextRetryAt !== undefined &&
-        input.now < record.nextRetryAt
-      ) {
         continue
       }
 
