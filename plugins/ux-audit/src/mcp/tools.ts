@@ -79,16 +79,16 @@ export const DESKTOP_UNSUPPORTED =
 
 /** The rules handed to the model when it loads this toolset. */
 export const INSTRUCTIONS = [
-  'Call ux_open first; it returns a runId and an element table. Default targetType is "web" (needs url); use "cdp", "android" or "ios" for other surfaces. Native desktop windows are outside this plugin: use orca-computer-use.',
-  'Every ux_open creates a new isolated run with its own temporary browser profile; name the run with runId as soon as more than one is open, since a call that omits runId while several runs are live is an error.',
-  'Pass profileName to reuse one persistent profile across runs (e.g. to keep a login); omit it to get a throwaway profile that is deleted when the run closes.',
-  'Address elements by their index in that table, by visible text, or by screenshot pixel coordinates via x/y.',
-  'ux_act refreshes the element table; indices from an older table may be stale. Use action "read" for structured read-only state (full text, attributes, scroll metrics) instead of evaluating JS.',
-  'Probes the driver cannot decide come back under "inconclusive", never as a silent pass.',
-  'ux_run_flow replays inline steps or a flowPath file; pass vars to fill {{placeholders}} in either form. ux_run_suite runs a directory of flow files as an isolated regression suite.',
-  'networkMode "record" saves a sanitized HAR (cookies, tokens and credentials are stripped); networkMode "replay" serves the run from that HAR with no network at all, and any unrecorded request is reported in replayMisses as a failure.',
-  'Screenshots are written under the run directory and returned inline as MCP image content blocks (at most 4 per result).',
-  'Finish with ux_report, then ux_close to release the target.',
+  '先调 ux_open，返回 runId 与元素表。targetType 默认 "web"（需 url）；其他端用 "cdp"/"android"/"ios"。原生桌面不支持，改用 orca-computer-use。',
+  '每次 ux_open 新建独立 run（临时浏览器 profile）；多个 run 同时存活时必须传 runId，否则报错。',
+  '传 profileName 跨 run 复用持久 profile（如保留登录）；省略用临时 profile，run 关闭即删。',
+  '元素按元素表 index、可见文本或截图像素坐标 x/y 定位。',
+  'ux_act 刷新元素表，旧 index 可能失效。只读状态（全文、属性、滚动指标）用 action "read"，不要执行 JS。',
+  '驱动无法判定的探针列入 "inconclusive"，不会静默通过。',
+  'ux_run_flow 回放内联 steps 或 flowPath；vars 填充两种形式的 {{placeholders}}。ux_run_suite 以隔离回归套件运行 flow 目录。',
+  'networkMode "record" 保存脱敏 HAR（去除 cookies/tokens/credentials）；"replay" 离线从 HAR 回放，未录制请求记入 replayMisses 并视为失败。',
+  '截图写入 run 目录并作为 MCP image 块内联（每次结果最多 4 张）。',
+  '最后 ux_report 出报告，再 ux_close 释放目标。',
 ].join('\n')
 
 /** A saved screenshot plus the bytes needed for the MCP image block. */
@@ -527,160 +527,108 @@ function replayMissMessage(misses: readonly ReplayMiss[], harPath: string | unde
 export const MCP_TOOLS: readonly McpTool[] = [
   {
     name: 'ux_open',
-    description:
-      'Open a target for audit as a new isolated run. Default targetType "web" loads a URL in the audit browser (desktop '
-      + '1440x900 / tablet 768x1024 / mobile 390x844). "cdp" attaches to a running Electron/Tauri/WebView2 app (cdpUrl) or '
-      + 'an Android debug WebView (androidWebView). "android"/"ios" drive native devices. "desktop" is not available in '
-      + 'this plugin; use orca-computer-use for native desktop windows. Every call returns a new runId, an element table '
-      + 'you can address by index, and a screenshot.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        targetType: { type: 'string', enum: ['web', 'cdp', 'desktop', 'android', 'ios'], description: 'Platform to audit; defaults to "web".' },
-        url: { type: 'string', description: 'Page URL. Required for "web"; optional navigation for "cdp".' },
-        cdpUrl: { type: 'string', description: 'CDP endpoint for "cdp", e.g. http://127.0.0.1:9222. Loopback only.' },
-        pageMatch: { type: 'string', description: 'Substring of page title/URL to pick among multiple CDP pages.' },
-        androidWebView: { type: 'string', description: 'Android WebView socket name, or "auto", for a WebView CDP bridge.' },
-        app: { type: 'string', description: 'Desktop app name or window title substring ("desktop").' },
-        windowId: { type: 'integer', description: 'Desktop window id ("desktop").' },
-        deviceId: { type: 'string', description: 'Android device serial ("android"); auto-selected if only one is online.' },
-        appPackage: { type: 'string', description: 'Android package to launch ("android").' },
-        bundleId: { type: 'string', description: 'iOS bundle id ("ios").' },
-        viewport: { type: 'string', enum: ['desktop', 'tablet', 'mobile'], description: 'Viewport preset (web/cdp); defaults to the plugin setting.' },
-        width: { type: 'integer', description: 'Explicit viewport width, overriding the preset.' },
-        height: { type: 'integer', description: 'Explicit viewport height, overriding the preset.' },
-        headed: { type: 'boolean', description: 'Show the browser window for this run (web/cdp).' },
-        colorScheme: { type: 'string', enum: ['light', 'dark'], description: 'Emulated prefers-color-scheme for this run (web/cdp).' },
-        profileName: {
-          type: 'string',
-          description: 'Reuse a named persistent profile under <dataDir>/profiles/<name>. Omit for a temporary profile that is deleted when the run closes.',
-        },
-        networkMode: {
-          type: 'string',
-          enum: ['live', 'record', 'replay'],
-          description: 'Network behaviour for a "web" run: live, record into harPath (sanitized), or replay from harPath with no network.',
-        },
-        harPath: { type: 'string', description: 'HAR file for networkMode "record"/"replay"; plain .har only (not .zip).' },
-        dumpTimeoutMs: { type: 'integer', minimum: 1, maximum: 60000, description: 'uiautomator dump 超时毫秒（Android），默认 12000。' },
-        settleMs: { type: 'integer', minimum: 0, maximum: 10000, description: '打开后等待的毫秒数（0..10000），用于让页面稳定；默认 0。' },
-        screenshot: { type: 'string', enum: [...SHOT_SCREENSHOTS], description: '首屏截图模式：viewport（默认）、full（整页）或 none（不截屏，返回 shots: []）。' },
-        inlineImages: { type: 'boolean', description: '是否把截图内联为 base64 图片块；默认 true。false 时仍落盘并返回元数据。' },
-        timeBudgetMs: { type: 'integer', minimum: 0, maximum: 600000, description: '整个调用的壁钟预算毫秒；默认 30000，0 表示不限制。' },
-      },
-    },
+    description: '打开审计目标并新建独立 run。默认 targetType "web" 用审计浏览器加载 url（视口 desktop 1440x900 / tablet 768x1024 / mobile 390x844）；"cdp" 附加运行中的 Electron/Tauri/WebView2（cdpUrl）或 Android 调试 WebView（androidWebView）；"android"/"ios" 驱动原生设备；"desktop" 不可用，原生桌面请用 orca-computer-use。返回新 runId、可按 index 定位的元素表与截图。',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {
+        targetType: { type: 'string', enum: TARGET_KINDS, description: '审计平台，默认 "web"。' },
+        url: { type: 'string', description: '页面 URL："web" 必填；"cdp" 可选导航。' },
+        cdpUrl: { type: 'string', description: 'CDP 端点（"cdp"），如 http://127.0.0.1:9222；仅回环。' },
+        pageMatch: { type: 'string', description: '多 CDP 页面时按标题/URL 子串选取。' },
+        androidWebView: { type: 'string', description: 'Android WebView socket 名或 "auto"（WebView CDP 桥）。' },
+        app: { type: 'string', description: '桌面应用名或窗口标题子串（"desktop"）。' },
+        windowId: { type: 'integer', description: '桌面窗口 id（"desktop"）。' },
+        deviceId: { type: 'string', description: 'Android 设备序列号（"android"）；仅一台在线时自动选择。' },
+        appPackage: { type: 'string', description: 'Android 启动包名（"android"）。' },
+        bundleId: { type: 'string', description: 'iOS bundle id（"ios"）。' },
+        viewport: { type: 'string', enum: VIEWPORT_NAMES, description: '视口预设（web/cdp）；默认取插件设置。' },
+        width: { type: 'integer', description: '显式视口宽度，覆盖预设。' },
+        height: { type: 'integer', description: '显式视口高度，覆盖预设。' },
+        headed: { type: 'boolean', description: '显示浏览器窗口（web/cdp）。' },
+        colorScheme: { type: 'string', enum: COLOR_SCHEMES, description: '模拟 prefers-color-scheme（web/cdp）。' },
+        profileName: { type: 'string', description: '复用 <dataDir>/profiles/<name> 持久 profile；省略用临时 profile，run 关闭即删。' },
+        networkMode: { type: 'string', enum: NETWORK_MODES, description: '网络模式（"web"）：live；record 录制到 harPath（脱敏）；replay 从 harPath 离线回放。' },
+        harPath: { type: 'string', description: 'record/replay 用 HAR 文件；仅纯 .har（非 .zip）。' },
+        dumpTimeoutMs: { type: 'integer', minimum: 1, maximum: 60000, description: 'Android uiautomator dump 超时毫秒，默认 12000。' },
+        settleMs: { type: 'integer', minimum: 0, maximum: 10000, description: '打开后等待毫秒，让页面稳定；默认 0。' },
+        screenshot: { type: 'string', enum: SHOT_SCREENSHOTS, description: '首屏截图：viewport（默认）/full（整页）/none（不截屏，shots: []）。' },
+        inlineImages: { type: 'boolean', description: '截图是否内联为 base64 图片块；默认 true，false 仍落盘并返回元数据。' },
+        timeBudgetMs: { type: 'integer', minimum: 0, maximum: 600000, description: '整次调用壁钟预算毫秒；默认 30000，0 不限制。' },
+    } },
   },
   {
     name: 'ux_screenshot',
-    description:
-      'Capture the current target: the viewport, the whole scrollable surface, or one rectangular clip. '
-      + 'Long web pages are split into bands so no image budget is exceeded. Native targets that cannot take '
-      + 'a full-page or clip capture degrade to the current window/screen and say so in the note.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        runId: { type: 'string', description: 'Run to capture; defaults to the only active run.' },
-        fullPage: { type: 'boolean', description: 'Capture the whole scrollable surface instead of the viewport.' },
-        x: { type: 'integer', description: 'Clip left edge in screenshot pixels.' },
-        y: { type: 'integer', description: 'Clip top edge in screenshot pixels.' },
-        width: { type: 'integer', description: 'Clip width in screenshot pixels.' },
-        height: { type: 'integer', description: 'Clip height in screenshot pixels.' },
-        scale: { type: 'number', description: 'Explicit scale; 1 keeps original pixels. Defaults to the long-edge setting.' },
-        format: { type: 'string', enum: ['jpeg', 'png'], description: 'Encoder; defaults to jpeg.' },
-        settleMs: { type: 'integer', minimum: 0, maximum: 10000, description: '截图前等待的毫秒数（0..10000），用于让页面稳定；默认 0。' },
-        timeBudgetMs: { type: 'integer', minimum: 0, maximum: 600000, description: '整个调用的壁钟预算毫秒；默认 20000，0 表示不限制。' },
-      },
-    },
+    description: '截取当前目标：视口、整页可滚动区域或矩形裁剪。长网页自动分带，避免超出图像预算。原生端不支持整页/裁剪时降级为当前窗口/屏幕，并在 note 说明。',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {
+        runId: { type: 'string', description: '要截图的 run；默认唯一的活动 run。' },
+        fullPage: { type: 'boolean', description: '截取整个可滚动区域而非视口。' },
+        x: { type: 'integer', description: '裁剪左边界（截图像素）；x/y/width/height 须同时提供。' },
+        y: { type: 'integer', description: '裁剪上边界（截图像素）。' },
+        width: { type: 'integer', description: '裁剪宽度（截图像素）。' },
+        height: { type: 'integer', description: '裁剪高度（截图像素）。' },
+        scale: { type: 'number', description: '显式缩放，1 为原像素；默认按长边设置。' },
+        format: { type: 'string', enum: SHOT_FORMATS, description: '编码格式；默认 jpeg。' },
+        settleMs: { type: 'integer', minimum: 0, maximum: 10000, description: '截图前等待毫秒，让页面稳定；默认 0。' },
+        timeBudgetMs: { type: 'integer', minimum: 0, maximum: 600000, description: '整次调用壁钟预算毫秒；默认 20000，0 不限制。' },
+    } },
   },
   {
     name: 'ux_probe',
-    description:
-      'Run deterministic checks and return findings with measured values: overflow, truncation, overlap, contrast, '
-      + 'focus, console, touch-target (mobile/tablet: interactive targets under 44px) and safe-area (Android WebView: '
-      + 'controls inside the notch/gesture band). Contrast composites ancestor opacity and reports colours it cannot '
-      + 'read (oklch(), color-mix()) as inconclusive instead of guessing. Omit `checks` to run exactly what the current '
-      + 'driver can decide; a requested check the driver cannot decide is returned under `inconclusive`, not as a silent pass.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        runId: { type: 'string', description: 'Run to probe; defaults to the only active run.' },
+    description: '运行确定性检查，返回带实测值的 findings：overflow、truncation、overlap、contrast、focus、console、touch-target（mobile/tablet：交互目标 <44px）、safe-area（Android WebView：控件位于刘海/手势带）。contrast 会合成祖先 opacity，无法解析的颜色（oklch()、color-mix()）记为 inconclusive 而不猜测。省略 `checks` 则运行当前驱动可判定的探针；请求但驱动无法判定的检查列入 `inconclusive`，不会静默通过。',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {
+        runId: { type: 'string', description: '要探测的 run；默认唯一的活动 run。' },
         checks: {
           type: 'array',
-          items: { type: 'string', enum: [...PROBE_NAMES] },
-          description: 'Which probes to run; omit to run the driver capability set.',
+          items: { type: 'string', enum: PROBE_NAMES },
+          description: '要运行的探针；省略则用驱动能力集。',
         },
-        settleMs: { type: 'integer', minimum: 0, maximum: 10000, description: '探测前等待的毫秒数（0..10000），用于让页面稳定；默认 0。' },
-        minTouchTargetCssPx: { type: 'integer', minimum: 1, description: 'touch-target 检查的最小 CSS 像素尺寸；默认按平台约定。' },
-        minTouchTargetDp: { type: 'integer', minimum: 1, description: 'touch-target 检查的最小 dp（移动端）；默认按平台约定。' },
+        settleMs: { type: 'integer', minimum: 0, maximum: 10000, description: '探测前等待毫秒，让页面稳定；默认 0。' },
+        minTouchTargetCssPx: { type: 'integer', minimum: 1, description: 'touch-target 最小 CSS 像素；默认按平台约定。' },
+        minTouchTargetDp: { type: 'integer', minimum: 1, description: 'touch-target 最小 dp（移动端）；默认按平台约定。' },
         refresh: { type: 'boolean', description: '探测前强制刷新元素树。' },
-        maxFindings: { type: 'integer', minimum: 1, maximum: 10000, description: '返回的 findings 上限；默认取设置 maxFindings（200）。超出部分计入 truncated。' },
-        timeBudgetMs: { type: 'integer', minimum: 0, maximum: 600000, description: '整个调用的壁钟预算毫秒；默认 25000，0 表示不限制。' },
-      },
-    },
+        maxFindings: { type: 'integer', minimum: 1, maximum: 10000, description: '返回 findings 上限；默认取设置 maxFindings（200），超出计入 truncated。' },
+        timeBudgetMs: { type: 'integer', minimum: 0, maximum: 600000, description: '整次调用壁钟预算毫秒；默认 25000，0 不限制。' },
+    } },
   },
   {
     name: 'ux_act',
-    description:
-      'Perform one action on the target — click, fill, select an option, press a key, scroll, hover, hotkey, swipe, or read — '
-      + 'then return the updated element table and a screenshot. Address the element by its index in the last element '
-      + 'table, by visible text, or by screenshot pixel coordinates via x/y (click/hover, any platform). `scroll` without '
-      + 'a target wheels the page at its centre; with x/y it wheels at that converted point; with a target it scrolls the '
-      + 'element into view and wheels at its visible centre, so scrollable containers and non-scrolling onWheel overlays '
-      + 'both receive a real wheel (a non-scrolling target is not an error). `read` returns structured read-only state for '
-      + 'the target (or the document scroll root when omitted): full textContent/innerText capped with `truncated`, '
-      + 'whitelisted attributes/state (password values redacted), scroll metrics incl. `distanceToBottom`, `rect`, '
-      + '`visible` and `inViewport`; no JS expression evaluation. `settleMs` (0..10000) waits after the action before the '
-      + 'element table is re-read; web/CDP also waits a bounded double-rAF frame so one-tick updates show up by default.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        runId: { type: 'string', description: 'Run to act on; defaults to the only active run.' },
-        action: { type: 'string', enum: [...ACT_ACTION_NAMES], description: 'The action to perform: click/fill/select/press/scroll/hover/hotkey/swipe/read, or the run-level viewport/colorScheme/goto (web/cdp only).' },
-        target: { type: 'string', description: 'Element index from the last table, or visible text / CSS selector. Not used by press/hotkey/swipe-by-coordinates/page scroll. Omitted by read to read the document root.' },
-        value: { type: 'string', description: 'Text for fill, option value or label for select, key name for press (e.g. Tab, Enter).' },
-        key: { type: 'string', description: 'Key name for press, e.g. "Enter"; takes precedence over value.' },
-        x: { type: 'integer', description: 'Screenshot pixel X (fallback addressing for click/swipe start, or the wheel point for scroll).' },
-        y: { type: 'integer', description: 'Screenshot pixel Y (fallback addressing for click/swipe start, or the wheel point for scroll).' },
-        direction: { type: 'string', enum: ['up', 'down', 'left', 'right'], description: 'Direction for scroll (default down) / swipe (default up).' },
-        amount: { type: 'integer', description: 'Pixels for scroll (default 400), or distance for swipe (default 300).' },
-        keys: { type: 'array', items: { type: 'string' }, description: 'Key combo for hotkey, e.g. ["cmd","w"].' },
-        durationMs: { type: 'integer', description: 'Swipe duration in milliseconds.' },
-        optionIndex: { type: 'integer', minimum: 0, description: 'select 动作按位置选择选项时的下标（从 0 开始）。' },
+    description: '对目标执行一个动作（click/fill/select/press/scroll/hover/hotkey/swipe/read），返回更新后的元素表与截图。元素可用上个元素表的 index、可见文本或截图像素坐标 x/y 定位（click/hover，全平台）。scroll：无 target 在页面中心滚轮；有 x/y 在换算后的点滚轮；有 target 先滚动到可见再在其可见中心滚轮，可滚动容器与不滚动的 onWheel 浮层都能收到真实滚轮（目标不可滚动不算错误）。read 返回目标（省略时为文档滚动根）的结构化只读状态：完整 textContent/innerText（超出以 `truncated` 标记）、白名单属性/状态（password 值已脱敏）、滚动指标含 `distanceToBottom`、`rect`、`visible`、`inViewport`；不执行 JS 表达式。`settleMs` 在动作后、重读元素表前等待；web/CDP 还会等待有界 double-rAF 帧，使单帧更新默认可见。',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {
+        runId: { type: 'string', description: '要操作的 run；默认唯一的活动 run。' },
+        action: { type: 'string', enum: ACT_ACTION_NAMES, description: '动作：click/fill/select/press/scroll/hover/hotkey/swipe/read，或 run 级 viewport/colorScheme/goto（仅 web/cdp）。' },
+        target: { type: 'string', description: '上个元素表的 index，或可见文本/CSS 选择器。press/hotkey/坐标 swipe/页面 scroll 不用；read 省略时读文档根。' },
+        value: { type: 'string', description: 'fill 文本、select 的选项值或标签、press 键名（如 Tab、Enter）。' },
+        key: { type: 'string', description: 'press 键名（如 "Enter"）；优先于 value。' },
+        x: { type: 'integer', description: '截图像素 X（click/swipe 起点的后备定位，或 scroll 的滚轮点）。' },
+        y: { type: 'integer', description: '截图像素 Y（click/swipe 起点的后备定位，或 scroll 的滚轮点）。' },
+        direction: { type: 'string', enum: DIRECTIONS, description: 'scroll（默认 down）/swipe（默认 up）方向。' },
+        amount: { type: 'integer', description: 'scroll 像素（默认 400）或 swipe 距离（默认 300）。' },
+        keys: { type: 'array', items: { type: 'string' }, description: 'hotkey 组合键，如 ["cmd","w"]。' },
+        durationMs: { type: 'integer', description: 'swipe 持续毫秒。' },
+        optionIndex: { type: 'integer', minimum: 0, description: 'select 按位置选选项的下标（从 0 起）。' },
         refresh: { type: 'boolean', description: '动作后强制刷新元素树。' },
-        settleMs: { type: 'integer', minimum: 0, maximum: 10000, description: '动作后等待的毫秒数（0..10000），在重新读取元素表之前生效；默认 0。' },
-        viewport: { type: 'string', enum: ['desktop', 'tablet', 'mobile'], description: 'action "viewport" 的预设视口；与 width/height 互斥。' },
-        width: { type: 'integer', minimum: 1, maximum: 8192, description: 'action "viewport" 的显式宽度（1..8192），需与 height 同时提供。' },
-        height: { type: 'integer', minimum: 1, maximum: 8192, description: 'action "viewport" 的显式高度（1..8192），需与 width 同时提供。' },
-        colorScheme: { type: 'string', enum: ['light', 'dark'], description: 'action "colorScheme" 要切换的配色方案（web/cdp）。' },
-        url: { type: 'string', description: 'action "goto" 要导航的目标地址（http/https/file/about:blank）。' },
-        includeElements: { type: 'boolean', description: '是否读取并返回元素表；默认 true。false 时不读取，返回 elements: [] 与 elementsOmitted: true。' },
-        screenshot: { type: 'string', enum: [...SHOT_SCREENSHOTS], description: '动作后截图模式：viewport（默认）、full 或 none（不截屏，返回 shots: []）。' },
+        settleMs: { type: 'integer', minimum: 0, maximum: 10000, description: '动作后等待毫秒，在重读元素表前生效；默认 0。' },
+        viewport: { type: 'string', enum: VIEWPORT_NAMES, description: 'action "viewport" 的预设视口；与 width/height 互斥。' },
+        width: { type: 'integer', minimum: 1, maximum: 8192, description: 'action "viewport" 显式宽度，须与 height 同时提供。' },
+        height: { type: 'integer', minimum: 1, maximum: 8192, description: 'action "viewport" 显式高度，须与 width 同时提供。' },
+        colorScheme: { type: 'string', enum: COLOR_SCHEMES, description: 'action "colorScheme" 切换的配色（web/cdp）。' },
+        url: { type: 'string', description: 'action "goto" 导航地址（http/https/file/about:blank）。' },
+        includeElements: { type: 'boolean', description: '是否读取并返回元素表；默认 true。false 时返回 elements: [] 与 elementsOmitted: true。' },
+        screenshot: { type: 'string', enum: SHOT_SCREENSHOTS, description: '动作后截图：viewport（默认）/full/none（不截屏，shots: []）。' },
         inlineImages: { type: 'boolean', description: '是否把截图内联为 base64 图片块；默认 true。' },
-        timeBudgetMs: { type: 'integer', minimum: 0, maximum: 600000, description: '整个调用的壁钟预算毫秒；默认 20000，0 表示不限制。' },
+        timeBudgetMs: { type: 'integer', minimum: 0, maximum: 600000, description: '整次调用壁钟预算毫秒；默认 20000，0 不限制。' },
       },
       required: ['action'],
     },
   },
   {
     name: 'ux_stress',
-    description:
-      'Stress one control and report what actually happened, without judging wording: rapid-click (submissions a '
-      + 'burst produced and whether a loading/disabled state appeared), long-input (characters the field kept), '
-      + 'empty-submit (whether an emptied required form reached the network), and rotate (mobile only: rotate the '
-      + 'device and re-check layout). Undecidable dimensions come back under `inconclusive`.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        runId: { type: 'string', description: 'Run to stress; defaults to the only active run.' },
-        selector: { type: 'string', description: 'Element index or visible text of the control to stress. Not required for "rotate".' },
-        mode: { type: 'string', enum: [...STRESS_MODES], description: 'Which stress to apply.' },
-        times: { type: 'integer', description: 'Clicks for rapid-click; defaults to 10.' },
-        length: { type: 'integer', description: 'Characters for long-input; defaults to 2000.' },
-        screenshot: { type: 'string', enum: [...SHOT_SCREENSHOTS], description: '压测后截图模式：viewport（默认）、full 或 none（不截屏，返回 shots: []）。' },
+    description: '压测单个控件并报告实际结果，不评判文案：rapid-click（连点产生多少次提交、是否出现 loading/disabled）、long-input（字段保留字符数）、empty-submit（清空必填表单后是否仍请求网络）、rotate（仅移动端：旋转设备并复查布局）。无法判定的维度列入 `inconclusive`。',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {
+        runId: { type: 'string', description: '要压测的 run；默认唯一的活动 run。' },
+        selector: { type: 'string', description: '压测控件的 index 或可见文本；"rotate" 不需要。' },
+        mode: { type: 'string', enum: STRESS_MODES, description: '压测模式。' },
+        times: { type: 'integer', description: 'rapid-click 点击次数；默认 10。' },
+        length: { type: 'integer', description: 'long-input 字符数；默认 2000。' },
+        screenshot: { type: 'string', enum: SHOT_SCREENSHOTS, description: '压测后截图：viewport（默认）/full/none（不截屏，shots: []）。' },
         inlineImages: { type: 'boolean', description: '是否把截图内联为 base64 图片块；默认 true。' },
       },
       required: ['mode'],
@@ -688,99 +636,45 @@ export const MCP_TOOLS: readonly McpTool[] = [
   },
   {
     name: 'ux_run_flow',
-    description:
-      'Replay a fixed sequence of steps against one run and collect per-step evidence, so the same flow can be run '
-      + 'before and after a fix and the two probe results compared. Pass either inline `steps` (against an existing run) '
-      + 'or a `flowPath` JSON file; without a runId a flow file gets its own isolated run that is closed at the end. '
-      + '`vars` fills {{placeholders}} in either form. Every step screenshot is written to disk; only the last few are '
-      + 'inlined. Stops at the first failure unless stopOnFailure is false. Steps support goto, viewport, colorScheme, '
-      + 'click/fill/select/press/scroll/hover/hotkey/swipe/read, rotate, wait and assert; a read step carries its '
-      + 'structured state on that step\'s `read` field.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        runId: {
-          type: 'string',
-          description: 'Run to drive. With inline steps it defaults to the only active run; with flowPath and no runId a dedicated run is created and closed.',
-        },
-        targetType: { type: 'string', enum: ['web', 'cdp', 'desktop', 'android', 'ios'], description: 'Expected target type for inline steps; overrides the flow file header when a flowPath is used.' },
-        steps: { type: 'array', items: { type: 'object' }, description: 'Inline steps: name, action, and the fields that action needs. Exactly one of steps/flowPath.' },
-        flowPath: { type: 'string', description: 'Flow file path (~ allowed). Exactly one of steps/flowPath.' },
-        vars: { type: 'object', description: 'Values for {{placeholder}} interpolation in either steps or the flow file.' },
-        networkMode: {
-          type: 'string',
-          enum: ['live', 'record', 'replay'],
-          description: 'Network mode for the run this call creates; defaults to the flow file networkPolicy. Not allowed with an existing runId.',
-        },
-        harPath: { type: 'string', description: 'HAR path, overriding the flow file harFile.' },
-        profileName: { type: 'string', description: 'Named profile for the run this call creates; omit for an isolated temporary profile.' },
-        headed: { type: 'boolean', description: 'Show the browser window for the run this call creates.' },
-        stopOnFailure: { type: 'boolean', description: 'Stop at the first failed step; defaults to true.' },
-        timeBudgetMs: {
-          type: 'integer',
-          minimum: 0,
-          maximum: 600000,
-          description: '整个调用（含建跑开销）的壁钟预算毫秒；默认 45000，0 表示不限制。触及预算时优雅收尾并返回 status "partial"、truncatedByTimeBudget 与 nextStepIndex，已完成步骤保留。',
-        },
-        fromStep: {
-          type: 'integer',
-          minimum: 0,
-          description: '从第几步开始执行（0 起，默认 0）；与已有 runId 一起用于从 partial 的 nextStepIndex 续跑。',
-        },
-      },
-    },
+    description: '对同一 run 回放固定步骤序列并收集每步证据，便于修复前后对比探针结果。传内联 `steps`（作用于已有 run）或 `flowPath` JSON 文件；不传 runId 时 flow 文件会自建隔离 run 并在结束时关闭。`vars` 为两种形式填充 {{placeholders}}。每步截图都落盘，仅最后几张内联。默认首个失败即停止，stopOnFailure: false 可继续。步骤支持 goto、viewport、colorScheme、click/fill/select/press/scroll/hover/hotkey/swipe/read、rotate、wait、assert；a read step carries its structured state on that step\'s `read` field.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {
+        runId: { type: 'string', description: '要驱动的 run。内联 steps 默认唯一活动 run；flowPath 且无 runId 时自建并关闭专用 run。' },
+        targetType: { type: 'string', enum: TARGET_KINDS, description: '内联 steps 的期望目标类型；flowPath 时覆盖文件头。' },
+        steps: { type: 'array', items: { type: 'object' }, description: '内联步骤：name、action 及该 action 所需字段。steps 与 flowPath 二选一。' },
+        flowPath: { type: 'string', description: 'flow 文件路径（支持 ~）。steps 与 flowPath 二选一。' },
+        vars: { type: 'object', description: '{{placeholder}} 插值变量，两种形式通用。' },
+        networkMode: { type: 'string', enum: NETWORK_MODES, description: '本次调用新建 run 的网络模式；默认取 flow 文件 networkPolicy。已有 runId 时不允许。' },
+        harPath: { type: 'string', description: 'HAR 路径，覆盖 flow 文件 harFile。' },
+        profileName: { type: 'string', description: '本次调用新建 run 的命名 profile；省略用隔离临时 profile。' },
+        headed: { type: 'boolean', description: '本次调用新建 run 显示浏览器窗口。' },
+        stopOnFailure: { type: 'boolean', description: '首个失败步骤即停止；默认 true。' },
+        timeBudgetMs: { type: 'integer', minimum: 0, maximum: 600000, description: '整次调用（含建跑开销）壁钟预算毫秒；默认 45000，0 不限制。触及时优雅收尾并返回 status "partial"、truncatedByTimeBudget、nextStepIndex，保留已完成步骤。' },
+        fromStep: { type: 'integer', minimum: 0, description: '从第几步开始（0 起，默认 0）；与已有 runId 一起从 partial 的 nextStepIndex 续跑。' },
+    } },
   },
   {
     name: 'ux_run_suite',
-    description:
-      'Run a regression suite of flow files. Each file gets its own isolated run (its own temporary profile, opened and '
-      + 'closed in turn), and one failing file never stops the next. Files marked `skip: true` are reported as skipped. '
-      + 'A file that declares networkPolicy "har-replay" replays its HAR offline; any request the HAR does not hold is '
-      + 'reported in replayMisses and fails that file. Returns a per-file summary with no inline images. Prefer an explicit '
-      + 'flowPaths list or an include filter for on-demand regressions; a large flowsDir is guarded by maxFlows (default 10).',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        flowsDir: { type: 'string', description: 'Directory of *.json flow files, run in file-name order. Exactly one of flowsDir/flowPaths.' },
-        flowPaths: { type: 'array', items: { type: 'string' }, description: 'Explicit ordered flow file paths. Exactly one of flowsDir/flowPaths.' },
-        vars: { type: 'object', description: 'Values for {{placeholder}} interpolation in every flow file.' },
-        networkMode: {
-          type: 'string',
-          enum: ['live', 'record', 'replay'],
-          description: 'Override the network mode for every flow; defaults to each file networkPolicy.',
-        },
-        profileName: { type: 'string', description: 'Named profile reused by each file in turn (the lock is released between files).' },
-        headed: { type: 'boolean', description: 'Show the browser window; defaults to the plugin setting.' },
-        stopOnFailure: { type: 'boolean', description: 'Stop a single file at its first failed step; other files still run.' },
-        timeBudgetMs: {
-          type: 'integer',
-          minimum: 0,
-          maximum: 600000,
-          description: '整个套件的壁钟预算毫秒；默认 45000，0 表示不限制。按文件边界检查：时间不足则不启动下一个文件，未启动文件列入 remainingFlows，返回 status "partial"。',
-        },
-        fromFlow: {
-          type: ['integer', 'string'],
-          description: '从哪个文件开始（0 起索引或文件名，默认 0）；用于从 partial 的 nextFlowIndex 继续。',
-        },
+    description: '运行 flow 文件回归套件。每个文件独立 run（各自临时 profile，依次开关），单个失败不阻断后续；`skip: true` 的文件记为 skipped。声明 networkPolicy "har-replay" 的文件离线回放 HAR，HAR 未包含的请求列入 replayMisses 并使该文件失败。返回按文件汇总，不含内联图片。按需回归优先显式传 flowPaths 或 include；大 flowsDir 受 maxFlows（默认 10）保护。',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {
+        flowsDir: { type: 'string', description: '*.json flow 文件目录，按文件名顺序运行。flowsDir 与 flowPaths 二选一。' },
+        flowPaths: { type: 'array', items: { type: 'string' }, description: '显式有序 flow 文件路径列表。flowsDir 与 flowPaths 二选一。' },
+        vars: { type: 'object', description: '每个 flow 文件通用的 {{placeholder}} 插值变量。' },
+        networkMode: { type: 'string', enum: NETWORK_MODES, description: '覆盖所有 flow 的网络模式；默认取各文件 networkPolicy。' },
+        profileName: { type: 'string', description: '各文件依次复用的命名 profile（文件间释放锁）。' },
+        headed: { type: 'boolean', description: '显示浏览器窗口；默认取插件设置。' },
+        stopOnFailure: { type: 'boolean', description: '单文件首个失败步骤即停止；其他文件继续运行。' },
+        timeBudgetMs: { type: 'integer', minimum: 0, maximum: 600000, description: '整套件壁钟预算毫秒；默认 45000，0 不限制。按文件边界检查：时间不足则不启动下一文件，未启动文件列入 remainingFlows，返回 status "partial"。' },
+        fromFlow: { type: ['integer', 'string'], description: '从哪个文件开始（0 起索引或文件名，默认 0）；用于从 partial 的 nextFlowIndex 继续。' },
         include: { type: 'array', items: { type: 'string' }, description: '只保留相对路径/文件名命中任一者（大小写不敏感子串或简易 * / ? glob）。' },
-        exclude: { type: 'array', items: { type: 'string' }, description: '剔除相对路径/文件名命中任一者；优先级高于 include。' },
-        maxFlows: { type: 'integer', minimum: 1, maximum: 200, description: 'flowsDir 发现后最多执行的剧本数，默认 10；超过时直接报错而非误跑。flowPaths 仅当调用方显式传值时才对其校验。' },
-      },
-    },
+        exclude: { type: 'array', items: { type: 'string' }, description: '剔除相对路径/文件名命中任一者；优先于 include。' },
+        maxFlows: { type: 'integer', minimum: 1, maximum: 200, description: 'flowsDir 发现后最多执行的剧本数，默认 10；超出直接报错而非误跑。flowPaths 仅在显式传值时校验。' },
+    } },
   },
   {
     name: 'ux_report',
-    description:
-      'Write a graded (P0/P1) HTML report plus findings.json for the current run and return the absolute local '
-      + 'paths. Pass the findings you want recorded; the report escapes everything. The header names the platform, '
-      + 'target and viewport.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        runId: { type: 'string', description: 'Run to report on; defaults to the only active run.' },
+    description: '为当前 run 写入分级（P0/P1）HTML 报告与 findings.json，返回其绝对本地路径。传入要记录的 findings；报告对所有内容做转义。页头注明平台、目标与视口。',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {
+        runId: { type: 'string', description: '要出报告的 run；默认唯一活动 run。' },
         findings: {
           type: 'array',
           items: {
@@ -795,7 +689,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
             },
             required: ['severity', 'title'],
           },
-          description: 'Array of {severity, title, evidence, probe?, selector?}. Pass probe through from ux_probe so the report names the check that found the issue; it defaults to "report" when omitted.',
+          description: '数组 {severity, title, evidence, probe?, selector?}。把 ux_probe 的 probe 原样传入以标明发现检查项；省略时默认 "report"。',
         },
         inconclusive: {
           type: 'array',
@@ -812,7 +706,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
             },
             required: ['probe', 'reason', 'count'],
           },
-          description: 'Array of {probe, reason, count} for checks that could not decide; title/selector/note are optional context.',
+          description: '无法判定检查的数组 {probe, reason, count}；title/selector/note 为可选上下文。',
         },
       },
       required: ['findings'],
@@ -820,18 +714,11 @@ export const MCP_TOOLS: readonly McpTool[] = [
   },
   {
     name: 'ux_close',
-    description:
-      'Close one audit run and release its resources (browser profile lock / CDP attach / adb forward / logcat), or '
-      + 'every run with all: true. A run whose networkMode was "record" writes its sanitized HAR on close. Call this '
-      + 'when an audit is finished; an idle run also closes itself after the configured idle timeout.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        runId: { type: 'string', description: 'Run to close; defaults to the only active run.' },
-        all: { type: 'boolean', description: 'Close every active run; defaults to false.' },
-      },
-    },
+    description: '关闭一个审计 run 并释放资源（浏览器 profile 锁 / CDP attach / adb forward / logcat），或用 all: true 关闭全部。networkMode 为 "record" 的 run 在关闭时写入脱敏 HAR。审计结束时调用；空闲 run 也会在配置的 idle timeout 后自动关闭。',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {
+        runId: { type: 'string', description: '要关闭的 run；默认唯一活动 run。' },
+        all: { type: 'boolean', description: '关闭全部活动 run；默认 false。' },
+    } },
   },
 ]
 
