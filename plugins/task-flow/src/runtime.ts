@@ -32,6 +32,7 @@ import {
   inspectCleanup,
   inspectionHasWorktreeRisk,
   inspectionNeedsCloseout,
+  openDescendantTargets,
   type BotTarget,
   type ChatCleanupFacts,
   type CleanupIo,
@@ -1993,6 +1994,9 @@ function sanitizeCardCleanup(raw: Record<string, unknown>): NonNullable<StoredCa
   if (unboundAt !== null) cleanup.unboundAt = unboundAt
   else delete cleanup.unboundAt
 
+  if (typeof raw.blockedBySafety === 'boolean') cleanup.blockedBySafety = raw.blockedBySafety
+  else delete cleanup.blockedBySafety
+
   if (typeof raw.orchestratorRootClosed === 'boolean') {
     cleanup.orchestratorRootClosed = raw.orchestratorRootClosed
   } else delete cleanup.orchestratorRootClosed
@@ -2041,6 +2045,24 @@ export function sanitizeCardStates(raw: unknown): Record<string, StoredCardState
     const archivedAt = cardStampOf(value.archivedAt)
     if (archivedAt !== null) card.archivedAt = archivedAt
     else delete card.archivedAt
+    if (isPlainRecord(value.unbindHandoff)) {
+      const operationKey = cardTextOf(value.unbindHandoff.operationKey)
+      const requestId = cardTextOf(value.unbindHandoff.requestId)
+      const handoffState = value.unbindHandoff.state
+      const updatedAt = cardStampOf(value.unbindHandoff.updatedAt)
+      if (
+        operationKey.length > 0 &&
+        requestId.length > 0 &&
+        (handoffState === 'sending' || handoffState === 'sent') &&
+        updatedAt !== null
+      ) {
+        card.unbindHandoff = { operationKey, requestId, state: handoffState, updatedAt }
+      } else {
+        delete card.unbindHandoff
+      }
+    } else {
+      delete card.unbindHandoff
+    }
     if (isPlainRecord(value.cleanup)) card.cleanup = sanitizeCardCleanup(value.cleanup)
     else delete card.cleanup
     out[cardId] = card as unknown as StoredCardState
@@ -2983,6 +3005,7 @@ function sameCleanup(
     pendingChatIds: left.pendingChatIds ?? [],
     closeIssues: left.closeIssues ?? null,
     unboundSent: left.unboundSent ?? null,
+    blockedBySafety: left.blockedBySafety ?? null,
     orchestratorRootClosed: left.orchestratorRootClosed ?? null,
     orchestratorCloseNote: left.orchestratorCloseNote ?? null,
   })
@@ -2991,6 +3014,7 @@ function sameCleanup(
     pendingChatIds: right.pendingChatIds ?? [],
     closeIssues: right.closeIssues ?? null,
     unboundSent: right.unboundSent ?? null,
+    blockedBySafety: right.blockedBySafety ?? null,
     orchestratorRootClosed: right.orchestratorRootClosed ?? null,
     orchestratorCloseNote: right.orchestratorCloseNote ?? null,
   })
@@ -7128,8 +7152,21 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   const cardState = (cardId: string): StoredCardState => stored.cards[cardId] ?? {}
 
-  const setCardState = async (cardId: string, next: StoredCardState): Promise<void> => {
-    stored = { ...stored, cards: { ...stored.cards, [cardId]: next } }
+  const setCardState = async (
+    cardId: string,
+    next: StoredCardState,
+    options?: { clearUnbindHandoff?: boolean },
+  ): Promise<void> => {
+    const current = stored.cards[cardId]
+    // Cleanup updates built from an older card read must never erase a newer persisted unbind marker.
+    // Drag-out and failed reservations opt out explicitly so a fresh binding cycle can unbind again.
+    const merged =
+      !options?.clearUnbindHandoff &&
+      !Object.prototype.hasOwnProperty.call(next, 'unbindHandoff') &&
+      current?.unbindHandoff
+        ? { ...next, unbindHandoff: current.unbindHandoff }
+        : next
+    stored = { ...stored, cards: { ...stored.cards, [cardId]: merged } }
     await persist(['cards'])
   }
 
@@ -8388,7 +8425,18 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   /** The finish-line自治 unbind: tell the secretary to silently drop every binding row for this session
    *  (and, for a non-Home session, to settle its own open Items). */
-  const sendUnbind = async (card: BoardCard, snapshot: Snapshot): Promise<boolean> => {
+  const unbindOperationKeyFor = (cardId: string, sessionId: string | null | undefined): string => {
+    const normalizedCard = normalizeSessionId(cardId) ?? cardId.trim().toLowerCase()
+    const rawSession = (sessionId ?? cardId).trim()
+    const normalizedSession = normalizeSessionId(rawSession) ?? rawSession.toLowerCase()
+    return `${normalizedCard}::${normalizedSession}`
+  }
+
+  const sendUnbind = async (
+    card: BoardCard,
+    snapshot: Snapshot,
+    requestId?: string,
+  ): Promise<boolean> => {
     const bot = orchestratorBotNameFor(card, snapshot)
     if (!bot) return false
     const sessionId = card.orchestratorChatId
@@ -8450,14 +8498,17 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     // A Home chat, or a card whose tree we cannot inspect (undefined), is conservatively left with the
     // delete-bindings-only instruction so a Home chat's Items are never touched.
     const settleOpenItems = lastTrees.get(card.cardId)?.root.home === false
-    const sent = await sendHandoffReliable({
-      bot,
-      chat: sessionId,
-      subject: `${UNBIND_MARKER} 清理全部绑定`,
-      body: buildUnbindBody(sessionId, settleOpenItems),
-      type: 'handoff',
-      payload: JSON.stringify({ kind: 'unbind', sessionId, settleOpenItems }),
-    })
+    const sent = await sendHandoffReliable(
+      {
+        bot,
+        chat: sessionId,
+        subject: `${UNBIND_MARKER} 清理全部绑定`,
+        body: buildUnbindBody(sessionId, settleOpenItems),
+        type: 'handoff',
+        payload: JSON.stringify({ kind: 'unbind', sessionId, settleOpenItems }),
+      },
+      requestId ? { requestId } : undefined,
+    )
     return sent.ok
   }
 
@@ -8676,56 +8727,161 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   }
 
   /**
+   * The single `[task-flow:unbind]` transition entry. The stable card/session operation key and its
+   * deterministic host request id are persisted BEFORE the send; a cleanup object rebuild, a stale
+   * `sameCleanup` read or a concurrent re-entry can therefore never dispatch the same handoff twice.
+   * A real failure/throw clears the reservation so the next poll/retry can send again.
+   */
+  const transitionUnbind = async (
+    cardId: string,
+    snapshot: Snapshot,
+    options?: { pendingChatIds?: string[] },
+  ): Promise<{ status: 'sent' | 'alreadySent' | 'failed' | 'skipped'; justSent: boolean }> => {
+    if ((options?.pendingChatIds?.length ?? 0) > 0) return { status: 'skipped', justSent: false }
+    if (unbindingCards.has(cardId)) return { status: 'skipped', justSent: false }
+    const state = cardState(cardId)
+    const cleanup = state.cleanup
+    if (!cleanup) return { status: 'skipped', justSent: false }
+    // Only a cleanup that actually issued the close commands (cleaning) or finished reclaiming may
+    // unbind: a delegated closeout (`closing_out`) with an empty list still has work pending.
+    if (cleanup.state !== 'cleaning' && cleanup.state !== 'reclaimed') {
+      return { status: 'skipped', justSent: false }
+    }
+    const card = snapshot.cards.find((candidate) => candidate.cardId === cardId)
+    if (!card) return { status: 'skipped', justSent: false }
+    const operationKey = unbindOperationKeyFor(card.cardId, card.orchestratorChatId ?? card.cardId)
+    if (cleanup.unboundSent) {
+      // Legacy rows only carry `cleanup.unboundSent`; backfill the card-level marker once so a later
+      // cleanup rebuild cannot forget the delivered handoff.
+      if (state.unbindHandoff?.operationKey !== operationKey || state.unbindHandoff?.state !== 'sent') {
+        await setCardState(cardId, {
+          ...state,
+          unbindHandoff: {
+            operationKey,
+            requestId: state.unbindHandoff?.requestId || `legacy:${operationKey}`,
+            state: 'sent',
+            updatedAt: state.unbindHandoff?.updatedAt ?? cleanup.unboundAt ?? now(),
+          },
+        })
+      }
+      return { status: 'alreadySent', justSent: false }
+    }
+    const existing =
+      state.unbindHandoff?.operationKey === operationKey ? state.unbindHandoff : undefined
+    if (existing?.state === 'sent') {
+      // The cleanup object was rebuilt after a confirmed send: remember `unboundSent` on the new
+      // cleanup record without ever re-dispatching the handoff.
+      const latest = cardState(cardId)
+      if (latest.cleanup && latest.unbindHandoff?.requestId === existing.requestId) {
+        await setCardState(cardId, {
+          ...latest,
+          cleanup: {
+            ...latest.cleanup,
+            unboundSent: true,
+            unboundAt: latest.cleanup.unboundAt ?? existing.updatedAt,
+          },
+        })
+      }
+      return { status: 'alreadySent', justSent: false }
+    }
+    // Claim re-entry synchronously before the first await.
+    unbindingCards.add(cardId)
+    try {
+      const before = cardState(cardId)
+      if (!before.cleanup) return { status: 'skipped', justSent: false }
+      const requestId =
+        existing?.state === 'sending' && existing.requestId.length > 0
+          ? existing.requestId
+          : randomUUID()
+      await setCardState(cardId, {
+        ...before,
+        unbindHandoff: {
+          operationKey,
+          requestId,
+          state: 'sending',
+          updatedAt: now(),
+        },
+      })
+      const reserved = cardState(cardId)
+      if (
+        !reserved.cleanup ||
+        reserved.unbindHandoff?.requestId !== requestId ||
+        reserved.unbindHandoff.operationKey !== operationKey
+      ) {
+        return { status: 'skipped', justSent: false }
+      }
+      let ok = false
+      try {
+        ok = await sendUnbind(card, snapshot, requestId)
+      } catch (error) {
+        orca.log(
+          `task-flow: 解绑通知发送异常（卡片 ${cardId}）：${error instanceof Error ? error.message : String(error)}`,
+        )
+        ok = false
+      }
+      if (!ok) {
+        const latest = cardState(cardId)
+        if (latest.unbindHandoff?.requestId === requestId) {
+          const { unbindHandoff: _drop, ...rest } = latest
+          await setCardState(cardId, rest, { clearUnbindHandoff: true })
+        }
+        return { status: 'failed', justSent: false }
+      }
+      const latest = cardState(cardId)
+      if (
+        !latest.cleanup ||
+        latest.unbindHandoff?.requestId !== requestId ||
+        latest.unbindHandoff.operationKey !== operationKey
+      ) {
+        // A drag-out or fresh binding took the card while the mail was in flight; never resurrect it.
+        return { status: 'skipped', justSent: false }
+      }
+      const sentAt = now()
+      await setCardState(cardId, {
+        ...latest,
+        unbindHandoff: {
+          operationKey,
+          requestId,
+          state: 'sent',
+          updatedAt: sentAt,
+        },
+        cleanup: { ...latest.cleanup, unboundSent: true, unboundAt: sentAt },
+      })
+      return { status: 'sent', justSent: true }
+    } finally {
+      unbindingCards.delete(cardId)
+    }
+  }
+
+  /**
    * The 收尾闭环「无下游剩余」联动：when a cleanup either sent every close command and left no
    * downstream behind (nothing to wait on), fire the one-time unbind so the secretary forgets the
-   * session. Guarded by `unboundSent` so a repeated poll can never re-mail it.
+   * session. All sends go through {@link transitionUnbind}.
    */
   const maybeUnbindAfterCleanup = async (
     cardId: string,
     snapshot: Snapshot,
     pendingChatIds: string[],
   ): Promise<void> => {
-    if (pendingChatIds.length > 0) return
-    // A concurrent poll or a manual finish may be mailing the same unbind: one at a time per card.
-    if (unbindingCards.has(cardId)) return
-    const state = cardState(cardId)
-    if (!state.cleanup || state.cleanup.unboundSent) return
-    // Only a cleanup that actually issued the close commands (cleaning) or finished reclaiming may
-    // unbind: a delegated closeout (`closing_out`) with an empty list still has work pending.
-    if (state.cleanup.state !== 'cleaning' && state.cleanup.state !== 'reclaimed') return
+    const result = await transitionUnbind(cardId, snapshot, { pendingChatIds })
+    if (result.status !== 'sent' && result.status !== 'alreadySent') return
+    const latest = cardState(cardId)
+    if (!latest.cleanup || latest.cleanup.state !== 'reclaimed') return
+    if (latest.cleanup.orchestratorRootClosed || latest.cleanup.orchestratorCloseNote) return
     const card = snapshot.cards.find((candidate) => candidate.cardId === cardId)
     if (!card) return
-    const atSend = state.cleanup
-    unbindingCards.add(cardId)
-    try {
-      if (!(await sendUnbind(card, snapshot))) return
-      // The mail is async: re-read before writing `unboundSent`. A drag out of「已完成」or a new
-      // cleanup that landed meanwhile owns the card now, and this stale pass must not overwrite it.
-      const latest = cardState(cardId)
-      if (!latest.cleanup || !sameCleanup(latest.cleanup, atSend)) return
-      await setCardState(cardId, {
-        ...latest,
-        cleanup: { ...latest.cleanup, unboundSent: true, unboundAt: now() },
-      })
-      if (latest.cleanup.state === 'reclaimed') {
-        const outcome = await closeOrchestratorRootAfterReclaim(card, snapshot)
-        if (outcome.closed || outcome.note) {
-          const after = cardState(cardId)
-          if (after.cleanup && sameCleanup(after.cleanup, atSend)) {
-            await setCardState(cardId, {
-              ...after,
-              cleanup: {
-                ...after.cleanup,
-                ...(outcome.closed ? { orchestratorRootClosed: true } : {}),
-                ...(outcome.note ? { orchestratorCloseNote: outcome.note } : {}),
-              },
-            })
-          }
-        }
-      }
-    } finally {
-      unbindingCards.delete(cardId)
-    }
+    const outcome = await closeOrchestratorRootAfterReclaim(card, snapshot)
+    if (!outcome.closed && !outcome.note) return
+    const after = cardState(cardId)
+    if (!after.cleanup || after.unbindHandoff?.state !== 'sent') return
+    await setCardState(cardId, {
+      ...after,
+      cleanup: {
+        ...after.cleanup,
+        ...(outcome.closed ? { orchestratorRootClosed: true } : {}),
+        ...(outcome.note ? { orchestratorCloseNote: outcome.note } : {}),
+      },
+    })
   }
 
   /**
@@ -8934,10 +9090,93 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return safetyReasons
   }
 
+  const isUnbindInboxMessage = (message: RawInboxMessage): boolean => {
+    const subject = typeof message.subject === 'string' ? message.subject : ''
+    if (subject.includes(UNBIND_MARKER)) return true
+    const body = typeof message.body === 'string' ? message.body : ''
+    if (body.trimStart().startsWith(UNBIND_MARKER)) return true
+    let payload: unknown = message.payload
+    if (typeof payload === 'string') {
+      try {
+        payload = JSON.parse(payload)
+      } catch {
+        payload = null
+      }
+    }
+    return (
+      payload !== null &&
+      typeof payload === 'object' &&
+      !Array.isArray(payload) &&
+      (payload as { kind?: unknown }).kind === 'unbind'
+    )
+  }
+
+  /**
+   * The root chat whose current turn is the one our own `[task-flow:unbind]` handoff just woke. Only
+   * this exact turn is exempt from the running/waiting Agent red line: any real working/waiting root
+   * turn (different `lastAsked`, or no unbind marker) and every downstream Agent still block.
+   */
+  const rootUnbindTurnExempt = (
+    tree: SessionRelationTree,
+    card: BoardCard,
+    cleanup: NonNullable<StoredCardState['cleanup']>,
+    state: StoredCardState,
+  ): string | null => {
+    const rawRootId = tree.root?.chatId ?? card.cardId
+    const rootId = normalizeSessionId(rawRootId) ?? rawRootId.trim().toLowerCase()
+    if (!rootId) return null
+    const operationKey = unbindOperationKeyFor(card.cardId, card.orchestratorChatId ?? rootId)
+    const handoff = state.unbindHandoff
+    const sent =
+      cleanup.unboundSent === true ||
+      (handoff?.operationKey === operationKey && handoff.state === 'sent')
+    if (!sent) return null
+    let rootChat: RawChat | undefined
+    for (const chats of Object.values(lastChatsByBot)) {
+      const hit = chats.find((chat) => (normalizeSessionId(chat.id) ?? chat.id.toLowerCase()) === rootId)
+      if (hit) {
+        rootChat = hit
+        break
+      }
+    }
+    const lastAsked = rootChat?.lastAsked ?? ''
+    if (lastAsked.includes(UNBIND_MARKER)) return rootId
+    // If Orca exposes a different last prompt, this is a real task turn, never exempt.
+    if (lastAsked.trim().length > 0) return null
+    // Fallback for old/partial chat reads: the newest inbound mail addressed to the root must be our
+    // unbind handoff, and the root must show activity at/after the send time.
+    const inbound = lastInbox
+      .filter((message) => (normalizeSessionId(message.to_handle) ?? '') === rootId)
+      .slice()
+      .sort(
+        (left, right) =>
+          mailCreatedAt(left) - mailCreatedAt(right) || String(left.id).localeCompare(String(right.id)),
+      )
+    const latest = inbound.at(-1)
+    if (!latest || !isUnbindInboxMessage(latest)) return null
+    const sentAt =
+      cleanup.unboundAt ?? (handoff?.state === 'sent' ? handoff.updatedAt : undefined)
+    if (sentAt !== undefined) {
+      const activityStamps = [
+        typeof rootChat?.lastActivityAt === 'number' ? rootChat.lastActivityAt : null,
+        typeof rootChat?.lastTurn?.at === 'number' ? rootChat.lastTurn.at : null,
+        ...lastAgents
+          .filter((agent) => (normalizeSessionId(agent.orcaSessionId) ?? '') === rootId)
+          .map((agent) => (typeof agent.updatedAt === 'number' ? agent.updatedAt : null)),
+      ].filter((value): value is number => value !== null && Number.isFinite(value))
+      if (activityStamps.length > 0) {
+        const latestActivity = Math.max(...activityStamps)
+        if (latestActivity < sentAt - 1000) return null
+      }
+    }
+    return rootId
+  }
+
   const cardSafetyFrom = (
     tree: SessionRelationTree,
     targetIds: string[],
     readiness: Record<string, ChatCloseReadiness>,
+    exemptRootChatId: string | null = null,
   ): CardConvergenceSafety => {
     const treeChatIds = new Set(
       tree.nodes.map((node) => normalizeSessionId(node.chatId)).filter((id): id is string => Boolean(id)),
@@ -8945,11 +9184,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const treeActiveWorkers = tree.nodes
       .flatMap((node) => node.workers)
       .filter((worker) => worker.active || normalizeWorkerState(worker.state) === 'working').length
-    const treeRunningAgents = lastAgents.some(
-      (agent) =>
-        treeChatIds.has(normalizeSessionId(agent.orcaSessionId) ?? '') &&
-        agentIsRunningOrWaiting(agent.state),
-    )
+    const treeRunningAgents = lastAgents.some((agent) => {
+      const chatId = normalizeSessionId(agent.orcaSessionId) ?? ''
+      if (exemptRootChatId && chatId === exemptRootChatId) return false
+      return treeChatIds.has(chatId) && agentIsRunningOrWaiting(agent.state)
+    })
     const treeNeedsYou = tree.nodes
       .flatMap((node) => node.items)
       .filter((item) => String(item.status ?? '').trim().toLowerCase().replace(/-/g, '_') === 'needs_you')
@@ -8963,7 +9202,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const fact = readiness[chatId]
       if (!fact) continue
       targetActiveWorkers += fact.activeWorkerCount
-      if (fact.runningOrWaitingAgent) runningOrWaitingAgent = true
+      if (fact.runningOrWaitingAgent && chatId !== exemptRootChatId) runningOrWaitingAgent = true
       for (const id of fact.pendingNeedsYouItemIds) {
         if (!pendingNeedsYouItemIds.includes(id)) pendingNeedsYouItemIds.push(id)
       }
@@ -9000,10 +9239,18 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         expectedCleanup: NonNullable<StoredCardState['cleanup']>
       }
     >()
+    const reclaimedNeedingUnbind: string[] = []
     for (const card of snapshot.cards) {
       const state = cardState(card.cardId)
       if (!state.cleanup) continue
       if (state.cleanup.state === 'reclaimed') {
+        if (!state.cleanup.unboundSent) {
+          const transition = await transitionUnbind(card.cardId, snapshot)
+          if (transition.status === 'sent' || transition.status === 'alreadySent') {
+            // The transition persisted its marker; root close/residual resume on a later refresh.
+            continue
+          }
+        }
         // Root auto-close is attempted on a later refresh, never in the same pass that sent unbind.
         if (
           settings.closeOrchestratorOnReclaim &&
@@ -9171,6 +9418,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           }
           delete nextCleanupBase.closeIssues
           if (advanced.issues.length > 0) nextCleanupBase.closeIssues = advanced.issues
+          delete nextCleanupBase.blockedBySafety
           let nextState: StoredCardState = { ...state, cleanup: nextCleanupBase }
           if (advanced.actions.includes('continue_clean')) {
             const inspection = inspectCleanup({
@@ -9226,15 +9474,32 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       const at = now()
       const rawPending = (cleanup.pendingChatIds ?? []).map((raw) => normalizeSessionId(raw) ?? raw)
       const existingTargets = cleanup.targets ?? {}
+      const residualDescendants = openDescendantTargets(tree)
+      const hasTrackedTargets = rawPending.length > 0 || Object.keys(existingTargets).length > 0
+      const transientSafetyBlocked =
+        cleanup.blockedBySafety === true ||
+        (cleanup.unboundSent === true && cleanup.unboundAt !== undefined && !hasTrackedTargets) ||
+        /(?:运行中或等待回复的 Agent|活跃 Worker|待你拍板的事项|探针失败|仍有未关闭 Item)/.test(
+          cleanup.message ?? '',
+        )
+      if (cleanup.state === 'blocked' && !hasTrackedTargets && !transientSafetyBlocked) {
+        // Legacy closeout/dirty-worktree blocked card with nothing tracked: keep its terminal note.
+        continue
+      }
       const targetIds = new Set<string>(rawPending)
       for (const [key, record] of Object.entries(existingTargets)) {
         const id = normalizeSessionId(record?.chatId || key) ?? (record?.chatId || key)
         if (id) targetIds.add(id)
       }
-      if (targetIds.size === 0 && cleanup.state === 'blocked') {
-        // Legacy blocked card with nothing pending: keep its old terminal note, no fake archive.
-        continue
+      if (
+        cleanup.state === 'cleaning' ||
+        transientSafetyBlocked ||
+        hasTrackedTargets
+      ) {
+        for (const id of Object.keys(residualDescendants)) targetIds.add(id)
       }
+      const extraTargets =
+        Object.keys(residualDescendants).length > 0 ? residualDescendants : undefined
       const dueIds: string[] = []
       for (const chatId of targetIds) {
         const record = existingTargets[chatId] ?? existingTargets[Object.keys(existingTargets).find(
@@ -9263,7 +9528,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         fetchItemsForChat: (botId, chatId) => fetchItemsForChatVia(client, botId, chatId),
         fetchUnreadForChat: (chatId) => fetchUnreadForChatVia(client, chatId),
       })
-      const cardSafety = cardSafetyFrom(tree, dueIds, readiness)
+      const unbindExemptRoot = rootUnbindTurnExempt(tree, card, cleanup, cardState(card.cardId))
+      const cardSafety = cardSafetyFrom(tree, dueIds, readiness, unbindExemptRoot)
       const chatFactsByChat: Record<string, ChatCleanupFacts> = {}
       const lastActivityByChat = new Map<string, number | null>()
       const lastTurnByChat = new Map<string, RawChat['lastTurn']>()
@@ -9300,6 +9566,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         chatsClosed: closedMap,
         readiness,
         cardSafety,
+        ...(extraTargets ? { extraTargets } : {}),
         chatFacts: chatFactsByChat,
         gitProbes: {},
         worktreePaths: [],
@@ -9361,6 +9628,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         chatsClosed: closedMap,
         readiness,
         cardSafety,
+        ...(extraTargets ? { extraTargets } : {}),
         chatFacts: chatFactsByChat,
         cleanupSent,
         ...(closeResults ? { closeResults } : {}),
@@ -9407,6 +9675,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       }
       delete nextCleanupBase.closeIssues
       if (advanced.issues.length > 0) nextCleanupBase.closeIssues = advanced.issues
+      if (advanced.state === 'blocked' && advanced.actions.includes('blocked')) {
+        nextCleanupBase.blockedBySafety = true
+      } else {
+        delete nextCleanupBase.blockedBySafety
+      }
       let nextState: StoredCardState = {
         ...state,
         cleanup: nextCleanupBase,
@@ -9421,31 +9694,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         })
       }
       if (advanced.actions.includes('reclaim')) {
-        let unboundJustSent = false
-        if (!state.cleanup?.unboundSent && !unbindingCards.has(card.cardId)) {
-          const cardRef = snapshot.cards.find((candidate) => candidate.cardId === card.cardId) ?? card
-          const atSend = state.cleanup
-          unbindingCards.add(card.cardId)
-          try {
-            if (await sendUnbind(cardRef, snapshot)) {
-              const latest = cardState(card.cardId)
-              if (latest.cleanup && sameCleanup(latest.cleanup, atSend)) {
-                unboundJustSent = true
-                nextState = {
-                  ...nextState,
-                  cleanup: {
-                    ...(nextState.cleanup as NonNullable<StoredCardState['cleanup']>),
-                    unboundSent: true,
-                    unboundAt: now(),
-                  },
-                }
-              }
-            }
-          } finally {
-            unbindingCards.delete(card.cardId)
-          }
-        }
-        if (nextState.cleanup?.unboundSent && !unboundJustSent) {
+        if (!state.cleanup?.unboundSent) {
+          // The actual send/reservation runs after this pass commits its reclaimed state, through the
+          // single transition entry so a cleanup rebuild or stale read can never duplicate it.
+          reclaimedNeedingUnbind.push(card.cardId)
+        } else if (nextState.cleanup?.unboundSent) {
           const cardRef = snapshot.cards.find((candidate) => candidate.cardId === card.cardId) ?? card
           const outcome = await closeOrchestratorRootAfterReclaim(cardRef, snapshot)
           if (outcome.closed || outcome.note) {
@@ -9475,12 +9728,16 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     if (pendingCards.size > 0) {
       let nextCards = stored.cards
       for (const [cardId, pending] of pendingCards) {
-        if (!sameCleanup(cardState(cardId).cleanup, pending.expectedCleanup)) {
+        const latestCard = cardState(cardId)
+        if (!sameCleanup(latestCard.cleanup, pending.expectedCleanup)) {
           orca.log(`task-flow: 卡片 ${cardId} 的清理状态已被更新的操作接管，跳过本次写入`)
           continue
         }
         if (nextCards === stored.cards) nextCards = { ...stored.cards }
-        nextCards[cardId] = pending.nextState
+        // Never let a cleanup transition built from an older read erase a newer unbind reservation.
+        nextCards[cardId] = latestCard.unbindHandoff
+          ? { ...pending.nextState, unbindHandoff: latestCard.unbindHandoff }
+          : pending.nextState
         changed = true
       }
       if (changed) {
@@ -9497,6 +9754,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         ...(changed ? (['cards'] as const) : []),
         ...(bindingsChanged ? (['bindings'] as const) : []),
       ])
+    }
+    for (const cardId of reclaimedNeedingUnbind) {
+      const transition = await transitionUnbind(cardId, snapshot)
+      if (transition.status === 'sent' || transition.status === 'alreadySent') changed = true
     }
     return changed || bindingsChanged
   }
@@ -15292,11 +15553,20 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
     if (input.toLane !== 'done') {
       const state = cardState(card.cardId)
-      if (state.archivedAt !== undefined || state.cleanup) {
+      if (
+        state.archivedAt !== undefined ||
+        state.cleanup ||
+        state.unbindHandoff !== undefined
+      ) {
         // Dragging a reclaimed or blocked card back out of「已完成」really undoes it: the stored
-        // cleanup and archive flags go away, so the derived lane takes over again.
-        const { archivedAt: _archived, cleanup: _cleanup, ...rest } = state
-        await setCardState(card.cardId, rest)
+        // cleanup/archive flags and unbind marker go away, so a fresh binding cycle can unbind again.
+        const {
+          archivedAt: _archived,
+          cleanup: _cleanup,
+          unbindHandoff: _unbindHandoff,
+          ...rest
+        } = state
+        await setCardState(card.cardId, rest, { clearUnbindHandoff: true })
       }
       await refresh(false, { bypassGap: true })
       return { ok: true as const, lane: card.lane, requiresInspection: false }
@@ -15394,6 +15664,15 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       if (!id) continue
       normalizedTargets[id] = { ...record, chatId: id }
     }
+    // Retry also rescans the live relation tree: descendants behind an already-closed downstream root
+    // (or a legacy `blocked` row with empty pending/targets) must be closed, not lost forever.
+    const retryTree = lastTrees.get(cardId)
+    if (retryTree) {
+      for (const [id, seed] of Object.entries(openDescendantTargets(retryTree))) {
+        if (normalizedTargets[id]) continue
+        normalizedTargets[id] = { ...seed, chatId: id }
+      }
+    }
     const targetIds = new Set<string>()
     for (const raw of cleanup.pendingChatIds ?? []) {
       const id = normalizeSessionId(raw) ?? raw.trim().toLowerCase()
@@ -15403,6 +15682,12 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const hasQuarantined = Object.values(normalizedTargets).some(
       (record) => record.state === 'quarantined',
     )
+    const transientSafetyBlocked =
+      cleanup.blockedBySafety === true ||
+      (cleanup.unboundSent === true && cleanup.unboundAt !== undefined) ||
+      /(?:运行中或等待回复的 Agent|活跃 Worker|待你拍板的事项|探针失败|仍有未关闭 Item)/.test(
+        cleanup.message ?? '',
+      )
     const allowed =
       cleanup.state === 'cleaning' ||
       cleanup.state === 'blocked' ||
@@ -15416,7 +15701,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         ...(cleanup.message ? { cleanupMessage: cleanup.message } : {}),
       }
     }
-    if (targetIds.size === 0 && !hasQuarantined) {
+    if (
+      targetIds.size === 0 &&
+      !hasQuarantined &&
+      !(cleanup.state === 'blocked' && transientSafetyBlocked)
+    ) {
       return { ok: false, message: '没有待关闭的下游会话', cleanupState: cleanup.state }
     }
     retryingCloseCards.add(cardId)
@@ -15466,6 +15755,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         targets,
       }
       delete nextCleanup.closeIssues
+      delete nextCleanup.blockedBySafety
       stored = {
         ...stored,
         cards: { ...stored.cards, [cardId]: { ...restState, cleanup: nextCleanup } },

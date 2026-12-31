@@ -639,6 +639,20 @@ export type StoredDecision = {
 /** The persisted cleanup/archive state of one card. */
 export type StoredCardState = {
   archivedAt?: number
+  /**
+   * Card/session scoped operation marker for the finish-line `[task-flow:unbind]` handoff. It lives
+   * outside `cleanup` so rebuilding the cleanup transition cannot forget a handoff that was already
+   * reserved or delivered; dragging a card out of「已完成」clears it for a fresh binding cycle.
+   */
+  unbindHandoff?: {
+    /** Stable card/session operation key (`cardId` + normalized orchestrator session id). */
+    operationKey: string
+    /** Deterministic host request id persisted BEFORE the send so retries/crash recovery stay idempotent. */
+    requestId: string
+    /** `sending` is persisted before the host call; `sent` only after the host confirms delivery. */
+    state: 'sending' | 'sent'
+    updatedAt: number
+  }
   cleanup?: {
     state: CleanupState
     mode: CleanupActionMode
@@ -659,6 +673,8 @@ export type StoredCardState = {
     unboundSent?: boolean
     /** When the unbind handoff went out, so the root chat is never closed in the same millisecond. */
     unboundAt?: number
+    /** True when the last blocked state came from the safety redline (not closeout/dirty-worktree blocking). */
+    blockedBySafety?: boolean
     /** Set once the orchestrator root chat was closed (or already closed) after reclaim. */
     orchestratorRootClosed?: boolean
     /** Why Orca refused to close a downstream chat, carried for the board's hint and retry button. */

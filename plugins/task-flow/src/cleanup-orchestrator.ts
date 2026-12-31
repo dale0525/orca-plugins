@@ -840,8 +840,37 @@ export function closeCandidatesFor(input: {
   return out
 }
 
+/**
+ * Open downstream nodes in the current relation tree that are not yet recorded in a cleanup target map.
+ * Used by both the cleanup poll and the one-click retry so descendants left behind by a closed
+ * downstream root (or a legacy `blocked` card with empty targets) are still closed and converged.
+ */
+export function openDescendantTargets(
+  tree: SessionRelationTree,
+): Record<string, CleanupTargetRecord> {
+  const out: Record<string, CleanupTargetRecord> = {}
+  for (const node of tree.nodes) {
+    if (node.depth <= 0 || node.home || node.closed) continue
+    const chatId = normalizeSessionId(node.chatId) ?? node.chatId
+    if (!chatId || out[chatId]) continue
+    out[chatId] = {
+      chatId,
+      ...(node.botName ? { botName: node.botName } : {}),
+      ...(node.chatTitle ? { title: node.chatTitle } : {}),
+      state: 'pending',
+    }
+  }
+  return out
+}
+
 export type AdvanceInput = {
   state: NonNullable<StoredCardState['cleanup']>
+  /**
+   * Open downstream nodes discovered from the relation tree after the cleanup targets were first
+   * persisted (e.g. grandchildren behind an already-closed downstream root). Merged without
+   * overwriting existing target records.
+   */
+  extraTargets?: Record<string, CleanupTargetRecord>
   /**
    * Closed flag per chat id, exactly as the snapshot reports it: `true` only when the chat is explicitly
    * closed (`chat.closed === true`). A pending chat absent from this map is treated as still open, so a
@@ -1127,28 +1156,16 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
     }
   }
 
-  if (
-    input.state.state === 'blocked' &&
-    pendingChatIds.length === 0 &&
-    !input.state.targets &&
-    previousIssues.length === 0
-  ) {
-    return {
-      state: 'blocked',
-      actions: ['none'],
-      message: input.state.message ?? '',
-      pendingChatIds,
-      issues: previousIssues,
-      targets: {},
-      closeChatIds: [],
-      sendCleanup: [],
-      changed: false,
-      isolatedItems: [],
-    }
-  }
-
   if (input.state.state === 'cleaning' || input.state.state === 'blocked') {
     const originalTargets = synthesizeTargets(input.state)
+    for (const [chatId, seed] of Object.entries(input.extraTargets ?? {})) {
+      if (originalTargets[chatId]) continue
+      originalTargets[chatId] = {
+        ...seed,
+        chatId,
+        ...(seed.openItemIds ? { openItemIds: [...seed.openItemIds] } : {}),
+      }
+    }
     const targets: Record<string, CleanupTargetRecord> = {}
     for (const [chatId, record] of Object.entries(originalTargets)) {
       targets[chatId] = {
