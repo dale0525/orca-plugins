@@ -172,6 +172,8 @@ export type SessionNode = {
   /** Distance from the orchestrator chat: 0 is the root. */
   depth: number
   lastActivityAt: number | null
+  /** Structured last-turn state of this chat, when Orca reports it. */
+  lastTurn?: RawChat['lastTurn']
   items: ItemNode[]
   /** Item 列表是否读取成功；读取失败时下游交付态判定须 fail-safe，绝不误判已交付。 */
   itemsKnown?: boolean
@@ -636,6 +638,23 @@ export type StoredDecision = {
   dismissNotified?: boolean
 }
 
+/** One persisted unbind reservation/receipt record, keyed by operation key. */
+export type UnbindHandoffRecord = {
+  /** Stable card/session/scope operation key (`cardId` + session + whole/target scope). */
+  operationKey: string
+  /** Deterministic host request id persisted BEFORE the send so retries/crash recovery stay idempotent. */
+  requestId: string
+  /** Stable reservation cycle id, so an old unresolved pending row can never override a new cycle. */
+  cycleId?: string
+  /** `sending` is persisted before the host call; `sent` only after the host confirms delivery. */
+  state: 'sending' | 'sent' | 'skipped'
+  updatedAt: number
+  /** Local send timestamp persisted with the receipt evidence for the self-triggered turn exemption. */
+  sentAt?: number
+  /** Host receipt message id persisted with the receipt evidence. */
+  messageId?: string
+}
+
 /** The persisted cleanup/archive state of one card. */
 export type StoredCardState = {
   archivedAt?: number
@@ -644,15 +663,9 @@ export type StoredCardState = {
    * outside `cleanup` so rebuilding the cleanup transition cannot forget a handoff that was already
    * reserved or delivered; dragging a card out of「已完成」clears it for a fresh binding cycle.
    */
-  unbindHandoff?: {
-    /** Stable card/session operation key (`cardId` + normalized orchestrator session id). */
-    operationKey: string
-    /** Deterministic host request id persisted BEFORE the send so retries/crash recovery stay idempotent. */
-    requestId: string
-    /** `sending` is persisted before the host call; `sent` only after the host confirms delivery. */
-    state: 'sending' | 'sent'
-    updatedAt: number
-  }
+  unbindHandoff?: UnbindHandoffRecord
+  /** Per-operation unbind reservations/receipts; `unbindHandoff` mirrors the latest for compatibility. */
+  unbindHandoffs?: Record<string, UnbindHandoffRecord>
   cleanup?: {
     state: CleanupState
     mode: CleanupActionMode
@@ -2278,6 +2291,8 @@ export type ChatCloseReadiness = {
   activeWorkerCount: number
   /** True when the chat has a running/waiting agent (from worktrees[].agents or agent list). */
   runningOrWaitingAgent: boolean
+  /** Structured last-turn state; an open turn blocks even before the Agent snapshot catches up. */
+  lastTurn?: RawChat['lastTurn']
   /** Open items in `needs-you` status: safety red line, never auto-closed. */
   pendingNeedsYouItemIds: string[]
   /** Inbound (`to_handle` only) unread count; `null` when the probe failed. */

@@ -851,6 +851,9 @@ export function openDescendantTargets(
   const out: Record<string, CleanupTargetRecord> = {}
   for (const node of tree.nodes) {
     if (node.depth <= 0 || node.home || node.closed) continue
+    // A residual target may only be auto-closed once its structured last turn is settled: an open
+    // turn that has not yet appeared in the Agent snapshot must never be closed underneath it.
+    if (node.lastTurn?.state !== 'settled') continue
     const chatId = normalizeSessionId(node.chatId) ?? node.chatId
     if (!chatId || out[chatId]) continue
     out[chatId] = {
@@ -932,6 +935,8 @@ export type AdvanceResult = {
   sendCleanup: { chatId: string; itemIds: string[] }[]
   /** True only on a real state transition / actual retry — keeps 15s persistence quiet. */
   changed: boolean
+  /** True when `blocked` was produced by the per-target safety red line (not closeout/Git blocking). */
+  blockedBySafety?: boolean
   archived?: boolean
   archivedAt?: number
   isolatedItems: IsolatedWindowDecision[]
@@ -995,6 +1000,7 @@ function readinessFromFacts(facts: ChatCleanupFacts | undefined): ChatCloseReadi
     ...(facts.openItemsCount !== null && facts.openItemsCount > 0 ? {} : { openItemIds: [] }),
     activeWorkerCount: facts.activeWorkerCount,
     runningOrWaitingAgent: facts.hasWorkingAgent,
+    ...(facts.lastTurn ? { lastTurn: facts.lastTurn } : {}),
     pendingNeedsYouItemIds: [],
     unreadCount: 0,
     unreadUnknown: false,
@@ -1215,6 +1221,7 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
             readiness!.openItemsCount === 0 &&
             readiness!.activeWorkerCount === 0 &&
             !readiness!.runningOrWaitingAgent &&
+            readiness!.lastTurn?.state !== 'open' &&
             readiness!.pendingNeedsYouItemIds.length === 0 &&
             !readiness!.unreadUnknown &&
             readiness!.unreadCount === 0 &&
@@ -1448,6 +1455,7 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
       return {
         state: 'blocked',
         actions: ['blocked'],
+        blockedBySafety: true,
         message,
         pendingChatIds: finalPending,
         issues: blockingIssues,

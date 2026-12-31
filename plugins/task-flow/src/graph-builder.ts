@@ -2494,6 +2494,7 @@ export function buildGraph(input: GraphInput): GraphResult {
       home: ref?.chat.home === true,
       depth,
       lastActivityAt: ref?.chat.lastActivityAt ?? null,
+      ...(ref?.chat.lastTurn ? { lastTurn: ref.chat.lastTurn } : {}),
       items: itemNodes,
       workers,
       worktrees,

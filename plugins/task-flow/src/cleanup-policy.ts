@@ -115,6 +115,7 @@ function hasSafetyRedlineSignal(readiness: ChatCloseReadiness | undefined): bool
   return (
     readiness.activeWorkerCount > 0 ||
     readiness.runningOrWaitingAgent ||
+    readiness.lastTurn?.state === 'open' ||
     readiness.pendingNeedsYouItemIds.length > 0
   )
 }
@@ -227,7 +228,9 @@ export function safetyRedlineReasons(readiness: ChatCloseReadiness, attempts = 0
   if (readiness.activeWorkerCount > 0) {
     reasons.push(`仍有 ${readiness.activeWorkerCount} 个活跃 Worker`)
   }
-  if (readiness.runningOrWaitingAgent) reasons.push('仍有运行中或等待回复的 Agent')
+  if (readiness.runningOrWaitingAgent || readiness.lastTurn?.state === 'open') {
+    reasons.push('仍有运行中或等待回复的 Agent')
+  }
   if (readiness.pendingNeedsYouItemIds.length > 0) {
     reasons.push(`仍有 ${readiness.pendingNeedsYouItemIds.length} 项待你拍板的事项`)
   }
