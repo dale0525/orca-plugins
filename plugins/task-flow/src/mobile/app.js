@@ -5438,7 +5438,9 @@ async function loadDecision({ silent = false, preserveOnError = false } = {}) {
     if (decisionDataVersionRegressedModel(dec.appliedVersions, data)) return
     // Full refresh/return restores server truth per card, while applyDecisionData keeps local
     // drafts and only clears option selections whose card fingerprint actually changed.
+    const wasClosed = decisionDetailClosed(detail)
     applyDecisionData(detail, data, { replace: true })
+    if (decisionDetailClosed(detail) !== wasClosed) renderOrchestratorBrief()
   } catch (error) {
     if (state.view !== 'detail' || state.detail !== detail) return
     if (requestSeq < dec.lastAppliedFetchSeq) return
