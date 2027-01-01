@@ -1017,9 +1017,16 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       }
       // The caller addresses coordinates against the image block it actually received. Sync the
       // displayed frame only to an actually inlined plain viewport shot; deduped shots keep it.
-      const frameCandidate = options.updateFrame === true
-        ? selected.find((candidate) => candidate.shot.viewport)
-        : undefined
+      let frameCandidate: { index: number; shot: SavedShot; image: InlineImage } | undefined
+      if (options.updateFrame === true) {
+        for (let index = selected.length - 1; index >= 0; index -= 1) {
+          const candidate = selected[index]
+          if (candidate !== undefined && candidate.shot.viewport) {
+            frameCandidate = candidate
+            break
+          }
+        }
+      }
       if (frameCandidate !== undefined) {
         active?.driver.syncShotFrame?.(frameCandidate.image.width, frameCandidate.image.height)
       }

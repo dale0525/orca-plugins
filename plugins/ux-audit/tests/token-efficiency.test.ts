@@ -1183,6 +1183,73 @@ test('Web flow inline viewport syncs the frame, maps the preview centre and dedu
   }
 })
 
+test('Web flow across viewports syncs the frame to the last inlined viewport image', async () => {
+  const dataDir = tmp('ux-audit-token-web-flow-viewports-')
+  try {
+    const rec = recorder()
+    const base = makeDriver(rec, 'web')
+    let viewport = { width: 1440, height: 900 }
+    let frame = { width: 0, height: 0 }
+    const mapped: { x: number; y: number }[] = []
+    const driver: AuditDriver = {
+      ...base,
+      async setViewport(size) {
+        viewport = typeof size === 'string'
+          ? (size === 'mobile' ? { width: 390, height: 844 } : { width: 1440, height: 900 })
+          : size
+      },
+      async screenshot() {
+        rec.screenshots += 1
+        const desktop = viewport.width === 1440
+        return {
+          shots: [{
+            data: desktop ? PNG : Buffer.concat([PNG, Buffer.from([1])]),
+            mediaType: 'image/png',
+            width: desktop ? 1024 : 390,
+            height: desktop ? 640 : 844,
+          }],
+          pageWidth: viewport.width,
+          pageHeight: viewport.height,
+          scale: 1,
+          split: false,
+        }
+      },
+      syncShotFrame(width, height) {
+        frame = { width, height }
+        rec.frames.push(frame)
+      },
+      async act(request) {
+        rec.acts.push(request)
+        if (request.x !== undefined && request.y !== undefined) {
+          mapped.push(mapShotPoint(request.x, request.y, frame, viewport))
+        }
+        return { target: request.target ?? request.action, changed: true }
+      },
+    }
+    const config = normalizeSettings({ dataDir })
+    const tools = createUxAuditTools({ getConfig: () => config, logger: { info() {}, warn() {} }, makeDriver: () => driver })
+    const opened = await tools.callTool('ux_open', { targetType: 'web', url: 'http://127.0.0.1/x', screenshot: 'none' })
+    const runId = parse(opened).runId as string
+    const flow = await tools.callTool('ux_run_flow', {
+      runId,
+      screenshotMode: 'all',
+      inlineImages: true,
+      steps: [
+        { name: '桌面', action: 'wait', ms: 1, screenshot: 'viewport' },
+        { name: '切移动端', action: 'viewport', viewport: 'mobile', screenshot: 'viewport' },
+      ],
+    })
+    assert.equal(flow.isError, undefined)
+    assert.equal(flow.content.length, 3, 'both viewport images are inlined')
+    assert.deepEqual(rec.frames.at(-1), { width: 390, height: 844 }, 'the final frame follows the last viewport image')
+    await tools.callTool('ux_act', { runId, action: 'click', x: 195, y: 422, screenshot: 'none' })
+    assert.deepEqual(mapped.at(-1), { x: 195, y: 422 })
+    await tools.dispose()
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
 test('concurrent identical screenshots inline only once and dedupe the other', async () => {
   const dataDir = tmp('ux-audit-token-concurrent-dedupe-')
   try {
