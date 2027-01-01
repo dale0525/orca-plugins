@@ -4828,7 +4828,7 @@ function showBotChat(cardId, chatId, botName, botId, { push = false, from = null
   renderApp()
   if (push) updateUrl({ push: true, pushedFrom: entryPushedFrom || 'board' })
   else updateUrl({ push: false, pushedFrom: entryPushedFrom })
-  void loadChatMessages({ autoScroll: true })
+  void loadChatMessages({ autoScroll: true, forceAutoScroll: true })
 }
 
 function showWorker(dispatchId, { cardId, ownerChatId = '', ownerBotName = '', title = '', push = false, pushedFrom = undefined } = {}) {
@@ -5161,7 +5161,46 @@ function prefetchOpenFormSourceContexts(detail, card) {
   }
 }
 
-async function loadChatMessages({ autoScroll = false } = {}) {
+function chatAutoScrollSafe(chatId) {
+  const id = String(chatId || '')
+  if (!id || state.view !== 'chat' || !state.chat || state.chat.chatId !== id) return false
+  const draftEntry = state.chatDrafts instanceof Map ? state.chatDrafts.get(id) : null
+  const draftText = draftEntry && typeof draftEntry.text === 'string' ? draftEntry.text : ''
+  const chatText = typeof state.chat.followupText === 'string' ? state.chat.followupText : ''
+  const inputEl = document.getElementById('followup-input')
+  const inputText = inputEl && typeof inputEl.value === 'string' ? inputEl.value : ''
+  if ([draftText, chatText, inputText].some((text) => text.trim().length > 0)) return false
+  const active = typeof document.activeElement !== 'undefined' ? document.activeElement : null
+  const activeTag = active && typeof active.tagName === 'string' ? active.tagName.toLowerCase() : ''
+  if (
+    isImeComposing() ||
+    Boolean(
+      active &&
+        (active.id === 'followup-input' ||
+          (active.dataset && active.dataset.role === 'followup-input') ||
+          activeTag === 'input' ||
+          activeTag === 'textarea'),
+    )
+  ) {
+    return false
+  }
+  const scroller = document.getElementById('chat-scroll')
+  const scrollTop = scroller ? Number(scroller.scrollTop) || 0 : 0
+  const scrollHeight = scroller ? Number(scroller.scrollHeight) || 0 : 0
+  const clientHeight = scroller ? Number(scroller.clientHeight) || 0 : 0
+  if (
+    scroller &&
+    scrollHeight > 0 &&
+    (clientHeight > 0
+      ? scrollHeight > clientHeight + 8 && scrollTop + clientHeight < scrollHeight - 8
+      : scrollTop > 0 && scrollTop < scrollHeight - 8)
+  ) {
+    return false
+  }
+  return true
+}
+
+async function loadChatMessages({ autoScroll = false, forceAutoScroll = false } = {}) {
   if (state.view !== 'chat' || !state.chat) return
   const chat = state.chat
   const seq = ++chat.messagesSeq
@@ -5178,10 +5217,18 @@ async function loadChatMessages({ autoScroll = false } = {}) {
     renderChatMessages()
     renderHeader()
     if (autoScroll) {
-      chat.autoScrollPending = true
-      const scroller = document.getElementById('chat-scroll')
-      if (scroller) scroller.scrollTop = scroller.scrollHeight
-      chat.autoScrollPending = false
+      const canAutoScroll =
+        forceAutoScroll ||
+        (state.view === 'chat' &&
+          state.chat === chat &&
+          state.chat.chatId === chat.chatId &&
+          chatAutoScrollSafe(chat.chatId))
+      if (canAutoScroll) {
+        chat.autoScrollPending = true
+        const scroller = document.getElementById('chat-scroll')
+        if (scroller) scroller.scrollTop = scroller.scrollHeight
+        chat.autoScrollPending = false
+      }
     }
   } catch (error) {
     if (state.view !== 'chat' || state.chat !== chat || seq !== chat.messagesSeq) return
@@ -5249,44 +5296,14 @@ async function sendChatFollowup() {
         if (input) input.value = ''
         updateFooterState()
         showToast('已发送追问')
-        await loadChatMessages({ autoScroll: true })
+        await loadChatMessages({ autoScroll: true, forceAutoScroll: true })
       } else {
         updateFooterState()
         showToast('已发送追问')
       }
       setTimeout(() => {
         if (state.view !== 'chat' || !state.chat || state.chat.chatId !== sentChatId) return
-        const chatNow = state.chat
-        const draftEntry = state.chatDrafts instanceof Map ? state.chatDrafts.get(sentChatId) : null
-        const draftText = draftEntry && typeof draftEntry.text === 'string' ? draftEntry.text : ''
-        const chatText = typeof chatNow.followupText === 'string' ? chatNow.followupText : ''
-        const inputEl = document.getElementById('followup-input')
-        const inputText = inputEl && typeof inputEl.value === 'string' ? inputEl.value : ''
-        const hasNewDraft = [draftText, chatText, inputText].some((text) => text.trim().length > 0)
-        const active = typeof document.activeElement !== 'undefined' ? document.activeElement : null
-        const activeTag = active && typeof active.tagName === 'string' ? active.tagName.toLowerCase() : ''
-        const typing =
-          isImeComposing() ||
-          Boolean(
-            active &&
-              (active.id === 'followup-input' ||
-                (active.dataset && active.dataset.role === 'followup-input') ||
-                activeTag === 'input' ||
-                activeTag === 'textarea'),
-          )
-        const scroller = document.getElementById('chat-scroll')
-        const scrollTop = scroller ? Number(scroller.scrollTop) || 0 : 0
-        const scrollHeight = scroller ? Number(scroller.scrollHeight) || 0 : 0
-        const clientHeight = scroller ? Number(scroller.clientHeight) || 0 : 0
-        const scrolledAway = Boolean(
-          scroller &&
-            scrollHeight > 0 &&
-            (clientHeight > 0
-              ? scrollHeight > clientHeight + 8 && scrollTop + clientHeight < scrollHeight - 8
-              : scrollTop > 0 && scrollTop < scrollHeight - 8),
-        )
-        const safeAutoScroll = !hasNewDraft && !typing && !scrolledAway
-        void loadChatMessages({ autoScroll: safeAutoScroll })
+        void loadChatMessages({ autoScroll: chatAutoScrollSafe(sentChatId) })
       }, 1200)
     } else if (sentStillMatches) {
       sentChat.followupText = ''
@@ -6214,6 +6231,8 @@ function denyModalContextStillValid(origin, originView) {
     const detail = state.detail
     if (!detail || detail.cardId !== origin.cardId) return false
     if (origin.chatId && String(detail.chatId || '') !== origin.chatId) return false
+    const liveCard = findCard(origin.cardId)
+    if (!liveCard || String(liveCard.orchestratorChatId || '') !== origin.chatId) return false
     if (decisionDetailClosed(detail)) return false
     return true
   }
@@ -6228,6 +6247,8 @@ function denyModalContextStillValid(origin, originView) {
     const chat = state.chat
     if (!chat || chat.cardId !== origin.cardId) return false
     if (origin.chatId && String(chat.chatId || '') !== origin.chatId) return false
+    if (chat.closed) return false
+    if (chat.messages && chat.messages.data && chat.messages.data.closed) return false
     return true
   }
   return true
@@ -6282,7 +6303,12 @@ function denyModalApprovalStillValid(origin, originView) {
 }
 
 function refreshApprovalCacheAfterDenyMismatch(origin) {
-  if (!origin || !origin.dispatchId) return
+  if (!origin) return
+  if (state.view === 'chat' && state.chat && origin.chatId && state.chat.chatId === origin.chatId) {
+    if (!state.disconnected) void loadChatMessages({ autoScroll: false })
+    return
+  }
+  if (!origin.dispatchId) return
   if (state.view === 'detail' && state.detail && state.detail.cardId === origin.cardId) {
     invalidateDetailApprovalCache(origin.dispatchId)
     renderNeedsApprovalZone()
@@ -6295,10 +6321,6 @@ function refreshApprovalCacheAfterDenyMismatch(origin) {
     worker.approval = { approvalId: null, loading: false, loaded: false, error: null, state: null, seq: worker.approval.seq }
     renderWorkerView()
     if (!state.disconnected) void loadWorkerApproval(worker)
-    return
-  }
-  if (state.view === 'chat' && state.chat && origin.chatId && state.chat.chatId === origin.chatId) {
-    if (!state.disconnected) void loadChatMessages({ autoScroll: false })
   }
 }
 
