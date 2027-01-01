@@ -6,6 +6,15 @@
 
 0.7.0 落地 **设置抽屉双 Tab 的 Agent CLI 管理器（视图 F）**。0.8.0 新增 **手机网页版看板（PWA）**：默认关闭的局域网/Tailscale 免密直连服务、固定端口自动顺延、桌面设置抽屉手机分区（地址/复制/纯地址二维码）、移动端单列 5 泳道全功能操控（待办、看对话与追问、拍板、完成收尾、巡检转交）与离线壳/PWA 资产。0.8.1 把手机网页版聊天升级为**安全 Markdown 渲染**：纯 JS 渲染器只放行 http/https/mailto 链接（`target=_blank rel=noopener noreferrer`）、XSS fail-closed，代码块/表格内部横向滚动、气泡 `min-width:0`，明暗主题 token，PWA/SW 登记 `markdown.js`。0.8.3 修复看板交付态被 0-Item 协助子会话拖累与清理指令卡死发送方关闭的问题。
 
+## 0.20.0 · 手机页任务总结与两层导航（#96）
+
+- **全泳道统一先看总结**：手机网页版点击 `in_progress` / `needs_confirm` / `blocked` / `done` 任务卡片一律先进入第一层「任务总结与拍板页」，彻底移除详情页内嵌的 `#chat-section` 完整最近对话流与直接追问框；打开非 `needs-you` 卡片不再预拉 50 条完整对话，只并行按需拉取决策与编排总结（`unassigned` 待办卡交互不变）。
+- **态 A / 态 B 双态渲染**：存在开放 `needs-you` 时保持吸顶栏（返回 `‹` + 待确认 + 开放数 + 已填进度 + `去原对话 ↗`）、上方 `<编排 Bot 名>最新说明`（仅真实溢出时 210px 渐隐折叠与展开/收起，可查看更早对话）与下方拍板卡片及吸底批量提交栏；无开放 `needs-you` 时切为返回 `‹` + 任务标题 + 状态徽标（`已交付·待收尾` / `推进中` / `异常阻塞` / `已完成`）、轻量元信息条（阶段耗时、阻塞提示、清理进度）与全量展开的总结卡片（`needs_confirm` 显示 `交付总结` 附编排 Bot 名角标，其余显示 `<编排 Bot 名>最新说明`），并覆盖等待回复态（含 owner 原话与上一轮有效说明）、空态、已关闭只读标注。
+- **关联下游与吸底操作**：关联下游（Bot / 活跃 Worker）默认折叠（`downstreamOpen: false`），摘要行展示参与数与活跃摘要，展开后照常进入下游对话或 Worker 只读进展；态 B 未归档任务吸底提供 `进入原对话 ↗` 与 `✓ 完成收尾`（≥44px，独立 loading 防重并走既有脏态保护），已完成任务仅提供 `进入原对话 ↗`（已关闭会话仍可只读查阅）。
+- **严格三层返回栈与草稿保态**：History `state` 显式写入 `{ tfView, cardId, chatId, pushedFrom }`；从总结页进入原对话页记录 `pushedFrom: 'detail'`，页内返回 `‹` 与浏览器物理返回统一经 `history.back()` / `popstate` 恢复，消除重复 `detail` 历史项；冷启动深链 `?card=X&chat=Y` 的返回用 `replaceState` 回到 `?card=X` 总结页；原对话页内部切换 Bot 会话保持 `replaceState` 不污染返回栈。追问草稿与「立即插队」勾选按 `chatId` 保存在内存 `state.chatDrafts`（上限 24，不落 `localStorage`），仅发送成功后清除；待确认选项、自由文本、等待锁与冲突提示继续由 `decisionSessions` 按 `chatId` 保态。
+- **心跳刷新保护与失败兜底**：5s 心跳重绘前记录并恢复 `#detail-scroll` / 态 A `#orchestrator-brief-body` / 原对话 `#chat-scroll` 滚动位置及活动输入框焦点与光标选区（输入法组合 `isComposing` 保护；原对话 footer 签名未变不重建表单）。非 `needs-you` 卡片的总结拉取失败（HTTP 非 2xx 含 `502`、`404`、网络异常，或 200 响应内 `orchestratorBrief.loadError`）统一收口到原地中文错误 + 「重试」按钮（`loadOrchestratorBrief({ force: true })`），绝不阻塞 `进入原对话 ↗`、关联下游与 `✓ 完成收尾`；断连保留已读总结并禁用写按钮，重连后自动刷新。
+- **视觉、版本与缓存**：延续原生 CSS 变量明暗双主题（无 Tailwind），390px 零横向溢出，交互触控目标 ≥44×44px，明暗对比度 ≥4.5:1；`orca-plugin.json` 与 `src/protocol.ts` 同步至 `0.20.0`（修复既有版本漂移），零新增权限（维持 6 项 `capabilities`），bump 版本自动轮换 PWA SW 缓存。
+
 ## 0.19.0 · 移除本地脱敏与遮蔽逻辑
 
 - **本地脱敏全部移除**：`taskflow_report`、决策通知/拍板/作废原因、派发正文、`closeChats` 拒绝原因、结构化 CLI 失败信封、Worker transcript、手机快照与清理原因/标签文本均原样保留真实内容；不再做凭据、命令、环境变量、路径、chatId 或英文错误的模式替换与中文兜底。
