@@ -337,6 +337,38 @@ function fixtureCards() {
       cleanupMessage: '仍有 2 项待你拍板的事项',
       activityText: '仍有 2 项待你拍板的事项',
     }),
+    'card-decision-multi': makeCard({
+      cardId: 'card-decision-multi',
+      chatId: 'chat-decision-multi',
+      title: '多卡片批量拍板演示',
+      lane: 'needs_confirm',
+      subStatus: '等待你确认',
+      confirmSummary: '2 项待确认',
+    }),
+    'card-decision-stored': makeCard({
+      cardId: 'card-decision-stored',
+      chatId: 'chat-decision-stored',
+      title: '未匹配拍板项演示',
+      lane: 'needs_confirm',
+      subStatus: '等待你确认',
+      confirmSummary: '1 项待确认',
+    }),
+    'card-decision-batch-conflict': makeCard({
+      cardId: 'card-decision-batch-conflict',
+      chatId: 'chat-decision-batch-conflict',
+      title: '批量拍板冲突与部分提交演示',
+      lane: 'needs_confirm',
+      subStatus: '等待你确认',
+      confirmSummary: '3 项待确认',
+    }),
+    'card-decision-timeout': makeCard({
+      cardId: 'card-decision-timeout',
+      chatId: 'chat-decision-timeout',
+      title: '拍板同步超时与重试演示',
+      lane: 'needs_confirm',
+      subStatus: '等待你确认',
+      confirmSummary: '1 项待确认',
+    }),
   }
 }
 
@@ -415,6 +447,10 @@ const SCENARIOS = {
   'error-502': { cardIds: ['card-error-502'], todoIds: [] },
   empty: { cardIds: ['card-empty-brief'], todoIds: ['todo-1'] },
   interactive: { cardIds: ['card-interactive'], todoIds: [] },
+  'decision-multi': { cardIds: ['card-decision-multi'], todoIds: [] },
+  'decision-stored-only': { cardIds: ['card-decision-stored'], todoIds: [] },
+  'decision-batch-conflict': { cardIds: ['card-decision-batch-conflict'], todoIds: [] },
+  'decision-timeout': { cardIds: ['card-decision-timeout'], todoIds: [] },
   'cleanup-closing-out': { cardIds: ['card-cleanup-closing'], todoIds: [] },
   'cleanup-partial': { cardIds: ['card-cleanup-partial'], todoIds: [] },
   'archived-clean': { cardIds: ['card-archived-clean'], todoIds: [] },
@@ -763,6 +799,35 @@ function messagesFixture(chatId) {
   return [{ kind: 'message', role: 'assistant', text: '这是通用合成会话记录。' }]
 }
 
+function conflictUpdatedItem142(item) {
+  const next = CLONE(item)
+  const previousVersion = Number(next.version)
+  next.version = Number.isFinite(previousVersion) ? Math.max(0, Math.trunc(previousVersion)) + 1 : 4
+  const baseQuestion = next.question && typeof next.question === 'object' ? next.question : {}
+  const firstDecision =
+    Array.isArray(baseQuestion.decisions) && baseQuestion.decisions[0] && typeof baseQuestion.decisions[0] === 'object'
+      ? baseQuestion.decisions[0]
+      : { question: baseQuestion.text || '更新后的待确认问题', options: [], multi: false }
+  const updatedQuestionText = `${baseQuestion.text || '移动端看板默认采用哪种接入方式？'}（已更新）`
+  next.question = {
+    ...baseQuestion,
+    text: updatedQuestionText,
+    gist: '选项已更新，请重新确认后再提交。',
+    decisions: [
+      {
+        ...firstDecision,
+        question: `${firstDecision.question || baseQuestion.text || '移动端看板默认采用哪种接入方式？'}（已更新）`,
+        options: [
+          { label: '局域网直连 + 长期配对码', detail: '更新后的推荐接入方式', recommended: true },
+          { label: '反向代理 Token 鉴权', detail: '适合挂在自有域名 HTTPS 后长期访问' },
+          { label: '仅本机只读预览模式', detail: '不开放拍板与新建操作' },
+        ],
+      },
+    ],
+  }
+  return next
+}
+
 function cloneDecision(card, state) {
   const chatId = card.orchestratorChatId
   const closed = state.closedChats.has(chatId) || card.cardId === 'card-done-closed'
@@ -772,6 +837,38 @@ function cloneDecision(card, state) {
       closed,
       items: [CLONE(baseItem), CLONE(item143)],
       storedDecisions: [CLONE(storedDecision)],
+    }
+  }
+  if (chatId === 'chat-decision-multi') {
+    return {
+      chatId,
+      closed,
+      items: [CLONE(baseItem), CLONE(item143)],
+      storedDecisions: [],
+    }
+  }
+  if (chatId === 'chat-decision-stored') {
+    return {
+      chatId,
+      closed,
+      items: [],
+      storedDecisions: [CLONE(storedDecision)],
+    }
+  }
+  if (chatId === 'chat-decision-batch-conflict') {
+    return {
+      chatId,
+      closed,
+      items: [CLONE(baseItem), CLONE(item143)],
+      storedDecisions: [CLONE(storedDecision)],
+    }
+  }
+  if (chatId === 'chat-decision-timeout') {
+    return {
+      chatId,
+      closed,
+      items: [CLONE(baseItem)],
+      storedDecisions: [],
     }
   }
   if (chatId === 'chat-interactive' && state.interactiveMode === 'needs-you') {
@@ -808,6 +905,7 @@ function createState(scenarioRaw, options = {}) {
     interactiveMode,
     version: 1,
     failed502: false,
+    conflictPhase: 0,
     decisions: new Map(),
     messages: new Map(),
     requestSeq: 0,
@@ -978,6 +1076,41 @@ export function createMobileAppMock({ version = '0.20.0', port = 0 } = {}) {
       return errorResult(400, 'empty_decision', '请至少填写 1 项')
     }
     const data = state.decisions.get(chatId) || { chatId, closed: false, items: [], storedDecisions: [] }
+    if (
+      state.scenario === 'decision-batch-conflict' &&
+      state.conflictPhase === 0 &&
+      entries.some((entry) => entry && Number(entry.itemNumber) === 142)
+    ) {
+      const target = data.items.find((candidate) => candidate && Number(candidate.number) === 142)
+      const updated = conflictUpdatedItem142(target || baseItem)
+      data.items = data.items.map((candidate) =>
+        candidate && Number(candidate.number) === 142 ? updated : candidate,
+      )
+      state.decisions.set(chatId, data)
+      state.conflictPhase = 1
+      return jsonResult(409, {
+        error: 'batch_conflict',
+        message: '部分拍板项状态已变化，请刷新后重试',
+        conflicts: [
+          {
+            itemNumber: 142,
+            code: 'item_changed',
+            message: '该待确认项已更新，请刷新后重试',
+            currentVersion: updated.version,
+          },
+        ],
+      })
+    }
+    if (state.scenario === 'decision-timeout') {
+      state.requestSeq += 1
+      return okResult({
+        ok: true,
+        sent: entries.length,
+        sentAt: Date.now(),
+        requestId: `mock-decision-${state.requestSeq}`,
+        pending: true,
+      })
+    }
     for (const entry of entries) {
       if (!entry || typeof entry !== 'object') continue
       const itemNumber = Number(entry.itemNumber)
