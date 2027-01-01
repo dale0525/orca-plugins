@@ -5255,9 +5255,38 @@ async function sendChatFollowup() {
         showToast('已发送追问')
       }
       setTimeout(() => {
-        if (state.view === 'chat' && state.chat && state.chat.chatId === sentChatId) {
-          void loadChatMessages({ autoScroll: sentStillMatches })
-        }
+        if (state.view !== 'chat' || !state.chat || state.chat.chatId !== sentChatId) return
+        const chatNow = state.chat
+        const draftEntry = state.chatDrafts instanceof Map ? state.chatDrafts.get(sentChatId) : null
+        const draftText = draftEntry && typeof draftEntry.text === 'string' ? draftEntry.text : ''
+        const chatText = typeof chatNow.followupText === 'string' ? chatNow.followupText : ''
+        const inputEl = document.getElementById('followup-input')
+        const inputText = inputEl && typeof inputEl.value === 'string' ? inputEl.value : ''
+        const hasNewDraft = [draftText, chatText, inputText].some((text) => text.trim().length > 0)
+        const active = typeof document.activeElement !== 'undefined' ? document.activeElement : null
+        const activeTag = active && typeof active.tagName === 'string' ? active.tagName.toLowerCase() : ''
+        const typing =
+          isImeComposing() ||
+          Boolean(
+            active &&
+              (active.id === 'followup-input' ||
+                (active.dataset && active.dataset.role === 'followup-input') ||
+                activeTag === 'input' ||
+                activeTag === 'textarea'),
+          )
+        const scroller = document.getElementById('chat-scroll')
+        const scrollTop = scroller ? Number(scroller.scrollTop) || 0 : 0
+        const scrollHeight = scroller ? Number(scroller.scrollHeight) || 0 : 0
+        const clientHeight = scroller ? Number(scroller.clientHeight) || 0 : 0
+        const scrolledAway = Boolean(
+          scroller &&
+            scrollHeight > 0 &&
+            (clientHeight > 0
+              ? scrollHeight > clientHeight + 8 && scrollTop + clientHeight < scrollHeight - 8
+              : scrollTop > 0 && scrollTop < scrollHeight - 8),
+        )
+        const safeAutoScroll = !hasNewDraft && !typing && !scrolledAway
+        void loadChatMessages({ autoScroll: safeAutoScroll })
       }, 1200)
     } else if (sentStillMatches) {
       sentChat.followupText = ''
@@ -6150,6 +6179,137 @@ async function viewSourceQuote(formKey) {
 
 /* ------------------------------------------------------------------ actions: todos & cards */
 
+const DENY_CONFIRM_STALE_MESSAGE = '会话状态或审批项已变更，请关闭弹窗后重试'
+
+function denyModalOriginSnapshot(approvalId, dispatchId) {
+  let cardId = ''
+  let chatId = ''
+  if (state.view === 'detail') {
+    cardId = (state.detail && state.detail.cardId) || state.openCardId || ''
+    chatId = (state.detail && state.detail.chatId) || ''
+  } else if (state.view === 'chat') {
+    cardId = (state.chat && state.chat.cardId) || state.openCardId || ''
+    chatId = (state.chat && state.chat.chatId) || ''
+  } else if (state.view === 'worker') {
+    cardId = (state.worker && state.worker.cardId) || state.openCardId || ''
+    chatId = (state.worker && state.worker.ownerChatId) || ''
+  } else {
+    cardId = state.openCardId || ''
+  }
+  return {
+    cardId: String(cardId || ''),
+    chatId: String(chatId || ''),
+    dispatchId: String(dispatchId || '').trim(),
+    approvalId: String(approvalId || '').trim(),
+  }
+}
+
+function denyModalContextStillValid(origin, originView) {
+  if (state.disconnected) return false
+  if (!origin || !origin.cardId || !origin.approvalId) return false
+  if (state.view !== originView) return false
+  if (state.openCardId && String(state.openCardId) !== origin.cardId) return false
+  if (!findCard(origin.cardId)) return false
+  if (originView === 'detail') {
+    const detail = state.detail
+    if (!detail || detail.cardId !== origin.cardId) return false
+    if (origin.chatId && String(detail.chatId || '') !== origin.chatId) return false
+    if (decisionDetailClosed(detail)) return false
+    return true
+  }
+  if (originView === 'worker') {
+    const worker = state.worker
+    if (!worker || worker.cardId !== origin.cardId) return false
+    if (origin.chatId && String(worker.ownerChatId || '') !== origin.chatId) return false
+    if (origin.dispatchId && String(worker.dispatchId || '') !== origin.dispatchId) return false
+    return true
+  }
+  if (originView === 'chat') {
+    const chat = state.chat
+    if (!chat || chat.cardId !== origin.cardId) return false
+    if (origin.chatId && String(chat.chatId || '') !== origin.chatId) return false
+    return true
+  }
+  return true
+}
+
+function denyModalApprovalStillValid(origin, originView) {
+  if (!origin || !origin.approvalId) return false
+  if (originView === 'detail') {
+    const detail = state.detail
+    if (!detail || !detail.approvals || !(detail.approvals.entries instanceof Map)) return false
+    if (!origin.dispatchId) return false
+    const entry = detail.approvals.entries.get(origin.dispatchId)
+    if (!entry || entry.loading || !entry.loaded || entry.error) return false
+    if (typeof entry.approvalId !== 'string' || entry.approvalId.trim().length === 0) return false
+    if (entry.approvalId.trim() !== origin.approvalId) return false
+    const card = findCard(origin.cardId)
+    if (!card) return false
+    const candidate = detailApprovalCandidates(card).find((item) => item.dispatchId === origin.dispatchId)
+    if (!candidate) return false
+    if (
+      typeof entry.signature === 'string' &&
+      entry.signature !== detailApprovalSignature(candidate, card)
+    ) {
+      return false
+    }
+    return true
+  }
+  if (originView === 'worker') {
+    const worker = state.worker
+    if (!worker || String(worker.dispatchId || '') !== origin.dispatchId) return false
+    const approval = worker.approval
+    if (!approval || approval.loading || !approval.loaded || approval.error) return false
+    if (typeof approval.approvalId !== 'string' || approval.approvalId.trim().length === 0) return false
+    return approval.approvalId.trim() === origin.approvalId
+  }
+  if (originView === 'chat') {
+    const chat = state.chat
+    const entries =
+      chat && chat.messages && chat.messages.data && Array.isArray(chat.messages.data.entries)
+        ? chat.messages.data.entries
+        : []
+    return entries.some(
+      (entry) =>
+        entry &&
+        entry.kind === 'approval' &&
+        entry.pending !== false &&
+        typeof entry.approvalId === 'string' &&
+        entry.approvalId.trim() === origin.approvalId,
+    )
+  }
+  return false
+}
+
+function refreshApprovalCacheAfterDenyMismatch(origin) {
+  if (!origin || !origin.dispatchId) return
+  if (state.view === 'detail' && state.detail && state.detail.cardId === origin.cardId) {
+    invalidateDetailApprovalCache(origin.dispatchId)
+    renderNeedsApprovalZone()
+    refetchDetailApprovals()
+    return
+  }
+  if (state.view === 'worker' && state.worker && state.worker.dispatchId === origin.dispatchId) {
+    const worker = state.worker
+    worker.approval.seq += 1
+    worker.approval = { approvalId: null, loading: false, loaded: false, error: null, state: null, seq: worker.approval.seq }
+    renderWorkerView()
+    if (!state.disconnected) void loadWorkerApproval(worker)
+    return
+  }
+  if (state.view === 'chat' && state.chat && origin.chatId && state.chat.chatId === origin.chatId) {
+    if (!state.disconnected) void loadChatMessages({ autoScroll: false })
+  }
+}
+
+function failClosedDenyConfirm(message = DENY_CONFIRM_STALE_MESSAGE) {
+  if (state.modal && state.modal.variant === 'deny') {
+    state.modal.error = message
+    renderModal()
+  }
+  throw new Error(message)
+}
+
 function openApprovalDenyModal({ approvalId, dispatchId = '', title = '' }) {
   if (!approvalId) return
   if (state.disconnected) {
@@ -6160,11 +6320,17 @@ function openApprovalDenyModal({ approvalId, dispatchId = '', title = '' }) {
     showToast('该会话已关闭，仅支持查看历史')
     return
   }
+  const origin = denyModalOriginSnapshot(approvalId, dispatchId)
+  const originView = state.view
   state.modal = {
     type: 'confirm',
     variant: 'deny',
-    approvalId,
-    dispatchId,
+    approvalId: origin.approvalId,
+    dispatchId: origin.dispatchId,
+    cardId: origin.cardId,
+    chatId: origin.chatId,
+    origin,
+    originView,
     reason: '',
     title: title ? `拒绝权限请求 · ${title}` : '拒绝权限请求',
     message: '仅本次拒绝并带原因续跑，不会停止 Worker',
@@ -6173,28 +6339,53 @@ function openApprovalDenyModal({ approvalId, dispatchId = '', title = '' }) {
     busy: false,
     error: null,
     onConfirm: async () => {
+      const modal = state.modal
+      const recorded =
+        modal && modal.origin
+          ? modal.origin
+          : {
+              cardId: String((modal && modal.cardId) || ''),
+              chatId: String((modal && modal.chatId) || ''),
+              dispatchId: String((modal && modal.dispatchId) || dispatchId || '').trim(),
+              approvalId: String((modal && modal.approvalId) || approvalId || '').trim(),
+            }
+      const recordedView = modal && modal.originView ? modal.originView : originView
+      const contextOk = denyModalContextStillValid(recorded, recordedView)
+      const approvalOk = contextOk && denyModalApprovalStillValid(recorded, recordedView)
+      if (!contextOk || !approvalOk) {
+        refreshApprovalCacheAfterDenyMismatch(recorded)
+        failClosedDenyConfirm()
+      }
       const reason = String((state.modal && state.modal.reason) || '').trim()
       if (!reason) throw new Error('请填写拒绝原因')
-      const endpoint = dispatchId
-        ? `/api/worker/${encodeURIComponent(dispatchId)}/deny`
+      const endpoint = recorded.dispatchId
+        ? `/api/worker/${encodeURIComponent(recorded.dispatchId)}/deny`
         : '/api/approval/deny'
       try {
         const answer = await api(endpoint, {
           method: 'POST',
-          body: { approvalId, ...(dispatchId ? { dispatchId } : {}), reason },
+          body: {
+            approvalId: recorded.approvalId,
+            ...(recorded.dispatchId ? { dispatchId: recorded.dispatchId } : {}),
+            reason,
+          },
           timeout: 20000,
         })
         if (answer && answer.ok === false) {
           throw new Error(answer.message || answer.error || '拒绝权限请求失败')
         }
-        if (state.view === 'worker' && state.worker && state.worker.dispatchId === dispatchId) {
+        if (
+          state.view === 'worker' &&
+          state.worker &&
+          state.worker.dispatchId === recorded.dispatchId
+        ) {
           const worker = state.worker
           worker.approval.seq += 1
           worker.approval = { approvalId: null, loading: false, loaded: false, error: null, state: null, seq: worker.approval.seq }
           renderWorkerView()
           void loadWorkerTranscript({ forceApproval: true })
         } else if (state.view === 'detail') {
-          invalidateDetailApprovalCache(dispatchId)
+          invalidateDetailApprovalCache(recorded.dispatchId)
           renderNeedsApprovalZone()
           renderDetailMain({ preserveScroll: true })
           refetchDetailApprovals()
@@ -6205,7 +6396,7 @@ function openApprovalDenyModal({ approvalId, dispatchId = '', title = '' }) {
         return { message: (answer && answer.message) || '已拒绝本次权限请求并带原因续跑，Worker 未停止' }
       } catch (error) {
         if (state.view === 'detail') {
-          invalidateDetailApprovalCache(dispatchId)
+          invalidateDetailApprovalCache(recorded.dispatchId)
           renderNeedsApprovalZone()
           refetchDetailApprovals()
         }
@@ -6355,6 +6546,20 @@ async function runConfirm() {
   const modal = state.modal
   if (!modal || modal.type !== 'confirm' || modal.busy) return
   if (state.disconnected) {
+    if (modal.variant === 'deny') {
+      const recorded =
+        modal.origin || {
+          cardId: String(modal.cardId || ''),
+          chatId: String(modal.chatId || ''),
+          dispatchId: String(modal.dispatchId || '').trim(),
+          approvalId: String(modal.approvalId || '').trim(),
+        }
+      refreshApprovalCacheAfterDenyMismatch(recorded)
+      modal.error = DENY_CONFIRM_STALE_MESSAGE
+      renderModal()
+      showToast(DENY_CONFIRM_STALE_MESSAGE)
+      return
+    }
     showToast('与电脑 Orca 连接中断，正在重连…')
     return
   }
