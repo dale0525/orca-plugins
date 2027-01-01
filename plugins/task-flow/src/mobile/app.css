@@ -481,8 +481,10 @@ a {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 40px;
-  height: 40px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   padding: 0;
   border: 1px solid transparent;
   border-radius: 8px;
@@ -4727,9 +4729,12 @@ html.dark .wd-entry--info .wd-entry__badge {
 
 /* At phone widths every top-bar action keeps a ≥44×44px touch target (design fidelity at 390px). */
 @media (max-width: 430px) {
-  .header-actions .icon-btn {
+  .header-actions .icon-btn,
+  .app-header > .icon-btn {
     width: 44px;
     height: 44px;
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 

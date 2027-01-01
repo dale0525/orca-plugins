@@ -44,6 +44,7 @@ const DETAIL_STATUS_LABEL = {
 const THEME_KEY = 'taskflow.mobile.theme'
 const RECONNECT_DELAYS = [2000, 4000, 8000, 10000]
 const DECISION_WAIT_TIMEOUT_MS = 32000
+const DECISION_WAIT_FIRST_POLL_MS = 500
 /** Multilevel delegation: mobile bot rows indent up to this depth; deeper levels clamp here. */
 const CAP_MOBILE = 3
 
@@ -2661,6 +2662,7 @@ function createDecisionSession(chatId) {
       requestSeq: 0,
       activeSubmit: null,
       pollTimer: null,
+      pollFirstTimer: null,
       timeoutTimer: null,
       pollGeneration: 0,
       pollBusy: false,
@@ -2780,6 +2782,10 @@ function stopDecisionPollForDecision(dec) {
   if (dec.pollTimer) {
     clearInterval(dec.pollTimer)
     dec.pollTimer = null
+  }
+  if (dec.pollFirstTimer) {
+    clearTimeout(dec.pollFirstTimer)
+    dec.pollFirstTimer = null
   }
   if (dec.timeoutTimer) {
     clearTimeout(dec.timeoutTimer)
@@ -3385,9 +3391,10 @@ function decisionZoneHtml(card) {
     dec.error && dec.data
       ? `<div class="decision-banner is-error" role="alert" data-role="decision-load-error">${icon('warning', 14)}<span>读取待确认问题失败：${esc(dec.error)}</span><button class="decision-conflict-refresh" type="button" data-action="refresh-decision"${writeDisabled()}>重试</button></div>`
       : ''
-  const closedBanner = decisionDetailClosed(state.detail)
-    ? `<div class="decision-banner is-error" role="status" data-role="decision-closed-banner">${icon('warning', 14)}<span>该会话已关闭，仅支持查看历史</span></div>`
-    : ''
+  const closedBanner =
+    decisionDetailClosed(state.detail) && isNeedsReviewState(card, state.detail)
+      ? `<div class="decision-banner is-error" role="status" data-role="decision-closed-banner">${icon('warning', 14)}<span>该会话已关闭，仅支持查看历史</span></div>`
+      : ''
   if (forms.length === 0) return confirmedBanner + cachedErrorBanner + closedBanner
   const hasConflicts = Object.keys(dec.conflicts || {}).length > 0
   const batchRefresh =
@@ -4122,7 +4129,6 @@ function renderFooter() {
       footer.dataset.signature = signature
       footer.innerHTML = `<div class="detail-footer-actions is-single">
         <button class="btn primary detail-enter-chat" type="button" data-action="open-origin-chat" data-chat-id="${esc(chatId)}" data-role="detail-enter-chat">进入原对话 ↗</button>
-        ${closed ? `<p class="detail-footer__hint" data-role="detail-readonly-hint">该会话已关闭，仅支持查看历史</p>` : ''}
       </div>`
       updateFooterState()
       restoreScrollAndFocus(captured, { detail: false, chat: false })
@@ -4141,7 +4147,6 @@ function renderFooter() {
     footer.innerHTML = `<div class="detail-footer-actions">
       <button class="btn primary detail-enter-chat" type="button" data-action="open-origin-chat" data-chat-id="${esc(chatId)}" data-role="detail-enter-chat">进入原对话 ↗</button>
       <button class="btn secondary detail-finish" type="button" data-action="finish-card" data-card-id="${esc(card.cardId)}" data-write="1" data-role="detail-finish"${writeDisabled()}${finishing ? ' disabled' : ''}>${finishing ? '预检中…' : '✓ 完成收尾'}</button>
-      ${closed ? `<p class="detail-footer__hint" data-role="detail-readonly-hint">该会话已关闭，仅支持查看历史</p>` : ''}
     </div>`
     updateFooterState()
     restoreScrollAndFocus(captured, { detail: false, chat: false })
@@ -6012,9 +6017,23 @@ function startDecisionWait(chatId, detail) {
     return
   }
   if (timedOutChanged && isCurrentView()) renderDecisionZone()
-  dec.pollTimer = setInterval(() => {
+  const armPollInterval = () => {
+    if (dec.pollTimer) {
+      clearInterval(dec.pollTimer)
+      dec.pollTimer = null
+    }
+    if (dec.pollGeneration !== generation) return
+    dec.pollTimer = setInterval(() => {
+      void tick()
+    }, 2000)
+  }
+  armPollInterval()
+  dec.pollFirstTimer = setTimeout(() => {
+    if (dec.pollGeneration !== generation) return
+    dec.pollFirstTimer = null
+    armPollInterval()
     void tick()
-  }, 2000)
+  }, DECISION_WAIT_FIRST_POLL_MS)
   scheduleTimeout()
 }
 
