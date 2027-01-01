@@ -60,6 +60,7 @@ import {
 import type { ControlNode, GeometryPolicy } from '../core/probes/geometry.ts'
 import { logFindings, MAX_LOG_EVENTS, parseLogLine } from '../core/probes/logcat.ts'
 import type { LogEvent } from '../core/probes/logcat.ts'
+import { readEncodedSize } from '../core/shots.ts'
 
 /** Read the screenshot as PNG bytes straight from stdout. */
 const SCREENCAP = ['exec-out', 'screencap', '-p']
@@ -536,10 +537,16 @@ export class AndroidDriver implements AuditDriver {
 
   async screenshot(_options: DriverShotOptions, call: DriverCallContext): Promise<CaptureResult> {
     const png = await this.capture(call)
+    // The raw screencap stays at the device resolution; `shotWidth`/`shotHeight` track the
+    // displayed frame (which may be a downscaled inline preview synced by the tool layer), so read
+    // the encoded PNG's own dimensions here instead of reporting the frame as the file size.
+    const encoded = readEncodedSize(png)
+    const width = encoded.width > 0 ? encoded.width : (this.screen?.effWidth ?? this.screenWidth())
+    const height = encoded.height > 0 ? encoded.height : (this.screen?.effHeight ?? this.screenHeight())
     return {
-      shots: [{ data: png, mediaType: 'image/png', width: this.screenWidth(), height: this.screenHeight() }],
-      pageWidth: this.screenWidth(),
-      pageHeight: this.screenHeight(),
+      shots: [{ data: png, mediaType: 'image/png', width, height }],
+      pageWidth: width,
+      pageHeight: height,
       scale: 1,
       split: false,
     }

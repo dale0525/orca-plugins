@@ -3,12 +3,12 @@
  * conversion with safe fallback, probe pagination/truncation and the 1024px Web capture frame.
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
-import { CONFIG_DEFAULTS, normalizeSettings } from '../src/core/config.ts'
+import { CONFIG_DEFAULTS, normalizeSettings, type UxAuditConfig } from '../src/core/config.ts'
 import type {
   ActionRequest,
   AuditDriver,
@@ -23,6 +23,8 @@ import { processes } from '../src/core/process.ts'
 import { buildMobilePreview, computeScale, mapShotPoint, nextShotFrame } from '../src/core/shots.ts'
 import type { PwPage } from '../src/core/playwright-loader.ts'
 import { capture } from '../src/core/shots.ts'
+import { AndroidDriver } from '../src/drivers/android.ts'
+import { IosDriver } from '../src/drivers/ios.ts'
 import { createUxAuditTools } from '../src/mcp/tools.ts'
 
 const CALL: DriverCallContext = { signal: new AbortController().signal }
@@ -38,6 +40,30 @@ const JPEG = Buffer.from(
   'base64',
 )
 
+/** Minimal PNG header carrying IHDR dimensions for readEncodedSize (no pixel decoding in tests). */
+function pngHeader(width: number, height: number): Buffer {
+  const data = Buffer.alloc(33)
+  data.writeUInt32BE(0x89504e47, 0)
+  data.write('IHDR', 12, 'ascii')
+  data.writeUInt32BE(width, 16)
+  data.writeUInt32BE(height, 20)
+  return data
+}
+
+/** Minimal JPEG header with a SOF0 marker so readEncodedSize reports the requested dimensions. */
+function jpegHeader(width: number, height: number): Buffer {
+  const data = Buffer.alloc(12)
+  data[0] = 0xff
+  data[1] = 0xd8
+  data[2] = 0xff
+  data[3] = 0xc0
+  data.writeUInt16BE(0x0011, 4)
+  data[6] = 8
+  data.writeUInt16BE(height, 7)
+  data.writeUInt16BE(width, 9)
+  return data
+}
+
 const DESCRIPTOR: TargetDescriptor = {
   targetLabel: 'http://127.0.0.1/fixture',
   title: 'Fixture',
@@ -52,6 +78,7 @@ type Recorder = {
   reads: (ElementReadOptions | undefined)[]
   acts: ActionRequest[]
   screenshots: number
+  frames: { width: number; height: number }[]
   probe: ProbeReport
   shots: { data: Buffer; mediaType: 'image/png' | 'image/jpeg'; width: number; height: number }[]
   checkExpectation: () => Promise<string | undefined>
@@ -62,6 +89,7 @@ function recorder(): Recorder {
     reads: [],
     acts: [],
     screenshots: 0,
+    frames: [],
     probe: { findings: [], inconclusive: [], truncated: 0 },
     shots: [{ data: PNG, mediaType: 'image/png', width: 1, height: 1 }],
     checkExpectation: async () => undefined,
@@ -92,6 +120,9 @@ function makeDriver(rec: Recorder, kind: TargetKind = 'web'): AuditDriver {
         scale: 1,
         split: rec.shots.length > 1,
       }
+    },
+    syncShotFrame(width, height) {
+      rec.frames.push({ width, height })
     },
     async readElements(_call, options) {
       rec.reads.push(options)
@@ -304,7 +335,7 @@ test('Android/iOS inline previews convert to <=1024 JPEG q70 while disk keeps th
         const outIndex = args.indexOf('--out')
         const outPath = args[outIndex + 1]
         assert.ok(outPath !== undefined)
-        writeFileSync(outPath, JPEG)
+        writeFileSync(outPath, jpegHeader(576, 1024))
         return { stdout: Buffer.from(''), stderr: '' }
       }
       throw new Error(`unexpected converter command ${command}`)
@@ -329,6 +360,7 @@ test('Android/iOS inline previews convert to <=1024 JPEG q70 while disk keeps th
     assert.ok(convert !== undefined)
     assert.ok(convert.includes('-Z') && convert.includes('1024'), 'long edge is capped at 1024')
     assert.ok(convert.includes('formatOptions') && convert.includes('70'), 'JPEG quality is 70')
+    assert.deepEqual(rec.frames.at(-1), { width: 576, height: 1024 }, 'syncShotFrame follows the displayed 576x1024 preview')
     await tools.dispose()
   } finally {
     processes.run = original
@@ -358,10 +390,34 @@ test('mobile inline preview falls back to the original image when no converter e
     assert.equal(shots.length, 2, 'all captured shots are still saved and listed')
     assert.ok(shots.every((shot) => shot.mediaType === 'image/png'))
     assert.deepEqual(readFileSync(shots[0]?.path as string), PNG)
+    assert.deepEqual(rec.frames.at(-1), { width: 1440, height: 2560 }, 'fallback keeps the original frame dimensions')
     await tools.dispose()
   } finally {
     processes.run = original
     rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('buildMobilePreview cleans its temp directory when conversion output is invalid', async () => {
+  const original = processes.run
+  const before = readdirSync(tmpdir()).filter((name) => name.startsWith('ux-audit-preview-')).length
+  try {
+    processes.run = async (command, args) => {
+      if (command === 'sips' && args[0] === '--version') return { stdout: Buffer.from('sips'), stderr: '' }
+      if (command === 'sips') {
+        const outPath = args[args.indexOf('--out') + 1]
+        assert.ok(outPath !== undefined)
+        writeFileSync(outPath, Buffer.from('not a jpeg'))
+        return { stdout: Buffer.from(''), stderr: '' }
+      }
+      throw new Error(`unexpected converter command ${command}`)
+    }
+    const preview = await buildMobilePreview({ data: PNG, mediaType: 'image/png', width: 1440, height: 2560 })
+    assert.equal(preview, undefined, 'invalid converter output falls back safely')
+    const after = readdirSync(tmpdir()).filter((name) => name.startsWith('ux-audit-preview-')).length
+    assert.equal(after, before, 'the temporary preview directory was cleaned up')
+  } finally {
+    processes.run = original
   }
 })
 
@@ -504,4 +560,252 @@ test('1024px Web preview scale keeps screenshot→viewport coordinate mapping ex
   const clip = sent?.clip as { scale: number }
   assert.ok(Math.abs(clip.scale - 1024 / 1440) < 1e-9, 'CDP captures at the 1024px long edge')
   assert.equal(result.scale, scale)
+})
+
+test('mobile preview hash is registered only after a successful inline, so a failed preview can be retried', async () => {
+  const dataDir = tmp('ux-audit-token-hash-retry-')
+  const original = processes.run
+  try {
+    const rec = recorder()
+    rec.shots = [{ data: PNG, mediaType: 'image/png', width: 1440, height: 2560 }]
+    const tools = makeTools(dataDir, rec, 'android')
+    const opened = await tools.callTool('ux_open', { targetType: 'android', appPackage: 'com.example' })
+    const runId = parse(opened).runId as string
+    const controller = new AbortController()
+    let failNextConversion = true
+    processes.run = async (command, args) => {
+      if (command === 'sips' && args[0] === '--version') return { stdout: Buffer.from('sips'), stderr: '' }
+      if (command === 'sips') {
+        if (failNextConversion) {
+          failNextConversion = false
+          controller.abort()
+          throw new Error('conversion cancelled')
+        }
+        const outPath = args[args.indexOf('--out') + 1]
+        assert.ok(outPath !== undefined)
+        writeFileSync(outPath, jpegHeader(576, 1024))
+        return { stdout: Buffer.from(''), stderr: '' }
+      }
+      throw new Error(`unexpected converter command ${command}`)
+    }
+
+    const failed = await tools.callTool('ux_screenshot', { runId, inlineImages: true }, { signal: controller.signal })
+    assert.equal(failed.isError, true, 'the aborted preview fails the call')
+    assert.equal(parse(failed).code, 'ABORTED')
+
+    const retried = await tools.callTool('ux_screenshot', { runId, inlineImages: true })
+    assert.equal(retried.isError, undefined)
+    assert.equal(retried.content.length, 2, 'a failed preview did not poison the run hash set')
+    const retriedShot = (parse(retried).shots as { deduped?: boolean }[])[0]
+    assert.equal(retriedShot?.deduped, undefined)
+
+    const duplicate = await tools.callTool('ux_screenshot', { runId, inlineImages: true })
+    assert.equal(duplicate.content.length, 1, 'the successfully inlined image now dedups')
+    assert.equal((parse(duplicate).shots as { deduped?: boolean }[])[0]?.deduped, true)
+    await tools.dispose()
+  } finally {
+    processes.run = original
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('cancelled flow skips screenshots and still returns partial results', async () => {
+  const dataDir = tmp('ux-audit-token-flow-cancel-')
+  try {
+    const rec = recorder()
+    const base = makeDriver(rec)
+    const controller = new AbortController()
+    let shotsAfterCancel = 0
+    const driver: AuditDriver = {
+      ...base,
+      async act(request) {
+        rec.acts.push(request)
+        controller.abort()
+        return { target: 'cancelled', changed: true }
+      },
+      async screenshot() {
+        shotsAfterCancel += 1
+        throw new Error('screenshot must not run after cancellation')
+      },
+    }
+    const config = normalizeSettings({ dataDir })
+    const tools = createUxAuditTools({
+      getConfig: () => config,
+      logger: { info() {}, warn() {} },
+      makeDriver: () => driver,
+    })
+    const opened = await tools.callTool('ux_open', {
+      targetType: 'web',
+      url: 'http://127.0.0.1/x',
+      screenshot: 'none',
+    })
+    const runId = parse(opened).runId as string
+    const result = await tools.callTool('ux_run_flow', {
+      runId,
+      screenshotMode: 'last',
+      steps: [
+        { name: '触发取消', action: 'click', target: '0' },
+        { name: '后续步骤', action: 'wait', ms: 1 },
+      ],
+    }, { signal: controller.signal })
+    assert.equal(result.isError, undefined, 'partial flow result is returned, not an ABORTED error')
+    const value = parse(result)
+    assert.equal(value.status, 'partial')
+    assert.equal(value.aborted, true)
+    assert.equal(value.nextStepIndex, 1)
+    assert.equal((value.steps as unknown[]).length, 1)
+    assert.deepEqual(value.shots, [])
+    assert.equal(shotsAfterCancel, 0, 'neither the loop nor the last-mode fallback captured after cancel')
+    await tools.dispose()
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('Android 1440x2560 inline preview center maps back to device (720,1280)', async () => {
+  const original = processes.run
+  const calls: string[][] = []
+  processes.run = async (command, args) => {
+    calls.push([command, ...args])
+    if (args.includes('screencap')) return { stdout: pngHeader(1440, 2560), stderr: '' }
+    return { stdout: Buffer.from(''), stderr: '' }
+  }
+  try {
+    const driver = new AndroidDriver({
+      config: () => ({ adbPath: '' } as unknown as UxAuditConfig),
+      logger: { info() {}, warn() {} },
+    })
+    const internals = driver as unknown as {
+      screen: { rotation: number; effWidth: number; effHeight: number; density: number }
+      serial: string
+    }
+    internals.screen = { rotation: 0, effWidth: 1440, effHeight: 2560, density: 420 }
+    internals.serial = 'emulator-5554'
+    const shot = await driver.screenshot({ targetLongEdge: 1024 }, CALL)
+    assert.equal(shot.shots[0]?.width, 1440)
+    assert.equal(shot.shots[0]?.height, 2560)
+    // The tool layer syncs to the 576x1024 preview after building the inline image.
+    driver.syncShotFrame(576, 1024)
+    await driver.act({ action: 'click', x: 288, y: 512 }, [], CALL)
+    const tap = calls.find((call) => call.includes('tap'))
+    assert.ok(tap !== undefined)
+    assert.deepEqual(tap.slice(-3), ['tap', '720', '1280'])
+    // A later raw screenshot still reports the full device dimensions, not the preview frame.
+    const next = await driver.screenshot({ targetLongEdge: 1024 }, CALL)
+    assert.equal(next.shots[0]?.width, 1440)
+    assert.equal(next.shots[0]?.height, 2560)
+  } finally {
+    processes.run = original
+  }
+})
+
+test('iOS 1440x2560 inline preview center maps back to simulator capture (720,1280)', async () => {
+  const original = processes.run
+  const calls: string[][] = []
+  processes.run = async (command, args) => {
+    calls.push([command, ...args])
+    if (command === 'xcrun' && args.includes('screenshot')) return { stdout: pngHeader(1440, 2560), stderr: '' }
+    if (command === 'idb' && args.includes('describe-all')) {
+      return {
+        stdout: Buffer.from(JSON.stringify([{ type: 'Button', label: '提交', frame: { x: 250, y: 400, width: 200, height: 200 } }])),
+        stderr: '',
+      }
+    }
+    return { stdout: Buffer.from(''), stderr: '' }
+  }
+  try {
+    const driver = new IosDriver({
+      config: () => ({ adbPath: '' } as unknown as UxAuditConfig),
+      logger: { info() {}, warn() {} },
+    })
+    const internals = driver as unknown as { hasIdb: boolean; udid: string }
+    internals.hasIdb = true
+    internals.udid = 'UDID'
+    const shot = await driver.screenshot({ targetLongEdge: 1024 }, CALL)
+    assert.equal(shot.shots[0]?.width, 1440)
+    assert.equal(shot.shots[0]?.height, 2560)
+    driver.syncShotFrame(576, 1024)
+    await driver.act({ action: 'click', x: 288, y: 512 }, [], CALL)
+    const tap = calls.find((call) => call[0] === 'idb' && call.includes('tap'))
+    assert.ok(tap !== undefined)
+    assert.deepEqual(tap.slice(-2), ['720', '1280'])
+    // Element rects are reported in the displayed preview space and still map back correctly.
+    const tree = await driver.readElements(CALL)
+    assert.deepEqual(tree.elements[0]?.rect, { x: 100, y: 160, width: 80, height: 80 })
+    await driver.act({ action: 'click', target: '0' }, tree.elements, CALL)
+    const elementTap = calls.filter((call) => call[0] === 'idb' && call.includes('tap')).at(-1)
+    assert.ok(elementTap !== undefined)
+    assert.deepEqual(elementTap.slice(-2), ['350', '500'])
+  } finally {
+    processes.run = original
+  }
+})
+
+test('DPR, clip and fullPage captures keep the synced viewport frame exact', async () => {
+  function capturePage(
+    doc: { width: number; height: number },
+    viewport: { width: number; height: number },
+    dpr = 1,
+  ): { page: PwPage; sent: Record<string, unknown>[] } {
+    const sent: Record<string, unknown>[] = []
+    const page = {
+      evaluate: async () => ({ ...doc, devicePixelRatio: dpr }),
+      viewportSize: () => viewport,
+      context: () => ({
+        newCDPSession: async () => ({
+          send: async (_method: string, params: Record<string, unknown>) => {
+            sent.push(params)
+            const clip = params.clip as { width: number; height: number; scale: number }
+            const width = Math.max(1, Math.round(clip.width * clip.scale))
+            const height = Math.max(1, Math.round(clip.height * clip.scale))
+            return { data: pngHeader(width, height).toString('base64') }
+          },
+          detach: async () => undefined,
+        }),
+      }),
+    } as unknown as PwPage
+    return { page, sent }
+  }
+
+  // DPR=2 does not multiply the CSS-pixel capture frame; 720x450 stays 720x450 and maps 1:1.
+  const dpr = capturePage({ width: 720, height: 450 }, { width: 720, height: 450 }, 2)
+  const dprResult = await capture(dpr.page, { fullPage: false, targetLongEdge: 1024 })
+  assert.equal(dprResult.scale, 1)
+  const dprFrame = nextShotFrame({ width: 0, height: 0 }, {
+    viewportOnly: true,
+    shot: { width: dprResult.shots[0]?.width ?? 0, height: dprResult.shots[0]?.height ?? 0 },
+  })
+  assert.deepEqual(dprFrame, { width: 720, height: 450 })
+  assert.deepEqual(mapShotPoint(360, 225, dprFrame, { width: 720, height: 450 }), { x: 360, y: 225 })
+
+  // A clip capture has its own geometry and must leave the synced viewport frame untouched.
+  const clip = capturePage({ width: 1440, height: 900 }, { width: 1440, height: 900 })
+  const clipResult = await capture(clip.page, {
+    clip: { x: 100, y: 50, width: 720, height: 450 },
+    targetLongEdge: 1024,
+  })
+  assert.equal(clipResult.scale, 1)
+  assert.equal((clip.sent[0]?.clip as { x: number }).x, 100)
+  const viewportFrame = nextShotFrame({ width: 0, height: 0 }, {
+    viewportOnly: true,
+    shot: { width: 1024, height: 640 },
+  })
+  const afterClip = nextShotFrame(viewportFrame, {
+    viewportOnly: false,
+    shot: { width: clipResult.shots[0]?.width ?? 0, height: clipResult.shots[0]?.height ?? 0 },
+  })
+  assert.deepEqual(afterClip, { width: 1024, height: 640 })
+  assert.deepEqual(mapShotPoint(512, 320, afterClip, { width: 1440, height: 900 }), { x: 720, y: 450 })
+
+  // A split full-page capture likewise leaves the viewport frame untouched.
+  const full = capturePage({ width: 6000, height: 5000 }, { width: 1440, height: 900 })
+  const fullResult = await capture(full.page, { fullPage: true, targetLongEdge: 1024 })
+  assert.equal(fullResult.split, true)
+  assert.ok(fullResult.shots.length > 1)
+  const afterFull = nextShotFrame(viewportFrame, {
+    viewportOnly: false,
+    shot: { width: fullResult.shots[0]?.width ?? 0, height: fullResult.shots[0]?.height ?? 0 },
+  })
+  assert.deepEqual(afterFull, { width: 1024, height: 640 })
+  assert.deepEqual(mapShotPoint(512, 320, afterFull, { width: 1440, height: 900 }), { x: 720, y: 450 })
 })

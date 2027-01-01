@@ -95,8 +95,12 @@ export class IosDriver implements AuditDriver {
   private readonly options: { config: () => UxAuditConfig; logger: { info(m: string): void; warn(m: string): void } }
   private udid: string | undefined
   private bundleId = ''
+  /** Displayed coordinate frame, set by `syncShotFrame` (may be a downscaled inline preview). */
   private shotWidth = 0
   private shotHeight = 0
+  /** Raw simulator screenshot pixel size, used to map frame points back for `idb`. */
+  private captureWidth = 0
+  private captureHeight = 0
   private hasIdb = false
 
   constructor(options: { config: () => UxAuditConfig; logger: { info(m: string): void; warn(m: string): void } }) {
@@ -142,6 +146,8 @@ export class IosDriver implements AuditDriver {
     const { stdout } = await processes.run('xcrun', ['simctl', 'io', udid, 'screenshot', '--type=png', '-'], { signal: call.signal })
     const png = stdout
     const size = readPngSize(png)
+    this.captureWidth = size.width
+    this.captureHeight = size.height
     this.shotWidth = size.width
     this.shotHeight = size.height
     void options
@@ -170,13 +176,23 @@ export class IosDriver implements AuditDriver {
         label?: string
         frame?: { x: number; y: number; width: number; height: number }
       }[]
-      const mapped = parsed.map((entry, index): ElementRef => ({
-        index,
-        role: entry.type ?? 'element',
-        name: (entry.label ?? '').slice(0, 60),
-        selector: `ios:${index}`,
-        rect: entry.frame ?? { x: 0, y: 0, width: 0, height: 0 },
-      }))
+      const scaleX = this.captureWidth > 0 && this.shotWidth > 0 ? this.shotWidth / this.captureWidth : 1
+      const scaleY = this.captureHeight > 0 && this.shotHeight > 0 ? this.shotHeight / this.captureHeight : 1
+      const mapped = parsed.map((entry, index): ElementRef => {
+        const rect = entry.frame ?? { x: 0, y: 0, width: 0, height: 0 }
+        return {
+          index,
+          role: entry.type ?? 'element',
+          name: (entry.label ?? '').slice(0, 60),
+          selector: `ios:${index}`,
+          rect: {
+            x: Math.round(rect.x * scaleX),
+            y: Math.round(rect.y * scaleY),
+            width: Math.round(rect.width * scaleX),
+            height: Math.round(rect.height * scaleY),
+          },
+        }
+      })
       const total = mapped.length
       return {
         elements: mapped.slice(0, MAX_ELEMENTS_PER_TABLE),
@@ -234,7 +250,7 @@ export class IosDriver implements AuditDriver {
     if (!this.hasIdb) throw new Error('ux_audit: iOS 交互需要安装 idb；当前仅有只读截屏与日志能力。')
     const udid = this.requireUdid()
     if (request.action === 'click' || request.action === 'fill') {
-      const point = resolvePoint(request, elements)
+      const point = this.toCapturePoint(resolvePoint(request, elements))
       await processes.run('idb', ['ui', 'tap', '--udid', udid, String(point.x), String(point.y)], { signal: call.signal })
       if (request.action === 'fill' && request.value !== undefined) {
         throwIfAborted(call.signal, 'act')
@@ -260,6 +276,17 @@ export class IosDriver implements AuditDriver {
   async checkExpectation(_expect: Expectation, call: DriverCallContext): Promise<string | undefined> {
     throwIfAborted(call.signal, 'checkExpectation')
     return undefined
+  }
+
+  /** Map a point in the displayed frame back to raw capture pixels for `idb ui tap`. */
+  private toCapturePoint(point: { x: number; y: number }): { x: number; y: number } {
+    if (this.shotWidth <= 0 || this.shotHeight <= 0 || this.captureWidth <= 0 || this.captureHeight <= 0) {
+      return point
+    }
+    return {
+      x: Math.round((point.x * this.captureWidth) / this.shotWidth),
+      y: Math.round((point.y * this.captureHeight) / this.shotHeight),
+    }
   }
 
   describeTarget(): TargetDescriptor {

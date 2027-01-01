@@ -316,8 +316,9 @@ export async function buildMobilePreview(
   const scale = longEdge > MOBILE_PREVIEW_LONG_EDGE ? MOBILE_PREVIEW_LONG_EDGE / longEdge : 1
   const targetWidth = Math.max(1, Math.round(sourceWidth * scale))
   const targetHeight = Math.max(1, Math.round(sourceHeight * scale))
-  const dir = await mkdtemp(join(tmpdir(), 'ux-audit-preview-'))
+  let dir: string | undefined
   try {
+    dir = await mkdtemp(join(tmpdir(), 'ux-audit-preview-'))
     const inputPath = join(dir, shot.mediaType === 'image/png' ? 'input.png' : 'input.jpg')
     const outputPath = join(dir, 'preview.jpg')
     await writeFile(inputPath, shot.data)
@@ -350,7 +351,7 @@ export async function buildMobilePreview(
     throwIfAborted(signal, 'inline preview')
     return undefined
   } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+    if (dir !== undefined) await rm(dir, { recursive: true, force: true }).catch(() => undefined)
   }
 }
 
