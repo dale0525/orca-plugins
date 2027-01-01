@@ -2375,26 +2375,74 @@ test('#96 renderDecisionZone IME 组合期间延迟局部重绘，结束后补�
   const card = { ...briefCard, cardId: 'card-ime-decision', lane: 'needs_confirm' }
   setup(runtime, { card, decision: decisionData([decisionItem()]) })
   api.renderDetailMain({ preserveScroll: false })
-  api.renderDecisionZone()
-  const textarea = runtime.makeTextArea('decision-text-142', {
-    value: '组合中的决定',
-    selectionStart: 2,
-    selectionEnd: 4,
-    dataset: { role: 'decision-text', formKey: 'item:142', q: '0' },
-  })
-  runtime.elements.set('decision-text-142', textarea)
-  runtime.document.activeElement = textarea
+  const zone = runtime.document.getElementById('decision-zone')
   const scroller = runtime.document.getElementById('detail-scroll')
+  const parseTextareaFromHtml = (html: string) => {
+    const match = html.match(/<textarea\b[^>]*data-role="decision-text"[^>]*>/)
+    assert.ok(match, 'decision zone renders a real decision textarea')
+    const tag = match[0]
+    const dataset: Record<string, string> = {}
+    for (const attr of tag.matchAll(/\bdata-([a-z0-9-]+)="([^"]*)"/g)) {
+      const key = attr[1]!.replace(/-([a-z])/g, (_all, letter: string) => letter.toUpperCase())
+      dataset[key] = attr[2]!
+    }
+    return runtime.makeTextArea('', {
+      value: '',
+      selectionStart: 0,
+      selectionEnd: 0,
+      dataset,
+    })
+  }
+  let zoneHtml = zone.innerHTML
+  let currentTextarea: any = null
+  Object.defineProperty(zone, 'innerHTML', {
+    configurable: true,
+    get() {
+      return zoneHtml
+    },
+    set(value: unknown) {
+      zoneHtml = String(value)
+      currentTextarea = zoneHtml.includes('data-role="decision-text"')
+        ? parseTextareaFromHtml(zoneHtml)
+        : null
+      scroller.scrollTop = 0
+    },
+  })
+  const expectedSelector = '[data-role="decision-text"][data-form-key="item:142"][data-q="0"]'
+  const queriedSelectors: string[] = []
+  const documentAny = runtime.document as any
+  const originalQuerySelector = documentAny.querySelector
+  documentAny.querySelector = (selector: string) => {
+    queriedSelectors.push(selector)
+    if (selector === expectedSelector) return currentTextarea
+    return typeof originalQuerySelector === 'function'
+      ? originalQuerySelector.call(runtime.document, selector)
+      : null
+  }
+  api.renderDecisionZone()
+  const textarea = currentTextarea
+  assert.ok(textarea)
+  assert.equal(textarea.id, '')
+  assert.equal(textarea.tagName, 'TEXTAREA')
+  assert.equal(textarea.dataset.role, 'decision-text')
+  assert.equal(textarea.dataset.formKey, 'item:142')
+  assert.equal(textarea.dataset.itemNumber, '142')
+  assert.equal(textarea.dataset.q, '0')
+  textarea.value = '组合中的决定'
+  textarea.selectionStart = 2
+  textarea.selectionEnd = 4
+  runtime.document.activeElement = textarea
   scroller.scrollTop = 333
   textarea.focusCalls = 0
   textarea.selectionSetCalls = 0
-  const zoneBefore = runtime.document.getElementById('decision-zone').innerHTML
+  const zoneBefore = zone.innerHTML
 
   triggerDocumentEvent(runtime, 'compositionstart', { target: textarea })
   assert.equal(textarea.dataset.composing, '1')
   api.selectOption('item:142', 0, 1, false)
   assert.deepEqual(api.state.detail.decision.selections['item:142:0'], [1])
-  assert.equal(runtime.document.getElementById('decision-zone').innerHTML, zoneBefore)
+  assert.equal(zone.innerHTML, zoneBefore)
+  assert.equal(currentTextarea, textarea)
   assert.equal(textarea.focusCalls, 0)
   assert.equal(textarea.selectionSetCalls, 0)
   assert.equal(textarea.selectionStart, 2)
@@ -2402,35 +2450,44 @@ test('#96 renderDecisionZone IME 组合期间延迟局部重绘，结束后补�
   assert.equal(scroller.scrollTop, 333)
 
   triggerDocumentEvent(runtime, 'compositionend', { target: textarea })
-  const zoneAfter = runtime.document.getElementById('decision-zone').innerHTML
+  const zoneAfter = zone.innerHTML
   assert.notEqual(zoneAfter, zoneBefore)
   assert.match(zoneAfter, /data-form-key="item:142"/)
   assert.match(zoneAfter, /data-opt="1"[^>]*aria-checked="true"/)
   assert.equal(textarea.dataset.composing, undefined)
-  assert.ok(textarea.focusCalls >= 1)
-  assert.ok(textarea.selectionSetCalls >= 1)
-  assert.equal(textarea.value, '组合中的决定')
-  assert.equal(textarea.selectionStart, 2)
-  assert.equal(textarea.selectionEnd, 4)
-  assert.equal(runtime.document.getElementById('detail-scroll').scrollTop, 333)
+  const textareaAfter = currentTextarea
+  assert.notEqual(textareaAfter, textarea)
+  assert.equal(textarea.focusCalls, 0)
+  assert.ok(textareaAfter.focusCalls >= 1)
+  assert.ok(textareaAfter.selectionSetCalls >= 1)
+  assert.equal(textareaAfter.value, '组合中的决定')
+  assert.equal(textareaAfter.selectionStart, 2)
+  assert.equal(textareaAfter.selectionEnd, 4)
+  assert.equal(runtime.document.activeElement, textareaAfter)
+  assert.ok(queriedSelectors.includes(expectedSelector))
+  assert.equal(scroller.scrollTop, 333)
 
-  textarea.focusCalls = 0
-  textarea.selectionSetCalls = 0
-  textarea.value = '普通输入'
-  textarea.selectionStart = 1
-  textarea.selectionEnd = 3
-  runtime.document.activeElement = textarea
-  runtime.document.getElementById('detail-scroll').scrollTop = 333
+  textareaAfter.focusCalls = 0
+  textareaAfter.selectionSetCalls = 0
+  textareaAfter.value = '普通输入'
+  textareaAfter.selectionStart = 1
+  textareaAfter.selectionEnd = 3
+  runtime.document.activeElement = textareaAfter
+  scroller.scrollTop = 333
   api.selectOption('item:142', 0, 0, false)
-  const zoneAfterNormal = runtime.document.getElementById('decision-zone').innerHTML
+  const zoneAfterNormal = zone.innerHTML
   assert.notEqual(zoneAfterNormal, zoneAfter)
   assert.match(zoneAfterNormal, /data-opt="0"[^>]*aria-checked="true"/)
-  assert.ok(textarea.focusCalls >= 1)
-  assert.ok(textarea.selectionSetCalls >= 1)
-  assert.equal(textarea.value, '普通输入')
-  assert.equal(textarea.selectionStart, 1)
-  assert.equal(textarea.selectionEnd, 3)
-  assert.equal(runtime.document.getElementById('detail-scroll').scrollTop, 333)
+  const textareaNormal = currentTextarea
+  assert.notEqual(textareaNormal, textareaAfter)
+  assert.equal(textareaAfter.focusCalls, 0)
+  assert.ok(textareaNormal.focusCalls >= 1)
+  assert.ok(textareaNormal.selectionSetCalls >= 1)
+  assert.equal(textareaNormal.value, '普通输入')
+  assert.equal(textareaNormal.selectionStart, 1)
+  assert.equal(textareaNormal.selectionEnd, 3)
+  assert.equal(runtime.document.activeElement, textareaNormal)
+  assert.equal(scroller.scrollTop, 333)
 })
 
 test('#96 心跳静默刷新 brief 保留 earlier 分页、展开状态与阅读位置；显式刷新才重置', async () => {
@@ -2929,5 +2986,274 @@ test('#96 态 A 审批拒绝区 closed/disconnected 禁用并早退；候选/重
       runtime.document.getElementById('needs-approval-zone').innerHTML,
       /data-approval-id="appr-2"/,
     )
+  }
+})
+
+test('#96 审批拒绝弹窗提交前 fail-closed：closed/断连/切换 card-chat/approvalId 变更均不发 POST 并刷新缓存', async () => {
+  const staleMessage = '会话状态或审批项已变更，请关闭弹窗后重试'
+  const makeDenyCard = (cardId: string, dispatchId: string) => ({
+    ...briefCard,
+    cardId,
+    lane: 'needs_confirm',
+    confirmSummary: '',
+    participants: [
+      {
+        chatId: `${cardId}-chat`,
+        botName: '下游 Bot',
+        status: 'working',
+        isDelivered: false,
+        directActiveWorkers: [
+          { dispatchId, title: '审批任务', state: 'waiting', ownerBotName: '下游 Bot' },
+        ],
+      },
+    ],
+  })
+  const setupDeny = async (cardId: string, dispatchId: string) => {
+    const runtime = appRuntime()
+    const { api } = runtime
+    const card = makeDenyCard(cardId, dispatchId)
+    let approvalGets = 0
+    pushFetchRoute(
+      runtime,
+      (url, init: any) => {
+        const method = String((init && init.method) || 'GET').toUpperCase()
+        if (url.includes(`/api/worker/${dispatchId}/approval`) && method === 'GET') {
+          approvalGets += 1
+          return runtime.jsonResponse({
+            ok: true,
+            dispatchId,
+            approvalId: `appr-${approvalGets}`,
+          })
+        }
+        if (url.includes('source=orchestrator')) return runtime.jsonResponse(briefPayload())
+        if (url.includes('/needs-you-context')) {
+          return runtime.jsonResponse({ source: 'downstream', entries: [] })
+        }
+        if (url.includes('/api/chat/chat-brief/decision')) {
+          return runtime.jsonResponse(decisionData([decisionItem()]))
+        }
+        if (url.includes('/api/snapshot')) return runtime.jsonResponse({ cards: [card], todos: [] })
+        throw new Error(`unexpected fetch ${method} ${url}`)
+      },
+      40,
+    )
+    const detail = setup(runtime, { card, decision: decisionData([decisionItem()]) })
+    api.renderDetailMain({ preserveScroll: false })
+    await flush()
+    await flush()
+    const openModal = () => {
+      clickAction(runtime, 'deny-approval', {
+        approvalId: 'appr-1',
+        dispatchId,
+        workerTitle: '审批任务',
+      })
+      assert.equal(api.state.modal && api.state.modal.variant, 'deny')
+      api.state.modal.reason = '仅拒绝本次'
+    }
+    const denyPosts = () =>
+      runtime.fetchCalls.filter((call) => call.method === 'POST' && call.url.includes('/deny')).length
+    return {
+      runtime,
+      api,
+      card,
+      detail,
+      dispatchId,
+      openModal,
+      denyPosts,
+      approvalGets: () => approvalGets,
+    }
+  }
+  const assertStale = (s: Awaited<ReturnType<typeof setupDeny>>) => {
+    assert.equal(s.denyPosts(), 0)
+    assert.ok(s.api.state.modal)
+    assert.equal(s.api.state.modal.error, staleMessage)
+    assert.match(s.runtime.document.getElementById('toast-root').innerHTML, /会话状态或审批项已变更/)
+    assert.match(s.runtime.document.getElementById('modal-root').innerHTML, /会话状态或审批项已变更/)
+  }
+
+  {
+    const s = await setupDeny('card-deny-closed', 'ctx-deny-closed')
+    s.openModal()
+    s.detail.decision.data.closed = true
+    await s.api.runConfirm()
+    await flush()
+    assertStale(s)
+    assert.equal(s.detail.approvals.entries.size, 0)
+    assert.equal(s.approvalGets(), 1)
+  }
+
+  {
+    const s = await setupDeny('card-deny-offline', 'ctx-deny-offline')
+    s.openModal()
+    s.api.state.disconnected = true
+    await s.api.runConfirm()
+    await flush()
+    assertStale(s)
+    assert.equal(s.detail.approvals.entries.size, 0)
+    assert.equal(s.approvalGets(), 1)
+  }
+
+  {
+    const s = await setupDeny('card-deny-card-switch', 'ctx-deny-card-switch')
+    s.openModal()
+    s.api.state.snapshot.cards.push({
+      ...briefCard,
+      cardId: 'card-deny-other',
+      lane: 'in_progress',
+      title: '另一张任务卡',
+      confirmSummary: '',
+      participants: [],
+    })
+    s.api.showDetail('card-deny-other', { push: false })
+    await flush()
+    await flush()
+    assert.equal(s.api.state.openCardId, 'card-deny-other')
+    await s.api.runConfirm()
+    await flush()
+    assertStale(s)
+  }
+
+  {
+    const s = await setupDeny('card-deny-chat-switch', 'ctx-deny-chat-switch')
+    s.openModal()
+    s.detail.chatId = 'chat-switched'
+    await s.api.runConfirm()
+    await flush()
+    await flush()
+    assertStale(s)
+    assert.equal(s.approvalGets(), 2)
+    const refreshed = s.detail.approvals.entries.get(s.dispatchId)
+    assert.ok(refreshed)
+    assert.equal(refreshed.approvalId, 'appr-2')
+  }
+
+  const approvalMutations: { name: string; mutate: (s: Awaited<ReturnType<typeof setupDeny>>) => void }[] = [
+    {
+      name: 'approvalId 变更为 appr-2',
+      mutate: (s) => {
+        const entry = s.detail.approvals.entries.get(s.dispatchId)
+        assert.ok(entry)
+        entry.approvalId = 'appr-2'
+      },
+    },
+    {
+      name: 'approvalId 变更为空',
+      mutate: (s) => {
+        const entry = s.detail.approvals.entries.get(s.dispatchId)
+        assert.ok(entry)
+        entry.approvalId = ''
+      },
+    },
+    {
+      name: '审批缓存项报错',
+      mutate: (s) => {
+        const entry = s.detail.approvals.entries.get(s.dispatchId)
+        assert.ok(entry)
+        entry.error = '读取权限请求失败'
+      },
+    },
+  ]
+  for (const [index, variant] of approvalMutations.entries()) {
+    const s = await setupDeny(`card-deny-approval-${index}`, `ctx-deny-approval-${index}`)
+    s.openModal()
+    variant.mutate(s)
+    await s.api.runConfirm()
+    await flush()
+    await flush()
+    assertStale(s)
+    assert.equal(s.approvalGets(), 2, `${variant.name} refetches approval cache`)
+    const refreshed = s.detail.approvals.entries.get(s.dispatchId)
+    assert.ok(refreshed)
+    assert.equal(refreshed.approvalId, 'appr-2')
+  }
+})
+
+test('#96 1.2s 补拉回调重查草稿/焦点/阅读位置，避免滚底；安全条件正常 autoScroll', async () => {
+  const runRefreshCase = async (
+    arrangeBeforeTimer: (ctx: {
+      runtime: Runtime
+      api: Record<string, any>
+      input: any
+      scroller: any
+    }) => void,
+  ) => {
+    const runtime = appRuntime()
+    const { api } = runtime
+    api.state.snapshot = { cards: [briefCard], todos: [] }
+    api.state.view = 'board'
+    runtime.history.reset('/mobile/')
+    pushFetchRoute(
+      runtime,
+      (url, init: any) => {
+        const method = String((init && init.method) || 'GET').toUpperCase()
+        if (url.includes('/api/chat/chat-refresh/send') && method === 'POST') {
+          return runtime.jsonResponse({ ok: true, requestId: 'req-refresh', delivery: 'sent' })
+        }
+        if (url.includes('/api/chat/chat-refresh/messages') && method === 'GET') {
+          return runtime.jsonResponse({ chatId: 'chat-refresh', closed: false, entries: [] })
+        }
+        throw new Error(`unexpected fetch ${method} ${url}`)
+      },
+      30,
+    )
+    api.showBotChat('card-brief', 'chat-refresh', '编排主对话', 'bot-orc', { push: false })
+    await flush()
+    const input = runtime.makeInput('followup-input', { value: '首条消息' })
+    runtime.elements.set('followup-input', input)
+    api.handleInput({ target: input })
+    await api.sendChatFollowup()
+    await flush()
+    const countMessages = () =>
+      runtime.fetchCalls.filter((call) => call.url.includes('/api/chat/chat-refresh/messages')).length
+    assert.equal(countMessages(), 2)
+    const scroller = runtime.document.getElementById('chat-scroll')
+    scroller.scrollHeight = 1000
+    scroller.clientHeight = 400
+    arrangeBeforeTimer({ runtime, api, input, scroller })
+    runtime.runPendingTimers()
+    await flush()
+    assert.equal(countMessages(), 3)
+    return { runtime, api, input, scroller }
+  }
+
+  {
+    const ctx = await runRefreshCase(({ runtime, api, input, scroller }) => {
+      scroller.scrollTop = 0
+      input.value = '途中新草稿'
+      runtime.elements.set('followup-input', input)
+      api.handleInput({ target: input })
+    })
+    assert.equal(ctx.scroller.scrollTop, 0)
+    assert.equal(ctx.api.state.chatDrafts.get('chat-refresh').text, '途中新草稿')
+  }
+
+  {
+    const ctx = await runRefreshCase(({ runtime, input, scroller }) => {
+      scroller.scrollTop = 50
+      input.value = ''
+      runtime.elements.set('followup-input', input)
+      runtime.document.activeElement = input
+    })
+    assert.equal(ctx.scroller.scrollTop, 50)
+  }
+
+  {
+    const ctx = await runRefreshCase(({ runtime, input, scroller }) => {
+      scroller.scrollTop = 100
+      input.value = ''
+      runtime.elements.set('followup-input', input)
+      runtime.document.activeElement = null
+    })
+    assert.equal(ctx.scroller.scrollTop, 100)
+  }
+
+  {
+    const ctx = await runRefreshCase(({ runtime, input, scroller }) => {
+      scroller.scrollTop = 600
+      input.value = ''
+      runtime.elements.set('followup-input', input)
+      runtime.document.activeElement = null
+    })
+    assert.equal(ctx.scroller.scrollTop, 1000)
   }
 })
