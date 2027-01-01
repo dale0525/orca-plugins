@@ -1892,6 +1892,8 @@ function isWriteAction(action) {
     action === 'watchdog-ignore-permanent' ||
     action === 'watchdog-restore-all' ||
     action === 'todo-submit' ||
+    action === 'deny-approval' ||
+    action === 'worker-deny' ||
     action === 'confirm-ok'
   )
 }
@@ -2008,6 +2010,7 @@ function exitDisconnected() {
     clearTimeout(state.reconnectTimer)
     state.reconnectTimer = null
   }
+  invalidateDetailApprovalCache()
   renderApp()
   renderDrawer()
 }
@@ -3316,12 +3319,18 @@ function renderOrchestratorBrief() {
   }
   const previousBody = document.getElementById('orchestrator-brief-body')
   const previousScrollTop = previousBody ? previousBody.scrollTop : null
+  const previousDetailScroll = document.getElementById('detail-scroll')
+  const previousDetailScrollTop = previousDetailScroll ? previousDetailScroll.scrollTop : null
   zone.innerHTML = orchestratorBriefHtml()
   syncOrchestratorBriefOverflow()
   syncOrchestratorBriefResizeObserver()
   if (previousScrollTop !== null) {
     const nextBody = document.getElementById('orchestrator-brief-body')
     if (nextBody) nextBody.scrollTop = previousScrollTop
+  }
+  if (previousDetailScrollTop !== null) {
+    const nextDetailScroll = document.getElementById('detail-scroll')
+    if (nextDetailScroll) nextDetailScroll.scrollTop = previousDetailScrollTop
   }
 }
 
@@ -3403,11 +3412,18 @@ function renderDecisionZone() {
   if (!zone) return
   const card = findCard(state.openCardId)
   if (!card) return
+  if (isImeCompositionActive()) {
+    imeComposition.pendingDecision = true
+    return
+  }
+  imeComposition.pendingDecision = false
+  const captured = captureScrollAndFocus()
   zone.innerHTML = decisionZoneHtml(card)
   renderHeader()
   renderFooter()
   renderNeedsApprovalZone()
   if (state.detail && isNeedsReviewState(card, state.detail)) scheduleDetailApprovals(state.detail, card)
+  restoreScrollAndFocus(captured, { chat: false })
 }
 
 function formatMessageText(text) {
@@ -3477,10 +3493,22 @@ const imeComposition = {
   target: null,
   pendingFooter: false,
   pendingDetail: false,
+  pendingDecision: false,
+  flushing: false,
 }
 
 function isImeComposing() {
   return imeComposition.composing === true
+}
+
+function isImeCompositionActive() {
+  if (imeComposition.flushing) return false
+  if (isImeComposing()) return true
+  const active = activeTextInputElement()
+  return Boolean(
+    active &&
+      (active.isComposing === true || (active.dataset && active.dataset.composing === '1')),
+  )
 }
 
 function activeTextInputElement() {
@@ -3524,10 +3552,13 @@ function handleCompositionStart(event) {
 
 function flushImeCompositionPending() {
   const pendingDetail = imeComposition.pendingDetail
+  const pendingDecision = imeComposition.pendingDecision
   const pendingFooter = imeComposition.pendingFooter
   imeComposition.pendingDetail = false
+  imeComposition.pendingDecision = false
   imeComposition.pendingFooter = false
   if (pendingDetail) renderApp()
+  else if (pendingDecision) renderDecisionZone()
   else if (pendingFooter) renderFooter()
 }
 
@@ -3542,15 +3573,29 @@ function resetImeComposition({ flush = true } = {}) {
       target.dataset.composing = ''
     }
   }
-  if (flush) flushImeCompositionPending()
-  else {
+  if (flush) {
+    imeComposition.flushing = true
+    try {
+      flushImeCompositionPending()
+    } finally {
+      imeComposition.flushing = false
+    }
+  } else {
     imeComposition.pendingFooter = false
     imeComposition.pendingDetail = false
+    imeComposition.pendingDecision = false
   }
 }
 
 function handleCompositionEnd() {
-  if (!imeComposition.composing && !imeComposition.pendingFooter && !imeComposition.pendingDetail) return
+  if (
+    !imeComposition.composing &&
+    !imeComposition.pendingFooter &&
+    !imeComposition.pendingDetail &&
+    !imeComposition.pendingDecision
+  ) {
+    return
+  }
   resetImeComposition({ flush: true })
 }
 
@@ -3588,7 +3633,8 @@ function captureScrollAndFocus() {
     const tag = typeof active.tagName === 'string' ? active.tagName.toLowerCase() : ''
     if (tag === 'input' || tag === 'textarea') {
       const isComposing =
-        active.isComposing === true || isImeComposing() || (active.dataset && active.dataset.composing === '1')
+        !imeComposition.flushing &&
+        (active.isComposing === true || isImeComposing() || (active.dataset && active.dataset.composing === '1'))
       const id = typeof active.id === 'string' ? active.id : ''
       let selector = ''
       if (!id && active.dataset && active.dataset.role) {
@@ -3687,11 +3733,20 @@ function detailApprovalCandidates(card) {
     if (rawState !== 'waiting' && rawState !== 'blocked') return
     seen.add(dispatchId)
     const participantName = participant && participant.botName ? participant.botName : ''
+    const rawRevision =
+      raw.revision !== undefined && raw.revision !== null
+        ? raw.revision
+        : raw.updatedAt !== undefined && raw.updatedAt !== null
+          ? raw.updatedAt
+          : raw.lastActivityAt !== undefined && raw.lastActivityAt !== null
+            ? raw.lastActivityAt
+            : ''
     out.push({
       dispatchId,
       state: rawState,
       title: String(raw.title || raw.agent || participantName || dispatchId),
       ownerBotName: String(raw.ownerBotName || participantName || ''),
+      revision: String(rawRevision),
     })
   }
   const participants = Array.isArray(card && card.participants) ? card.participants : []
@@ -3709,6 +3764,7 @@ function detailApprovalCandidates(card) {
         state: entry.status,
         title: entry.title || entry.botName || entry.agent,
         ownerBotName: entry.botName || '',
+        revision: entry.revision !== undefined ? entry.revision : entry.updatedAt,
       },
       null,
     )
@@ -3717,11 +3773,56 @@ function detailApprovalCandidates(card) {
   return out
 }
 
+function detailApprovalSignature(candidate, card) {
+  const cardRevision =
+    card && typeof card === 'object'
+      ? card.revision !== undefined && card.revision !== null
+        ? card.revision
+        : card.updatedAt !== undefined && card.updatedAt !== null
+          ? card.updatedAt
+          : ''
+      : ''
+  const snapshotRevision =
+    state.snapshot && typeof state.snapshot === 'object'
+      ? state.snapshot.revision !== undefined && state.snapshot.revision !== null
+        ? state.snapshot.revision
+        : state.snapshot.snapshotRevision !== undefined && state.snapshot.snapshotRevision !== null
+          ? state.snapshot.snapshotRevision
+          : ''
+      : ''
+  return JSON.stringify({
+    dispatchId: candidate.dispatchId,
+    state: candidate.state,
+    title: candidate.title,
+    ownerBotName: candidate.ownerBotName,
+    revision: candidate.revision || '',
+    cardRevision,
+    snapshotRevision,
+  })
+}
+
+function invalidateDetailApprovalCache(dispatchId = '') {
+  const detail = state.detail
+  if (!detail || !detail.approvals || !(detail.approvals.entries instanceof Map)) return
+  const id = String(dispatchId || '')
+  if (id) detail.approvals.entries.delete(id)
+  else detail.approvals.entries.clear()
+}
+
+function refetchDetailApprovals() {
+  const detail = state.detail
+  if (!detail || !detail.approvals) return
+  if (state.view !== 'detail' || state.disconnected || decisionDetailClosed(detail)) return
+  const card = findCard(detail.cardId)
+  if (card) scheduleDetailApprovals(detail, card)
+}
+
 function needsApprovalZoneHtml(card) {
   const detail = state.detail
   if (!detail || !detail.approvals) return ''
   const candidates = detailApprovalCandidates(card)
   if (candidates.length === 0) return ''
+  const approvalWriteDisabled = decisionDetailClosed(detail) || state.disconnected ? ' disabled' : ''
   const rows = []
   for (const candidate of candidates) {
     const entry = detail.approvals.entries.get(candidate.dispatchId)
@@ -3729,7 +3830,7 @@ function needsApprovalZoneHtml(card) {
     if (entry.approvalId) {
       rows.push(`<div class="needs-approval-row" data-dispatch-id="${esc(candidate.dispatchId)}">
         <span>${esc(entry.title || candidate.title)}：权限请求待处理</span>
-        <button class="btn danger chat-approval-deny" type="button" data-action="deny-approval" data-approval-id="${esc(entry.approvalId)}" data-dispatch-id="${esc(candidate.dispatchId)}" data-worker-title="${esc(entry.title || candidate.title)}" data-write="1">拒绝并说明原因</button>
+        <button class="btn danger chat-approval-deny" type="button" data-action="deny-approval" data-approval-id="${esc(entry.approvalId)}" data-dispatch-id="${esc(candidate.dispatchId)}" data-worker-title="${esc(entry.title || candidate.title)}" data-write="1"${approvalWriteDisabled}>拒绝并说明原因</button>
       </div>`)
     } else {
       rows.push(`<div class="needs-approval-row" data-dispatch-id="${esc(candidate.dispatchId)}"><span>${esc(entry.title || candidate.title)}：前往 Orca 窗口处理</span></div>`)
@@ -3747,13 +3848,37 @@ function renderNeedsApprovalZone() {
     zone.innerHTML = ''
     return
   }
+  const candidates = detailApprovalCandidates(card)
+  const candidateIds = new Set(candidates.map((candidate) => candidate.dispatchId))
+  const candidatesKey = Array.from(candidateIds).sort().join('\u0000')
+  if (state.detail.approvals && state.detail.approvals.entries instanceof Map) {
+    const approvals = state.detail.approvals
+    const entries = approvals.entries
+    if (typeof approvals.candidatesKey === 'string' && approvals.candidatesKey !== candidatesKey) {
+      entries.clear()
+    }
+    approvals.candidatesKey = candidatesKey
+    for (const dispatchId of Array.from(entries.keys())) {
+      if (!candidateIds.has(dispatchId)) entries.delete(dispatchId)
+    }
+    for (const candidate of candidates) {
+      const entry = entries.get(candidate.dispatchId)
+      if (
+        entry &&
+        typeof entry.signature === 'string' &&
+        entry.signature !== detailApprovalSignature(candidate, card)
+      ) {
+        entries.delete(candidate.dispatchId)
+      }
+    }
+  }
   zone.innerHTML = needsApprovalZoneHtml(card)
 }
 
 function scheduleDetailApprovals(detail, card) {
   if (!detail || !detail.approvals || state.disconnected) return
   if (state.view !== 'detail' || state.detail !== detail || !card) return
-  if (!isNeedsReviewState(card, detail)) return
+  if (!isNeedsReviewState(card, detail) || decisionDetailClosed(detail)) return
   if (typeof queueMicrotask === 'function') {
     queueMicrotask(() => ensureDetailApprovals(detail, card))
   } else {
@@ -3764,15 +3889,24 @@ function scheduleDetailApprovals(detail, card) {
 function ensureDetailApprovals(detail, card) {
   if (!detail || !detail.approvals || state.disconnected) return
   if (state.view !== 'detail' || state.detail !== detail || !card) return
-  if (!isNeedsReviewState(card, detail)) return
+  if (!isNeedsReviewState(card, detail) || decisionDetailClosed(detail)) return
   const candidates = detailApprovalCandidates(card)
   const candidateIds = new Set(candidates.map((candidate) => candidate.dispatchId))
+  const candidatesKey = Array.from(candidateIds).sort().join('\u0000')
+  if (
+    typeof detail.approvals.candidatesKey === 'string' &&
+    detail.approvals.candidatesKey !== candidatesKey
+  ) {
+    detail.approvals.entries.clear()
+  }
+  detail.approvals.candidatesKey = candidatesKey
   for (const dispatchId of Array.from(detail.approvals.entries.keys())) {
     if (!candidateIds.has(dispatchId)) detail.approvals.entries.delete(dispatchId)
   }
   for (const candidate of candidates) {
+    const signature = detailApprovalSignature(candidate, card)
     const existing = detail.approvals.entries.get(candidate.dispatchId)
-    if (existing) {
+    if (existing && existing.signature === signature) {
       existing.title = candidate.title
       existing.state = candidate.state
       if (existing.loading || existing.loaded) continue
@@ -3781,6 +3915,7 @@ function ensureDetailApprovals(detail, card) {
       dispatchId: candidate.dispatchId,
       title: candidate.title,
       state: candidate.state,
+      signature,
       approvalId: null,
       loading: true,
       loaded: false,
@@ -5098,13 +5233,16 @@ async function sendChatFollowup() {
     const currentSnapshot = currentEntry
       ? `${typeof currentEntry.text === 'string' ? currentEntry.text : ''}\u0000${currentEntry.now ? '1' : '0'}`
       : ''
-    const draftUnchanged = currentVersion === sentDraftVersion && currentSnapshot === sentDraftSnapshot
-    if (draftUnchanged) deleteChatDraft(sentChatId)
-    const isActiveSameChat =
-      state.view === 'chat' && state.chat === sentChat && state.chat.chatId === sentChatId
+    const sentStillMatches = currentVersion === sentDraftVersion && currentSnapshot === sentDraftSnapshot
+    const sentSameChat =
+      state.view === 'chat' && Boolean(state.chat) && state.chat.chatId === sentChatId
+    if (sentStillMatches) deleteChatDraft(sentChatId)
     sentChat.sending = false
-    if (isActiveSameChat) {
-      if (draftUnchanged) {
+    if (sentSameChat) {
+      if (sentStillMatches) {
+        const currentChat = state.chat
+        currentChat.followupText = ''
+        currentChat.followupNow = false
         sentChat.followupText = ''
         sentChat.followupNow = false
         const input = document.getElementById('followup-input')
@@ -5112,21 +5250,16 @@ async function sendChatFollowup() {
         updateFooterState()
         showToast('已发送追问')
         await loadChatMessages({ autoScroll: true })
-        setTimeout(() => {
-          if (
-            state.view === 'chat' &&
-            state.chat === sentChat &&
-            state.chat.chatId === sentChatId &&
-            chatDraftVersionOf(sentChatId) === sentDraftVersion
-          ) {
-            void loadChatMessages({ autoScroll: true })
-          }
-        }, 1200)
       } else {
         updateFooterState()
         showToast('已发送追问')
       }
-    } else if (draftUnchanged) {
+      setTimeout(() => {
+        if (state.view === 'chat' && state.chat && state.chat.chatId === sentChatId) {
+          void loadChatMessages({ autoScroll: sentStillMatches })
+        }
+      }, 1200)
+    } else if (sentStillMatches) {
       sentChat.followupText = ''
       sentChat.followupNow = false
     }
@@ -5228,8 +5361,6 @@ async function loadWorkerTranscript({ more = false, forceApproval = false } = {}
   }
 }
 
-// Legacy detail chat loader removed in v0.20.0 (kept as a marker for existing test slice boundaries):
-// async function loadMessages({ autoScroll = false } = {}) {
 async function loadDecision({ silent = false, preserveOnError = false } = {}) {
   if (state.view !== 'detail' || !state.detail) return
   const detail = state.detail
@@ -5288,15 +5419,17 @@ async function loadOrchestratorBrief({ force = false, silent = false } = {}) {
   if (!card || !detail.orchestratorBrief) return
   const brief = detail.orchestratorBrief
   const seq = ++brief.seq
-  // A main-brief refresh invalidates in-flight earlier pages and resets their pages/cursor.
-  brief.earlierSeq = (Number(brief.earlierSeq) || 0) + 1
-  brief.earlierEntries = []
-  brief.earlierCursor = null
-  brief.earlierOpen = false
-  brief.earlierLoading = false
-  brief.earlierError = null
+  if (!silent) {
+    // Explicit refresh / task switch resets earlier pagination; silent heartbeat refresh preserves it.
+    brief.earlierSeq = (Number(brief.earlierSeq) || 0) + 1
+    brief.earlierEntries = []
+    brief.earlierCursor = null
+    brief.earlierOpen = false
+    brief.earlierLoading = false
+    brief.earlierError = null
+    brief.error = null
+  }
   brief.loading = true
-  if (!silent) brief.error = null
   if (!detail.chatId) {
     brief.loaded = true
     brief.loading = false
@@ -5338,8 +5471,10 @@ async function loadOrchestratorBrief({ force = false, silent = false } = {}) {
     brief.loaded = true
     brief.loading = false
     brief.error = null
-    brief.hasMoreEarlier = payload.hasMoreEarlier === true
-    brief.windowLimited = payload.windowLimited === true
+    if (!silent) {
+      brief.hasMoreEarlier = payload.hasMoreEarlier === true
+      brief.windowLimited = payload.windowLimited === true
+    }
     renderOrchestratorBrief()
   } catch (error) {
     if (state.view !== 'detail' || state.detail !== detail || seq !== brief.seq) return
@@ -6017,6 +6152,14 @@ async function viewSourceQuote(formKey) {
 
 function openApprovalDenyModal({ approvalId, dispatchId = '', title = '' }) {
   if (!approvalId) return
+  if (state.disconnected) {
+    showToast('与电脑 Orca 连接中断，正在重连…')
+    return
+  }
+  if (state.view === 'detail' && decisionDetailClosed(state.detail)) {
+    showToast('该会话已关闭，仅支持查看历史')
+    return
+  }
   state.modal = {
     type: 'confirm',
     variant: 'deny',
@@ -6035,37 +6178,39 @@ function openApprovalDenyModal({ approvalId, dispatchId = '', title = '' }) {
       const endpoint = dispatchId
         ? `/api/worker/${encodeURIComponent(dispatchId)}/deny`
         : '/api/approval/deny'
-      const answer = await api(endpoint, {
-        method: 'POST',
-        body: { approvalId, ...(dispatchId ? { dispatchId } : {}), reason },
-        timeout: 20000,
-      })
-      if (answer && answer.ok === false) {
-        throw new Error(answer.message || answer.error || '拒绝权限请求失败')
-      }
-      if (state.view === 'worker' && state.worker && state.worker.dispatchId === dispatchId) {
-        const worker = state.worker
-        worker.approval.seq += 1
-        worker.approval = { approvalId: null, loading: false, loaded: false, error: null, state: null, seq: worker.approval.seq }
-        renderWorkerView()
-        void loadWorkerTranscript({ forceApproval: true })
-      } else if (state.view === 'detail') {
-        const detail = state.detail
-        if (detail && detail.approvals && dispatchId) {
-          const entry = detail.approvals.entries.get(String(dispatchId))
-          if (entry) {
-            entry.approvalId = null
-            entry.loading = false
-            entry.loaded = true
-            entry.error = null
-          }
+      try {
+        const answer = await api(endpoint, {
+          method: 'POST',
+          body: { approvalId, ...(dispatchId ? { dispatchId } : {}), reason },
+          timeout: 20000,
+        })
+        if (answer && answer.ok === false) {
+          throw new Error(answer.message || answer.error || '拒绝权限请求失败')
         }
-        renderDetailMain({ preserveScroll: true })
-        void loadDecision({ silent: true, preserveOnError: true })
-      } else if (state.view === 'chat') {
-        void loadChatMessages({ autoScroll: false })
+        if (state.view === 'worker' && state.worker && state.worker.dispatchId === dispatchId) {
+          const worker = state.worker
+          worker.approval.seq += 1
+          worker.approval = { approvalId: null, loading: false, loaded: false, error: null, state: null, seq: worker.approval.seq }
+          renderWorkerView()
+          void loadWorkerTranscript({ forceApproval: true })
+        } else if (state.view === 'detail') {
+          invalidateDetailApprovalCache(dispatchId)
+          renderNeedsApprovalZone()
+          renderDetailMain({ preserveScroll: true })
+          refetchDetailApprovals()
+          void loadDecision({ silent: true, preserveOnError: true })
+        } else if (state.view === 'chat') {
+          void loadChatMessages({ autoScroll: false })
+        }
+        return { message: (answer && answer.message) || '已拒绝本次权限请求并带原因续跑，Worker 未停止' }
+      } catch (error) {
+        if (state.view === 'detail') {
+          invalidateDetailApprovalCache(dispatchId)
+          renderNeedsApprovalZone()
+          refetchDetailApprovals()
+        }
+        throw error
       }
-      return { message: (answer && answer.message) || '已拒绝本次权限请求并带原因续跑，Worker 未停止' }
     },
   }
   renderModal()
@@ -6837,6 +6982,14 @@ function handleClick(event) {
       void runConfirm()
       return
     case 'deny-approval':
+      if (state.disconnected) {
+        showToast('与电脑 Orca 连接中断，正在重连…')
+        return
+      }
+      if (state.view === 'detail' && decisionDetailClosed(state.detail)) {
+        showToast('该会话已关闭，仅支持查看历史')
+        return
+      }
       openApprovalDenyModal({
         approvalId: actionEl.dataset.approvalId || '',
         dispatchId: actionEl.dataset.dispatchId || '',
