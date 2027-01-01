@@ -2,7 +2,7 @@
 //
 // 本模块只做确定性判定：无 I/O、无时钟读取（时间一律由调用方注入 `now` / `startedAt`），
 // 同样的输入必得同样的输出。WP1（扫描）、WP2（编排/运行时）、WP3（Watchdog 止损）共用这里的
-// 拒绝分类、逐目标动作、卡片级收敛与脱敏文案，双端 UI 只消费结果。
+// 拒绝分类、逐目标动作、卡片级收敛与原因文案，双端 UI 只消费结果。
 import { createHash } from 'node:crypto'
 import {
   CLEANUP_PROGRESS_ITEMS_LIMIT,
@@ -54,10 +54,10 @@ export function minimalCleanupFingerprint(itemIds: readonly string[] | undefined
     .slice(0, 40)
 }
 
-/** 兜底中文原因行：绝不透出路径、英文裸错或 chatId。 */
+/** 空原因兜底行。 */
 export const FALLBACK_REASON_TEXT = 'Orca 拒绝关闭该会话'
 
-/** 每个拒绝分类对应的结构化纯中文原因（不含路径 / 英文裸错 / chatId）。 */
+/** 每个拒绝分类对应的结构化中文原因。 */
 export const CLOSE_REFUSAL_REASON_TEXT: Record<CloseRefusalCategory, string> = {
   looking: '标签页正被查看，切离后自动完成',
   temporary: '会话暂时忙碌或有未读消息，稍后自动重试',
@@ -73,38 +73,21 @@ export function reasonTextForCategory(category: CloseRefusalCategory): string {
   return CLOSE_REFUSAL_REASON_TEXT[category] ?? FALLBACK_REASON_TEXT
 }
 
-/* --- 脱敏 -------------------------------------------------------------------------------- */
-
-/** 本机绝对路径（macOS / Linux / Windows）与长英文错误行都不允许出现在面向用户的文案里。 */
-const LOCAL_PATH_PATTERN =
-  /(?:\/(?:Users|Applications|Volumes|private|home|tmp|var|opt|usr|etc)\/[^\s，。；;：:、）)]*)|(?:[A-Za-z]:\\[^\s，。；;：:、）)]*)|(?:\/[\w.@-]+(?:\/[\w.@-]+)+)/g
-const CHAT_HANDLE_PATTERN = /(?:orca_session_id:|session:|chat:)[A-Za-z0-9_-]+/gi
-const BARE_CHAT_ID_PATTERN = /\b(?:chat|session|ctx)[-_][A-Za-z0-9_-]+\b/gi
-const UUID_PATTERN = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi
-const RAW_COMMAND_ERROR_PATTERN = /Command failed|ENOENT|EACCES|spawn\s|execFile/i
-const CJK_PATTERN = /[\u4e00-\u9fff]/
+/* --- 原因文本规整 ------------------------------------------------------------------------ */
 
 /**
- * 纯函数脱敏：剥离本机绝对路径、chat handle / UUID 裸串与英文裸错；若脱敏后为空、只剩英文
- * 长句或残留 `Command failed` 之类的裸错，回落到结构化中文兜底行。输出必为纯中文短句。
+ * 纯函数规整：折叠空白、去掉开头标点并限制 160 字；不改变原文内容。
+ * 空输入回落到传入的 fallback（默认结构化中文兜底行）。
  */
-export function sanitizeReasonText(text: string | null | undefined, chatId?: string): string {
-  let cleaned = String(text ?? '').trim()
-  if (cleaned === '') return FALLBACK_REASON_TEXT
-  if (chatId && chatId.trim() !== '') {
-    cleaned = cleaned.split(chatId.trim()).join('')
-  }
-  cleaned = cleaned
-    .replace(LOCAL_PATH_PATTERN, '')
-    .replace(CHAT_HANDLE_PATTERN, '')
-    .replace(BARE_CHAT_ID_PATTERN, '')
-    .replace(UUID_PATTERN, '')
+export function normalizeReasonText(
+  text: string | null | undefined,
+  fallback: string = FALLBACK_REASON_TEXT,
+): string {
+  const cleaned = String(text ?? '')
     .replace(/\s+/g, ' ')
     .replace(/^[：:，,;；\-\s]+/, '')
     .trim()
-  if (cleaned === '') return FALLBACK_REASON_TEXT
-  if (RAW_COMMAND_ERROR_PATTERN.test(cleaned)) return FALLBACK_REASON_TEXT
-  if (!CJK_PATTERN.test(cleaned)) return FALLBACK_REASON_TEXT
+  if (cleaned === '') return fallback
   return cleaned.length > 160 ? `${cleaned.slice(0, 159)}…` : cleaned
 }
 
@@ -273,7 +256,7 @@ export function legacyReasonKindForCategory(category: CloseRefusalCategory): Clo
 
 export type DecideTargetActionInput = {
   readiness: ChatCloseReadiness
-  refusal?: { category: CloseRefusalCategory }
+  refusal?: { category: CloseRefusalCategory; reasonText?: string }
   /** 已执行的清理/重试次数（0 表示尚未尝试）；对极简清理即已发送次数。 */
   attempts: number
   /** 注入时钟（epoch ms）。 */
@@ -310,21 +293,23 @@ function retryOrQuarantine(
   category: CloseRefusalCategory,
   attempts: number,
   now: number,
+  rawReason?: string,
 ): TargetAction {
+  const reasonText = normalizeReasonText(rawReason, reasonTextForCategory(category))
   if (attempts < MAX_CLEANUP_ATTEMPTS) {
     return {
       action: 'retry_backoff',
       nextRetryAt: now + backoffDelayMs(attempts),
       attempts: attempts + 1,
       category,
-      reasonText: reasonTextForCategory(category),
+      reasonText,
     }
   }
   return {
     action: 'quarantine',
     category,
     reasonKind: legacyReasonKindForCategory(category),
-    reasonText: reasonTextForCategory(category),
+    reasonText,
   }
 }
 
@@ -361,10 +346,12 @@ export function decideTargetAction(input: DecideTargetActionInput): TargetAction
     now - lastSentAt < WAIT_ITEMS_GRACE_MS
   const safetyReasons = safetyRedlineReasons(readiness, withinFinalGrace ? 0 : attempts)
   if (safetyReasons.length > 0) {
-    return { action: 'block_safety', reasons: safetyReasons, reasonText: safetyReasons.join('；') }
+    const safetyText = safetyReasons.join('；')
+    const reasonText = normalizeReasonText(refusal?.reasonText, safetyText)
+    return { action: 'block_safety', reasons: safetyReasons, reasonText }
   }
   if (refusal?.category === 'safety') {
-    const reasonText = reasonTextForCategory('safety')
+    const reasonText = normalizeReasonText(refusal.reasonText, reasonTextForCategory('safety'))
     return { action: 'block_safety', reasons: [reasonText], reasonText }
   }
 
@@ -381,7 +368,7 @@ export function decideTargetAction(input: DecideTargetActionInput): TargetAction
       return { action: 'block_safety', reasons, reasonText: reasons.join('；') }
     }
     if (refusal?.category === 'looking' || refusal?.category === 'temporary') {
-      return retryOrQuarantine(refusal.category, attempts, now)
+      return retryOrQuarantine(refusal.category, attempts, now, refusal.reasonText)
     }
     if (attempts === 0 && input.cleanupSentAt === undefined && input.cleanupItemFingerprint === undefined) {
       return { action: 'send_minimal_cleanup', itemIds }
@@ -398,15 +385,16 @@ export function decideTargetAction(input: DecideTargetActionInput): TargetAction
 
   if (refusal && refusal.category !== 'open_items') {
     const category = refusal.category
+    const reasonText = normalizeReasonText(refusal.reasonText, reasonTextForCategory(category))
     if (category === 'looking' || category === 'temporary') {
-      return retryOrQuarantine(category, attempts, now)
+      return retryOrQuarantine(category, attempts, now, refusal.reasonText)
     }
     if (category === 'manual') {
       return {
         action: 'quarantine',
         category,
         reasonKind: 'manual',
-        reasonText: reasonTextForCategory('manual'),
+        reasonText,
       }
     }
     // hard_platform / unknown：经有界退避重试仍失败后隔离。
@@ -416,14 +404,14 @@ export function decideTargetAction(input: DecideTargetActionInput): TargetAction
         nextRetryAt: now + backoffDelayMs(attempts),
         attempts: attempts + 1,
         category,
-        reasonText: reasonTextForCategory(category),
+        reasonText,
       }
     }
     return {
       action: 'quarantine',
       category,
       reasonKind: legacyReasonKindForCategory(category),
-      reasonText: reasonTextForCategory(category),
+      reasonText,
     }
   }
 
@@ -445,7 +433,7 @@ export type CardConvergenceSafety = {
   openItemIds?: string[]
   itemsUnknown?: boolean
   unreadUnknown?: boolean
-  /** 额外卡片级中文红线原因（调用方已生成，会再过一遍脱敏）。 */
+  /** 额外卡片级中文红线原因（调用方已生成，会再过一遍规整）。 */
   reasons?: string[]
 }
 
@@ -541,7 +529,7 @@ function cardSafetyReasons(safety: CardConvergenceSafety | undefined): string[] 
   if (openCount > 0) reasons.push(`仍有 ${openCount} 个未关闭 Item`)
   else if (openIds.length > 0) reasons.push(`仍有 ${openIds.length} 个未关闭 Item`)
   for (const extra of safety.reasons ?? []) {
-    const cleaned = sanitizeReasonText(extra)
+    const cleaned = normalizeReasonText(extra)
     if (cleaned && !reasons.includes(cleaned)) reasons.push(cleaned)
   }
   return reasons
@@ -564,7 +552,7 @@ function progressStateForTarget(
  * 卡片级收敛判定（安全解耦归档）：
  *
  * - 安全红线汇总（活跃 Worker / running-waiting Agent / 未决 needs-you / 开放 Item / 探针
- *   unknown / 目标级 `blocked_safety`）任一命中 → `blockedSafety`，列出逐项纯中文原因，绝不归档；
+ *   unknown / 目标级 `blocked_safety`）任一命中 → `blockedSafety`，列出逐项原因，绝不归档；
  * - 安全红线已清且仍有非 closed/非 quarantined 目标 → 仍需等待/重试，`nextState: 'cleaning'`；
  * - 安全红线已清且剩余目标全部 `closed` 或 `quarantined` → 可归档（置 `archivedAt`）；
  * - 旧 `blocked` 卡片（`previousState: 'blocked'`）：逐目标重算后，`blocked_safety` 中原因属
@@ -599,7 +587,7 @@ export function decideCardConvergence(input: DecideCardConvergenceInput): CardCo
   for (const entry of blockedTargets) {
     const target = entry.target
     const reasonText = target.lastReasonText
-      ? sanitizeReasonText(target.lastReasonText, target.chatId)
+      ? normalizeReasonText(target.lastReasonText)
       : reasonTextForCategory(categoryForLegacyReasonKind(normalizeLegacyReasonKind(target.lastReasonKind)))
     if (reasonText && !blockedReasons.includes(reasonText)) blockedReasons.push(reasonText)
   }
@@ -615,7 +603,7 @@ export function decideCardConvergence(input: DecideCardConvergenceInput): CardCo
     const reasonKind = normalizeLegacyReasonKind(target.lastReasonKind)
     const fallbackText = reasonTextForCategory(categoryForLegacyReasonKind(reasonKind))
     const reasonText = target.lastReasonText
-      ? sanitizeReasonText(target.lastReasonText, target.chatId)
+      ? normalizeReasonText(target.lastReasonText)
       : fallbackText
     return {
       chatId: target.chatId,
@@ -637,7 +625,7 @@ export function decideCardConvergence(input: DecideCardConvergenceInput): CardCo
     }
     if (target.botName) item.botName = target.botName
     if (target.title) item.title = target.title
-    if (target.lastReasonText) item.reasonText = sanitizeReasonText(target.lastReasonText, target.chatId)
+    if (target.lastReasonText) item.reasonText = normalizeReasonText(target.lastReasonText)
     return item
   })
   const cleanupProgress: CleanupProgress = {

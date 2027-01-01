@@ -10,9 +10,9 @@ import {
   isCleanupLooking,
   loadMoreLabel,
   paginateDoneCards,
+  cleanupMessageText,
+  normalizeCleanupReasonText,
   renderBoardNote,
-  safeCleanupMessage,
-  sanitizeCleanupReasonText,
   shouldLoadMoreOnScroll,
   showsCleanupStrip,
   watchdogPillModel,
@@ -77,7 +77,7 @@ test('cleanup progress summary renders「已关 N/M」and clamps invalid counts'
   assert.equal(cleanupProgressSummary(undefined), '')
 })
 
-test('cleanup progress rows show bot/title + sanitized Chinese reason without paths, raw errors or chatId', () => {
+test('cleanup progress rows keep bot/title and raw reason text, falling back only when empty', () => {
   const rows = cleanupProgressRows({
     total: 4,
     closed: 1,
@@ -99,28 +99,40 @@ test('cleanup progress rows show bot/title + sanitized Chinese reason without pa
         reasonText: 'chat-secret-3 标签页正被查看，切离后自动完成',
         retryable: true,
       },
+      {
+        chatId: 'chat-secret-4',
+        botName: '空原因',
+        title: '无原因',
+        state: 'blocked',
+        reasonText: '   ',
+      },
     ],
   })
-  assert.equal(rows.length, 3)
+  assert.equal(rows.length, 4)
   assert.equal(rows[0]?.stateLabel, '已关闭')
   assert.equal(rows[0]?.reasonText, '')
-  assert.equal(rows[1]?.reasonText, CLEANUP_GENERIC_ERROR)
-  assert.equal(rows[2]?.reasonText, '标签页正被查看，切离后自动完成')
+  assert.equal(rows[1]?.reasonText, 'Command failed: /Users/alice/orca/bin/orca bot chats close')
+  assert.equal(rows[2]?.reasonText, 'chat-secret-3 标签页正被查看，切离后自动完成')
   assert.equal(rows[2]?.retryable, true)
-  for (const row of rows) {
-    const text = `${row.botName} ${row.title} ${row.reasonText}`
-    assert.doesNotMatch(text, /\/Users\/|\/Applications\/|Command failed|chat-secret-/)
-  }
+  assert.equal(rows[3]?.reasonText, CLEANUP_GENERIC_ERROR)
+  assert.equal(rows[1]?.botName, '前端工程师')
+  assert.equal(rows[1]?.title, '进度条组件')
 })
 
-test('legacy snapshot cleanupMessage is sanitized or downgraded to generic Chinese', () => {
-  assert.equal(safeCleanupMessage('Command failed: /Users/alice/orca/bin/orca bot chats close'), CLEANUP_GENERIC_ERROR)
-  assert.equal(safeCleanupMessage('spawn /Applications/Orca.app/Contents/MacOS/Orca ENOENT'), CLEANUP_GENERIC_ERROR)
-  assert.equal(safeCleanupMessage('orca_session_id:abc 关闭失败', 'abc'), '关闭失败')
-  assert.equal(safeCleanupMessage('chat-looking-down 无法关闭'), '无法关闭')
-  assert.equal(safeCleanupMessage('仍有 2 个未关闭 Item'), '仍有 2 个未关闭 Item')
-  assert.equal(sanitizeCleanupReasonText('/Users/alice/tmp/x'), '')
-  assert.equal(sanitizeCleanupReasonText('Command failed'), '')
+test('legacy snapshot cleanupMessage keeps real text and only falls back to generic Chinese when empty', () => {
+  assert.equal(
+    cleanupMessageText('Command failed: /Users/alice/orca/bin/orca bot chats close'),
+    'Command failed: /Users/alice/orca/bin/orca bot chats close',
+  )
+  assert.equal(
+    cleanupMessageText('spawn /Applications/Orca.app/Contents/MacOS/Orca ENOENT'),
+    'spawn /Applications/Orca.app/Contents/MacOS/Orca ENOENT',
+  )
+  assert.equal(cleanupMessageText('orca_session_id:abc 关闭失败'), 'orca_session_id:abc 关闭失败')
+  assert.equal(cleanupMessageText('：仍有 2 个未关闭 Item'), '仍有 2 个未关闭 Item')
+  assert.equal(cleanupMessageText('   '), CLEANUP_GENERIC_ERROR)
+  assert.equal(normalizeCleanupReasonText('  '), '')
+  assert.equal(normalizeCleanupReasonText('长'.repeat(200)).length, 160)
 })
 
 test('retryable and looking helpers understand both legacy issues and structured progress', () => {

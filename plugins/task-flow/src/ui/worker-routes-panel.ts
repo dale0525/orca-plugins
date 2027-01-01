@@ -50,7 +50,7 @@ export type WorkerRoutesPanel = {
 
 export const DEFAULT_PROFILE_NAME = 'default'
 export const WORKER_ROUTES_PRIVACY_NOTICE =
-  '导出的 JSON 含私人路由信息（Profile、Agent、模型标识）。若已开启跨机同步，此内容可能传播到其他设备，请妥善保管。'
+  '导出的 JSON 含完整路由信息（Profile、Agent、模型标识），不做本地脱敏；若已开启跨机同步，此内容可能传播到其他设备，请妥善保管。'
 
 /* ---------------------------------------------------------------- pure helpers */
 
@@ -332,29 +332,32 @@ function codeText<T extends string>(map: Record<T, string>, code: unknown, fallb
     : fallback
 }
 
-/** Map a warning code to local fixed Chinese text; the RPC-supplied message is never rendered. */
-export function safeWarningText(entry: { code?: unknown } | null | undefined): string {
-  return codeText(WARNING_TEXT, entry?.code, '路由配置存在降级告警。')
+/** Prefer the warning's own message; code-only entries fall back to the local Chinese text. */
+export function warningText(entry: { code?: unknown; message?: unknown } | null | undefined): string {
+  const message = typeof entry?.message === 'string' ? entry.message.trim() : ''
+  return message.length > 0 ? message : codeText(WARNING_TEXT, entry?.code, '路由配置存在降级告警。')
 }
 
-/** Map a validation issue code to local fixed Chinese text; the RPC-supplied message is never rendered. */
-export function safeIssueText(issue: { code?: unknown } | null | undefined): string {
-  return codeText(ISSUE_TEXT, issue?.code, '配置存在校验问题，请修正后再试。')
+/** Prefer the issue's own message; code-only entries fall back to the local Chinese text. */
+export function issueText(issue: { code?: unknown; message?: unknown } | null | undefined): string {
+  const message = typeof issue?.message === 'string' ? issue.message.trim() : ''
+  return message.length > 0 ? message : codeText(ISSUE_TEXT, issue?.code, '配置存在校验问题，请修正后再试。')
 }
 
-/** Map the frozen save result to a user-facing outcome without leaking raw errors or paths. */
+/** Prefer the save result's own message; empty messages fall back to the local code text. */
 export function describeSaveResult(result: SaveWorkerRoutesResult): SaveOutcome {
   if (result.ok) return { kind: 'saved', message: 'Worker 路由已保存。' }
+  const message = typeof result.message === 'string' ? result.message.trim() : ''
   if (result.conflict === 'revision_mismatch') {
-    return { kind: 'conflict', message: '外部已更新配置，草稿已保留。请刷新比对后再保存，绝不会静默覆盖。' }
+    return { kind: 'conflict', message: message || '外部已更新配置，草稿已保留。请刷新比对后再保存，绝不会静默覆盖。' }
   }
   if (result.conflict === 'unsupported_version') {
-    return { kind: 'conflict', message: '当前配置为未知高版本，仅只读保护，禁止写入。' }
+    return { kind: 'conflict', message: message || '当前配置为未知高版本，仅只读保护，禁止写入。' }
   }
   if (result.conflict === 'corrupt_current') {
-    return { kind: 'conflict', message: '当前配置未通过校验，已保留原件并禁止写入。' }
+    return { kind: 'conflict', message: message || '当前配置未通过校验，已保留原件并禁止写入。' }
   }
-  return { kind: 'refused', message: codeText(REFUSAL_TEXT, result.refusal, '保存被拒绝，草稿已保留。') }
+  return { kind: 'refused', message: message || codeText(REFUSAL_TEXT, result.refusal, '保存被拒绝，草稿已保留。') }
 }
 
 /** One rule row rendered in the import preview: its diff kind and its local availability. */
@@ -430,14 +433,18 @@ const FAILURE_SUMMARIES: Record<WorkerRoutesFailureStage, string> = {
   'import-save': '导入保存失败，请稍后重试。',
 }
 
-/**
- * Every user-visible failure is a fixed, closed Chinese summary. The raw exception is passed in only
- * so callers funnel it through this gate; its message/stack (which may carry local paths or raw CLI
- * stderr) is never interpolated into the DOM, preview or cache.
- */
-export function safeFailureSummary(stage: WorkerRoutesFailureStage, failure?: unknown): string {
-  void failure
-  return FAILURE_SUMMARIES[stage]
+/** Prefer the real failure message; empty failures fall back to the stage's fixed Chinese summary. */
+export function failureSummaryText(stage: WorkerRoutesFailureStage, failure?: unknown): string {
+  const raw =
+    failure instanceof Error
+      ? failure.message
+      : typeof failure === 'string'
+        ? failure
+        : failure == null
+          ? ''
+          : String(failure)
+  const trimmed = raw.trim()
+  return trimmed.length > 0 ? trimmed : FAILURE_SUMMARIES[stage]
 }
 
 /* ---------------------------------------------------------------- DOM mount */
@@ -633,7 +640,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
         </label>
       </div>
       ${(healthByRule.get(rule.name)?.warnings ?? []).length > 0
-        ? `<div class="tf-wr-field__hint" data-role="rule-warnings">${(healthByRule.get(rule.name)?.warnings ?? []).map((code) => `<div>${escapeHtml(safeWarningText({ code }))}</div>`).join('')}</div>`
+        ? `<div class="tf-wr-field__hint" data-role="rule-warnings">${(healthByRule.get(rule.name)?.warnings ?? []).map((code) => `<div>${escapeHtml(warningText({ code }))}</div>`).join('')}</div>`
         : ''}
     </article>`
   }
@@ -688,7 +695,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
     const cards = rules.map((rule, index) => ruleCardHtml(rule, index)).join('')
     const visibleWarnings = allWarnings()
     const warn = visibleWarnings.length
-      ? `<div class="tf-wr__warnings" role="status">${visibleWarnings.map((entry) => `<div class="tf-wr__warning">${escapeHtml(safeWarningText(entry))}</div>`).join('')}</div>`
+      ? `<div class="tf-wr__warnings" role="status">${visibleWarnings.map((entry) => `<div class="tf-wr__warning">${escapeHtml(warningText(entry))}</div>`).join('')}</div>`
       : ''
     return `<div class="tf-wr" data-mode="list">
       ${toolbarHtml()}
@@ -726,8 +733,8 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
           </div>
           ${modelText ? `<div class="tf-wr-check__model ${row.diffKind === 'removed' ? 'is-struck' : 'tf-mono-sm'}">${escapeHtml(modelText)}</div>` : ''}
           ${row.health.tone === 'missing' ? `<div class="tf-wr-check__block">${icon('warning', 14)}<span>本机未找到目标 Agent 或模型，无法导入</span></div>` : ''}
-          ${blockingWarnings.length > 0 ? `<div class="tf-wr-check__block">${icon('warning', 14)}<span>${escapeHtml(blockingWarnings.map((code) => safeWarningText({ code })).join(' '))}</span></div>` : ''}
-          ${gentleWarnings.length > 0 ? `<div class="tf-wr-field__hint" data-role="import-gentle-warning" style="display:flex;align-items:flex-start;gap:6px;padding:6px 8px;border-radius:var(--tf-r-sm);background:var(--tf-lane);color:var(--tf-text-secondary)">${icon('warning', 14)}<span>${escapeHtml(gentleWarnings.map((code) => safeWarningText({ code })).join(' '))}</span></div>` : ''}
+          ${blockingWarnings.length > 0 ? `<div class="tf-wr-check__block">${icon('warning', 14)}<span>${escapeHtml(blockingWarnings.map((code) => warningText({ code })).join(' '))}</span></div>` : ''}
+          ${gentleWarnings.length > 0 ? `<div class="tf-wr-field__hint" data-role="import-gentle-warning" style="display:flex;align-items:flex-start;gap:6px;padding:6px 8px;border-radius:var(--tf-r-sm);background:var(--tf-lane);color:var(--tf-text-secondary)">${icon('warning', 14)}<span>${escapeHtml(gentleWarnings.map((code) => warningText({ code })).join(' '))}</span></div>` : ''}
         </div>`
       })
       .join('')
@@ -745,7 +752,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
     const issues = importPreview?.issues ?? []
     const issuesHtml =
       issues.length > 0
-        ? `<div class="tf-wr__banner tf-wr__banner--error" role="alert" data-role="import-issues">${icon('warning', 14)}<span>${escapeHtml(issues.map((issue) => safeIssueText(issue)).join(' '))}</span></div>`
+        ? `<div class="tf-wr__banner tf-wr__banner--error" role="alert" data-role="import-issues">${icon('warning', 14)}<span>${escapeHtml(issues.map((issue) => issueText(issue)).join(' '))}</span></div>`
         : ''
     const footerError =
       blocker && importText.trim() !== '' && (blocker !== 'preview_failed' || importPreview !== null)
@@ -833,7 +840,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
       const got = await request<GetWorkerRoutesResult>('taskflow.getWorkerRoutes')
       if (disposed) return
       if (!got.ok && !got.document) {
-        error = got.warnings && got.warnings.length > 0 ? safeWarningText(got.warnings[0]) : '无法读取 Worker 路由配置。'
+        error = got.warnings && got.warnings.length > 0 ? warningText(got.warnings[0]) : '无法读取 Worker 路由配置。'
       }
       storedDocument = got.document ?? null
       revision = got.revision
@@ -843,7 +850,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
       rules = toDrafts(storedDocument)
       baselineSignature = signatureOf(rules)
     } catch (failure) {
-      if (!disposed) error = safeFailureSummary('read', failure)
+      if (!disposed) error = failureSummaryText('read', failure)
     } finally {
       loading = false
       render()
@@ -958,7 +965,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
           conflictNeedsRefresh = true
           error = '配置已在外部更新，草稿已保留。请刷新比对后再保存。'
         } else {
-          error = preview.issues && preview.issues.length > 0 ? safeIssueText(preview.issues[0]) : IMPORT_FAILURE_TEXT[blocker]
+          error = preview.issues && preview.issues.length > 0 ? issueText(preview.issues[0]) : IMPORT_FAILURE_TEXT[blocker]
         }
         return { ok: false, ...(preview.conflict ? { conflict: preview.conflict } : {}) } as SaveWorkerRoutesResult
       }
@@ -988,7 +995,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
       }
       return result
     } catch (failure) {
-      if (!disposed) error = safeFailureSummary('save', failure)
+      if (!disposed) error = failureSummaryText('save', failure)
       return null
     } finally {
       if (!disposed) {
@@ -1031,7 +1038,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
       importPreviewToken = token
     } catch (failure) {
       if (disposed || !previewGuard.isCurrent(token, importText)) return
-      importSyntaxError = safeFailureSummary('preview', failure)
+      importSyntaxError = failureSummaryText('preview', failure)
     } finally {
       if (!disposed && previewGuard.isCurrent(token, importText)) {
         importBusy = false
@@ -1097,7 +1104,7 @@ export function mountWorkerRoutesPanel(root: HTMLElement, opts: WorkerRoutesPane
       }
     } catch (failure) {
       if (!disposed) {
-        error = safeFailureSummary('import-save', failure)
+        error = failureSummaryText('import-save', failure)
         if (importText !== inputAtSave) {
           importPreview = null
           importPreviewToken = null

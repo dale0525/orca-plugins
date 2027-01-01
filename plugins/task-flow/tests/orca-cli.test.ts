@@ -7,17 +7,13 @@ import { test } from 'node:test'
 import {
   chatIdOf,
   ConcurrencyLimiter,
-  containsSensitiveText,
   createOrcaCli,
-  redactCredentialText,
-  redactSensitiveText,
   CLOSE_CHATS_BATCH_SIZE,
   DEFAULT_MAX_CONCURRENT_CLI,
   describeCliFailure,
   describeCloseChatsFailure,
   escapeCmdArgument,
   escapeCmdCommand,
-  hasAmbiguousUnquotedPathBoundary,
   hasNoReplyHint,
   withNoReplyHint,
   hasCommandControlChars,
@@ -375,14 +371,18 @@ test('concurrent first agentSend calls spawn the --help probe only once', async 
   }
 })
 
-test('structuredFailureOf falls back to redacted non-empty stdout when stderr is empty', async () => {
-  const { execFile } = fakeExec(() => ({ stdout: 'backend exploded at /Users/alice/private token=SECRET', stderr: '', code: 1 }))
+test('structuredFailureOf falls back to raw non-empty stdout when stderr is empty', async () => {
+  const { execFile } = fakeExec(() => ({
+    stdout: 'backend exploded at /Users/alice/private SECRET=1',
+    stderr: '',
+    code: 2,
+  }))
   const cli = createOrcaCli({ execFile })
   const failed = await cli.agentRead('chat-1234')
   assert.equal(failed.ok, false)
   assert.match(failed.error ?? '', /backend exploded/)
-  assert.equal((failed.error ?? '').includes('/Users/alice'), false, 'stdout fallback is redacted')
-  assert.equal((failed.error ?? '').includes('SECRET'), false, 'credentials in stdout fallback are redacted')
+  assert.equal((failed.error ?? '').includes('/Users/alice'), true, 'stdout fallback keeps real text')
+  assert.equal((failed.error ?? '').includes('SECRET=1'), true)
   assert.equal(failed.errorCode, undefined)
 
   const plain = createOrcaCli({
@@ -392,7 +392,7 @@ test('structuredFailureOf falls back to redacted non-empty stdout when stderr is
   assert.equal(plainRead.error, 'plain backend failure', 'stdout text beats bare exit code')
 })
 
-test('structured error messages and sendHandoff warnings redact credentials and paths', async () => {
+test('structured error messages and sendHandoff warnings preserve raw credentials and paths', async () => {
   const bearer = 'sk-bearer-1234567890'
   const plainToken = 'plain-value'
   const apiToken = 'api-value'
@@ -407,20 +407,19 @@ test('structured error messages and sendHandoff warnings redact credentials and 
   const sent = await cli.sendHandoff({ bot: 'PM', subject: 's', body: 'b' })
   assert.equal(sent.ok, false)
   for (const secret of [bearer, plainToken, apiToken, '/Users/alice']) {
-    assert.equal(sent.message.includes(secret), false, `sendHandoff message must redact ${secret}`)
-    assert.equal((sent.errorObject?.message ?? '').includes(secret), false, `errorObject.message must redact ${secret}`)
-    assert.equal(warnings.some((line) => line.includes(secret)), false, `warn callback must redact ${secret}`)
+    assert.equal(sent.message.includes(secret), true, `sendHandoff message keeps ${secret}`)
+    assert.equal((sent.errorObject?.message ?? '').includes(secret), true, `errorObject.message keeps ${secret}`)
+    assert.equal(warnings.some((line) => line.includes(secret)), true, `warn callback keeps ${secret}`)
   }
   assert.ok(warnings.some((line) => line.includes('orchestration send 失败')))
-  assert.ok(warnings.some((line) => line.includes('[已脱敏]')))
 
   const read = await cli.agentRead('chat-1234')
   assert.equal(read.ok, false)
-  assert.equal((read.error ?? '').includes(bearer), false)
-  assert.equal((read.errorObject?.message ?? '').includes(bearer), false)
+  assert.equal((read.error ?? '').includes(bearer), true)
+  assert.equal((read.errorObject?.message ?? '').includes(bearer), true)
 })
 
-test('structured error.data is recursively redacted without losing non-sensitive fields', async () => {
+test('structured error.data is preserved recursively while depth/item budgets stay bounded', async () => {
   const sentinel = ['SECRET', 'SENTINEL', '123'].join('_')
   const apiSentinel = ['api', 'key', 'sentinel', '456'].join('-')
   const bearerSentinel = ['Bearer', 'abcdefghijklmnop'].join(' ')
@@ -452,18 +451,18 @@ test('structured error.data is recursively redacted without losing non-sensitive
     count: number
     flags: { retry: boolean; absent: null }
   }
-  assert.equal(data.token, '[REDACTED]')
-  assert.equal(data.nested.apiKey, '[REDACTED]')
-  assert.equal(data.nested.note.includes('abcdefghijklmnop'), false)
+  assert.equal(data.token, sentinel)
+  assert.equal(data.nested.apiKey, apiSentinel)
+  assert.equal(data.nested.note, bearerSentinel)
   assert.equal(data.code, 'foo')
   assert.equal(data.count, 3)
   assert.deepEqual(data.flags, { retry: true, absent: null })
   const serialized = JSON.stringify({ sent, warnings })
   for (const secret of [sentinel, apiSentinel, 'abcdefghijklmnop']) {
-    assert.equal(serialized.includes(secret), false, `complete failure result must not leak ${secret}`)
+    assert.equal(serialized.includes(secret), true, `failure result keeps ${secret}`)
   }
   assert.ok(sent.message.length > 0)
-  assert.equal(sent.message.includes(sentinel), false)
+  assert.equal(sent.message.includes('request failed'), true)
 
   const deepToken = ['deep', 'root', 'sentinel'].join('-')
   const deep: Record<string, unknown> = { token: deepToken }
@@ -477,8 +476,7 @@ test('structured error.data is recursively redacted without losing non-sensitive
   bigArray[80] = 'array-secret-sentinel-999'
   const bigObject: Record<string, string> = {}
   for (let index = 0; index < 100; index += 1) bigObject[`key${index}`] = `value-${index}`
-  const bigObjectToken = ['big', 'object', 'token', 'sentinel'].join('-')
-  bigObject.token = bigObjectToken
+  bigObject.token = 'big-object-token-sentinel'
   const { execFile: deepExec } = fakeExec(() => ({
     stdout: JSON.stringify({
       ok: false,
@@ -491,10 +489,16 @@ test('structured error.data is recursively redacted without losing non-sensitive
   const deepFailure = await deepCli.agentRead('chat-1234')
   assert.equal(deepFailure.ok, false)
   assert.equal(deepFailure.errorCode, 'deep_error')
-  const deepSerialized = JSON.stringify(deepFailure)
-  assert.equal(deepSerialized.includes('deep-token-sentinel'), false)
-  assert.equal(deepSerialized.includes('array-secret-sentinel'), false)
-  assert.equal(deepSerialized.includes(bigObjectToken), false)
+  const deepData = deepFailure.errorObject?.data as {
+    deep: Record<string, unknown>
+    bigArray: unknown[]
+    bigObject: Record<string, unknown>
+  }
+  assert.equal(deepData.deep.token, deepToken, 'top-level values survive the depth budget')
+  assert.equal(JSON.stringify(deepData).includes('[Truncated]'), true)
+  assert.equal(deepData.bigArray.length, 50, 'array entries are capped at 50')
+  assert.equal(deepData.bigArray.includes('array-secret-sentinel-999'), false)
+  assert.equal(Object.keys(deepData.bigObject).length, 50, 'object entries are capped at 50')
 })
 
 test('structured error without message never falls back to raw stdout data', async () => {
@@ -516,18 +520,19 @@ test('structured error without message never falls back to raw stdout data', asy
   assert.equal(sent.errorCode, 'bad_request')
   assert.ok(sent.message.length > 0)
   assert.match(sent.message, /Orca CLI error: bad_request/)
+  assert.equal(sent.message.includes(keySentinel), false, 'message falls back to the error code, not raw data')
   const data = sent.errorObject?.data as Record<string, unknown>
-  assert.equal(data['X-API-Key'], '[REDACTED]')
-  assert.equal(data.cookie, '[REDACTED]')
-  assert.equal(data.tokens, '[REDACTED]')
+  assert.equal(data['X-API-Key'], keySentinel)
+  assert.equal(data.cookie, cookieSentinel)
+  assert.deepEqual(data.tokens, ['a', tokenArrSentinel])
   const serialized = JSON.stringify({ sent, warnings })
   for (const secret of [keySentinel, cookieSentinel, tokenArrSentinel]) {
-    assert.equal(serialized.includes(secret), false, `structured failure must not leak ${secret}`)
+    assert.equal(serialized.includes(secret), true, `structured failure keeps ${secret}`)
   }
   assert.ok(warnings.some((line) => line.includes('bad_request')))
 })
 
-test('structured error.data node budget counts sensitive-key replacements', async () => {
+test('structured error.data node budget bounds wide payloads without altering values', async () => {
   const wide: Record<string, Record<string, string>> = {}
   for (let group = 0; group < 50; group += 1) {
     const inner: Record<string, string> = {}
@@ -545,9 +550,10 @@ test('structured error.data node budget counts sensitive-key replacements', asyn
   const failed = await cli.agentRead('chat-1234')
   assert.equal(failed.ok, false)
   const serialized = JSON.stringify(failed)
-  assert.equal(serialized.includes('sentinel-'), false)
-  const redactedCount = (serialized.match(/\[REDACTED\]/g) ?? []).length
-  assert.ok(redactedCount > 0 && redactedCount < 1000, `node cap bounds redacted entries (${redactedCount})`)
+  assert.equal(serialized.includes('sentinel-0-0'), true, 'leading values are preserved')
+  assert.equal(serialized.includes('sentinel-49-49'), false, 'node cap drops the tail')
+  const valueCount = (serialized.match(/sentinel-/g) ?? []).length
+  assert.ok(valueCount > 0 && valueCount < 1000, `node cap bounds entries (${valueCount})`)
 })
 
 test('agentWait clamps timeout to the CLI bounds and matches the subprocess timeout', async () => {
@@ -2974,19 +2980,26 @@ test('closeChats parses closed/already-closed/refused rows and never treats a re
   ])
 })
 
-test('closeChats reports a real failure in plain Chinese, never leaking the path or raw command', async () => {
+test('closeChats preserves the real envelope error and falls back to Chinese for unparseable output', async () => {
+  const raw = 'Command failed: /Applications/Orca.app/Contents/Resources/bin/orca bot chats close --bot x'
   const { execFile } = fakeExec(() => ({
     code: 1,
-    stdout: '',
-    stderr: 'Command failed: /Applications/Orca.app/Contents/Resources/bin/orca bot chats close --bot x',
+    stdout: JSON.stringify({ ok: false, error: { code: 'action_failed', message: raw } }),
+    stderr: raw,
   }))
   const cli = createOrcaCli({ execFile, orcaCli: '/opt/orca' })
   const result = await cli.closeChats('bot-pm', ['chat-a'])
   assert.equal(result.ok, false)
   assert.equal(result.supported, true)
-  assert.doesNotMatch(result.error ?? '', /Command failed/)
-  assert.doesNotMatch(result.error ?? '', /\/Applications/)
-  assert.match(result.error ?? '', /Orca 未返回可解析的关闭结果|Orca 拒绝关闭该会话/)
+  assert.equal(result.error, `Orca 拒绝关闭该会话：${raw}`)
+
+  const plain = createOrcaCli({
+    execFile: fakeExec(() => ({ code: 1, stdout: '', stderr: raw })).execFile,
+    orcaCli: '/opt/orca',
+  })
+  const plainResult = await plain.closeChats('bot-pm', ['chat-a'])
+  assert.equal(plainResult.ok, false)
+  assert.equal(plainResult.error, 'Orca 未返回可解析的关闭结果')
 })
 
 test('closeChats batches more than 100 chats and keeps every outcome', async () => {
@@ -3163,13 +3176,13 @@ test('P0-3: closeChats routes raw stderr to onLog only, never onWarning (no path
   assert.doesNotMatch(result.error ?? '', /Applications|Command failed/)
 })
 
-test('P0-3/P1-5: describeCloseChatsFailure strips a leaked path and closeChats keeps an error envelope without ok:false', async () => {
+test('P0-3/P1-5: describeCloseChatsFailure keeps raw error text and closeChats keeps an error envelope without ok:false', async () => {
   assert.equal(
     describeCloseChatsFailure(
       { ok: false, error: { message: 'Command failed: /Applications/Orca.app/bin/orca' } },
       { code: 1, stdout: '', stderr: '' },
     ),
-    'Orca 拒绝关闭该会话',
+    'Orca 拒绝关闭该会话：Command failed: /Applications/Orca.app/bin/orca',
   )
   assert.equal(
     describeCloseChatsFailure(
@@ -3189,14 +3202,19 @@ test('P0-3/P1-5: describeCloseChatsFailure strips a leaked path and closeChats k
   assert.match(result.error ?? '', /close failed/)
 })
 
-test('P0-3: parseCloseChatOutcome drops a refusal reason that leaks a raw path or command line', () => {
+test('P0-3: parseCloseChatOutcome preserves a raw refusal reason', () => {
   assert.deepEqual(
     parseCloseChatOutcome({
       chatId: 'c9',
       status: 'refused',
       reason: 'Command failed: /Applications/Orca.app/Contents/Resources/bin/orca',
     }),
-    { chatId: 'c9', title: null, status: 'refused' },
+    {
+      chatId: 'c9',
+      title: null,
+      status: 'refused',
+      reason: 'Command failed: /Applications/Orca.app/Contents/Resources/bin/orca',
+    },
   )
 })
 
@@ -3309,184 +3327,6 @@ test('worker abandon is `orchestration worker-abandon --dispatch <id> --json` an
 })
 
 
-test('#70 sensitive helper redacts = fields, Chinese punctuation, paths and plain tokens while keeping prose', () => {
-  assert.equal(containsSensitiveText('普通中文说明，没有凭据'), false)
-  assert.equal(containsSensitiveText('token=PLAIN_SECRET'), true)
-  assert.equal(containsSensitiveText('密码：PUNCT_SECRET'), true)
-  assert.equal(containsSensitiveText('路径为/Users/alice/private'), true)
-  assert.equal(containsSensitiveText(['ghp', 'synthetic123456'].join('_')), true)
-  assert.equal(containsSensitiveText('Bearer ' + 'syntheticToken'), true)
-  assert.equal(containsSensitiveText('决策已作废/由 owner 新消息替代'), false, 'prose slash is not a path')
-
-  const redacted = redactSensitiveText(
-    '说明：token=PLAIN_SECRET，密码：PUNCT_SECRET，路径：/Users/alice/private，Token：X',
-  )
-  assert.equal(redacted.includes('PLAIN_SECRET'), false)
-  assert.equal(redacted.includes('PUNCT_SECRET'), false)
-  assert.equal(redacted.includes('/Users/alice/private'), false)
-  assert.equal(redacted.includes('Token：X'), false)
-  assert.match(redacted, /说明：token=\[已脱敏\]，密码：\[已脱敏\]，路径：\[已脱敏\]/)
-  assert.equal(redactSensitiveText('决策已作废/由 owner 新消息替代'), '决策已作废/由 owner 新消息替代')
-
-  // R2 C: quoted/JSON fields, complete auth headers and global JWT replacement never leave a value.
-  const quoted = ['syn', 'thetic', 'SecretValue123'].join('')
-  const jwtA = ['eyJ', 'syntheticHeaderA'].join('') + '.' + ['syntheticPayloadA', '123'].join('') + '.' + ['syntheticSigA', '123'].join('')
-  const jwtB = ['eyJ', 'syntheticHeaderB'].join('') + '.' + ['syntheticPayloadB', '123'].join('') + '.' + ['syntheticSigB', '123'].join('')
-  const quotedText = `token="${quoted}" and token='${quoted}'`
-  const quotedOut = redactSensitiveText(quotedText)
-  assert.equal(quotedOut.includes(quoted), false)
-  assert.equal(containsSensitiveText(quotedText), true)
-  const jsonText = JSON.stringify({ token: quoted, api_key: quoted, password: quoted, secret: quoted })
-  const jsonOut = redactSensitiveText(jsonText)
-  assert.equal(jsonOut.includes(quoted), false)
-  assert.equal(containsSensitiveText(jsonText), true)
-  assert.match(jsonOut, /"token":"\[已脱敏\]"/)
-  const authText = `Authorization: Bearer ${quoted}`
-  const authOut = redactSensitiveText(authText)
-  assert.equal(authOut.includes(quoted), false)
-  assert.equal(authOut.toLowerCase().includes('bearer'), false)
-  assert.equal(containsSensitiveText(authText), true)
-  const proxyAuth = `proxy-authorization: basic ${quoted}`
-  assert.equal(redactSensitiveText(proxyAuth).includes(quoted), false)
-  const jwtOut = redactSensitiveText(`first ${jwtA} second ${jwtB}`)
-  assert.equal(jwtOut.includes(jwtA), false)
-  assert.equal(jwtOut.includes(jwtB), false)
-  assert.equal(containsSensitiveText(`first ${jwtA} second ${jwtB}`), true)
-  assert.equal((jwtOut.match(/\[凭据已脱敏\]/g) ?? []).length, 2)
-
-  // R2 D: Chinese slash enumerations are prose, while explicit paths after Chinese punctuation stay redacted.
-  const prose = '按开发/测试/上线顺序执行，不得跳过测试。'
-  assert.equal(containsSensitiveText(prose), false)
-  assert.equal(redactSensitiveText(prose), prose)
-  const pathSentence = '路径：/tmp/example.db 文件=/Users/foo/bar.json 及 按开发/测试/上线顺序执行。'
-  const pathOut = redactSensitiveText(pathSentence)
-  assert.equal(pathOut.includes('/tmp/example.db'), false)
-  assert.equal(pathOut.includes('/Users/foo/bar.json'), false)
-  assert.match(pathOut, /路径：\[已脱敏\]/)
-  assert.match(pathOut, /文件=\[路径已脱敏\]/)
-  assert.match(pathOut, /按开发\/测试\/上线顺序执行。/)
-})
-
-test('R3 P1-2/P2-6 Chinese-adjacent credentials, quoted auth, full Unicode paths and idempotent redaction', () => {
-  const tokenSecret = 'SYN_TOKEN_CASE'
-  const passSecret = 'SYN_PASS_CASE'
-  const authSecret = 'SYN_AUTH_CASE'
-  const prose = '按开发/测试/上线顺序执行，不得跳过测试。'
-  const input = `请用token="${tokenSecret}" 配置password='${passSecret}' Authorization: Bearer "${authSecret}" 文件=/tmp/配置.json 路径为/Users/foo/项目/配置.json ${prose}`
-  assert.equal(containsSensitiveText(input), true)
-  const once = redactSensitiveText(input)
-  for (const secret of [tokenSecret, passSecret, authSecret]) {
-    assert.equal(once.includes(secret), false, `raw value ${secret} must be gone`)
-  }
-  assert.equal(once.includes('配置.json'), false, 'full Unicode filename must be consumed')
-  assert.equal(once.includes('/tmp/配置'), false)
-  assert.equal(once.includes('/Users/foo'), false)
-  assert.equal(once.includes('"SYN_AUTH_CASE"'), false)
-  assert.match(once, /请用token=\[已脱敏\]/)
-  assert.match(once, /配置password=\[已脱敏\]/)
-  assert.match(once, /Authorization: \[已脱敏\]/)
-  assert.match(once, /文件=\[路径已脱敏\]/)
-  assert.match(once, /路径为\[路径已脱敏\]/)
-  assert.ok(once.includes(prose), 'Chinese slash enumeration stays intact')
-  const twice = redactSensitiveText(once)
-  const thrice = redactSensitiveText(twice)
-  assert.equal(twice, once, 'second redaction is identical (no extra right bracket)')
-  assert.equal(thrice, once, 'third redaction is identical')
-  assert.equal(containsSensitiveText(once), false)
-  assert.equal(containsSensitiveText(twice), false)
-
-  const samples = [
-    `Authorization: Bearer ${tokenSecret}`,
-    `Authorization: Bearer "${tokenSecret}"`,
-    `Authorization: Bearer '${tokenSecret}'`,
-    `proxy-authorization: Basic "${tokenSecret}"`,
-    `token=${tokenSecret}`,
-    `token="${tokenSecret}"`,
-    `请用token='${tokenSecret}'`,
-    JSON.stringify({ token: tokenSecret, password: passSecret }),
-    `文件=/tmp/配置.json ${prose}`,
-    `路径：/Users/foo/项目/配置.json ${prose}`,
-    'Bearer syntheticTokenValue',
-  ]
-  for (const sample of samples) {
-    const redacted = redactSensitiveText(sample)
-    assert.equal(redactSensitiveText(redacted), redacted, `redaction idempotent for ${sample}`)
-    assert.equal(redactSensitiveText(redactSensitiveText(redacted)), redacted)
-    assert.equal(redacted.includes(']]'), false, `no accumulated brackets for ${sample}`)
-  }
-})
-
-test('R4 B/C paired quotes and curly quotes redact whole paths idempotently and ambiguous boundaries are detected', () => {
-  assert.equal(hasAmbiguousUnquotedPathBoundary('同意清理，但文件 /tmp/a.db不要删除。'), true)
-  assert.equal(hasAmbiguousUnquotedPathBoundary('同意清理，但文件 "/tmp/a.db" 不要删除。'), false)
-  assert.equal(hasAmbiguousUnquotedPathBoundary('同意清理，但文件 /tmp/a.db 不要删除。'), false)
-  assert.equal(hasAmbiguousUnquotedPathBoundary('同意清理，文件=/tmp/配置.json。'), false)
-  const cases: [string, string][] = [
-    ['访问“/tmp/配置.json”', '访问“[路径已脱敏]”'],
-    ['访问‘/tmp/配置.json’', '访问‘[路径已脱敏]’'],
-    ['文件="/tmp/项目 甲/配置.json"', '文件="[路径已脱敏]"'],
-    ["文件='/tmp/项目 甲/配置.json'", "文件='[路径已脱敏]'"],
-    ['同意清理，但文件 "/tmp/a.db" 不要删除。', '同意清理，但文件 "[路径已脱敏]" 不要删除。'],
-    ['文件=/tmp/配置.json', '文件=[路径已脱敏]'],
-  ]
-  for (const [input, expected] of cases) {
-    assert.equal(containsSensitiveText(input), true, `sensitive: ${input}`)
-    const once = redactSensitiveText(input)
-    assert.equal(once, expected)
-    assert.equal(once.includes('配置.json'), false)
-    assert.equal(once.includes('甲/配置.json'), false)
-    assert.equal(once.includes('/tmp/a.db'), false)
-    const twice = redactSensitiveText(once)
-    const thrice = redactSensitiveText(twice)
-    assert.equal(twice, once, `idempotent second pass: ${input}`)
-    assert.equal(thrice, once, `idempotent third pass: ${input}`)
-    assert.equal(containsSensitiveText(once), false, `redacted text not sensitive: ${once}`)
-  }
-  assert.equal(redactSensitiveText(redactSensitiveText(redactSensitiveText('访问“/tmp/配置.json”'))), '访问“[路径已脱敏]”')
-})
-
-test('R1 P1-2: both redaction entry points cover PEM blocks, URL query credentials, Basic assignment and short JWTs', () => {
-  const pem = ['-----BEGIN ', 'SYNTHETIC', ' PRIVATE KEY-----', '\nMIIE_synthetic_body\n', '-----END ', 'SYNTHETIC', ' PRIVATE KEY-----'].join('')
-  const querySecret = 'SYN_QUERY_SECRET'
-  const apiSecret = 'SYN_API_SECRET'
-  const basicSecret = 'SYN_BASIC_SECRET'
-  const shortJwt = ['eyJ', 'short'].join('') + '.' + ['eyJ', 'payload'].join('') + '.' + 'sig'
-  const input = [
-    'before',
-    pem,
-    `after https://example.org/path?x=1&token=${querySecret}&api_key=${apiSecret}#frag`,
-    `authorization=Basic ${basicSecret}`,
-    `jwt ${shortJwt}`,
-  ].join('\n')
-  for (const redact of [redactSensitiveText, redactCredentialText]) {
-    const out = redact(input)
-    for (const secret of [pem, querySecret, apiSecret, basicSecret, shortJwt]) {
-      assert.equal(out.includes(secret), false, `${redact.name} must remove ${secret.slice(0, 20)}`)
-    }
-    assert.match(out, /https:\/\/example\.org\/path\?x=1&token=\[已脱敏\]&api_key=\[已脱敏\]#frag/)
-    assert.match(out, /authorization=\[已脱敏\]/)
-    assert.ok(out.includes('before') && out.includes('after'))
-  }
-  assert.equal(containsSensitiveText(input), true)
-})
-
-test('R1 P2-2: credential/redaction boundaries keep Chinese prose, recovery numbers, URLs and legitimate project paths', () => {
-  assert.equal(
-    redactSensitiveText('修复 /tmp/test.ts后完成了全部检查。'),
-    '修复 [路径已脱敏]后完成了全部检查。',
-  )
-  const command = redactSensitiveText('Command failed: orca bot chats close --json，但已恢复成功（3 次重试，exit 0）。')
-  assert.equal(command.includes('Command failed'), false)
-  assert.equal(command.includes('但已恢复成功（3 次重试，exit 0）。'), true)
-  const url = 'https://example.org/Applications/demo'
-  assert.equal(redactSensitiveText(url), url, 'a URL path is not a local Applications install path')
-  const projectPath = '/workspace/sk-exampleproject/src'
-  assert.equal(redactCredentialText(projectPath), projectPath, 'dispatch credential redaction keeps repo paths')
-  const full = redactSensitiveText(projectPath)
-  assert.equal(full, '[路径已脱敏]')
-  assert.equal(full.includes('sk-[凭据已脱敏]'), false)
-})
-
 test('R1 P1-7: checked binding parse tells a valid empty table apart from a malformed/skipped table', () => {
   assert.deepEqual(parseBindingTableResult(''), { ok: true, rows: [] })
   assert.equal(parseBindingTableResult('没有表格').ok, false)
@@ -3501,48 +3341,6 @@ test('R1 P1-7: checked binding parse tells a valid empty table apart from a malf
   )
   assert.equal(good.ok, true)
   assert.equal(good.rows.length, 1)
-})
-
-test('report redaction preserves prose while removing paths, secrets and failed-command lines', () => {
-  const input = [
-    '任务主体：接口已修复，详见 /workspace/orca-plugins/plugins/task-flow。',
-    '配置 token=SENSITIVE_TOKEN_VALUE 密码：SYN_PW_VALUE',
-    'Command failed: orca bot chats close --json /Applications/Orca.app/Contents/MacOS/orca',
-    '裸目录 /Applications 也需要脱敏',
-    '结尾：请继续验收。',
-  ].join('\n')
-  const redacted = redactSensitiveText(input)
-  assert.ok(redacted.includes('任务主体：接口已修复'), 'prose survives in-place redaction')
-  assert.ok(redacted.includes('结尾：请继续验收。'))
-  for (const secret of [
-    'SENSITIVE_TOKEN_VALUE',
-    'SYN_PW_VALUE',
-    '/workspace/orca-plugins',
-    '/Applications',
-    'Command failed',
-  ]) {
-    assert.equal(redacted.includes(secret), false, `redaction removes ${secret}`)
-  }
-  assert.match(redacted, /\[路径已脱敏\]/)
-  assert.match(redacted, /\[命令已脱敏\]/)
-  assert.equal(containsSensitiveText(redacted), false)
-  assert.equal(redactSensitiveText(redacted), redacted, 'redaction is idempotent')
-})
-
-test('dispatch credential redaction never erases legitimate repository paths', () => {
-  const body =
-    '请在 /workspace/orca-plugins 修复，路径：/Users/alice/private/repo；token=DISPATCH_SECRET，Authorization: Bearer BEARER_SECRET，{"password":"JSON_SECRET"}'
-  const redacted = redactCredentialText(body)
-  assert.ok(redacted.includes('/workspace/orca-plugins'), 'legal project path is preserved')
-  assert.ok(redacted.includes('/Users/alice/private/repo'), 'path key-value is preserved for dispatch')
-  for (const secret of ['DISPATCH_SECRET', 'BEARER_SECRET', 'JSON_SECRET']) {
-    assert.equal(redacted.includes(secret), false, `credential ${secret} is redacted`)
-  }
-  assert.equal(redactCredentialText(redacted), redacted, 'credential redaction is idempotent')
-  assert.ok(
-    redactSensitiveText(body).includes('路径已脱敏'),
-    'full redaction still removes paths for person-facing surfaces',
-  )
 })
 
 test('sendHandoff appends NO_REPLY_HINT idempotently only to plugin handoffs', async () => {
@@ -3638,24 +3436,6 @@ test('#70 botChatsChecked distinguishes a failed query from a genuinely empty ch
     const checked = await cli.botChatsChecked?.('b1')
     assert.equal(checked?.ok, false, `malformed chats ${JSON.stringify(malformed)} must be query_failed`)
     assert.deepEqual(await cli.botChats('b1'), [])
-  }
-})
-
-test('R2 P2-1: unquoted credential values stop at Chinese punctuation and keep trailing prose/numbers', () => {
-  for (const redact of [redactSensitiveText, redactCredentialText]) {
-    assert.equal(redact('token=DEMO。已验证完成'), 'token=[已脱敏]。已验证完成')
-    assert.equal(
-      redact('https://example.org/path?x=1&token=DEMO，已完成 42 项'),
-      'https://example.org/path?x=1&token=[已脱敏]，已完成 42 项',
-    )
-    assert.equal(
-      redact('authorization=Basic DEMO，已完成 42 项'),
-      'authorization=[已脱敏]，已完成 42 项',
-    )
-    assert.equal(
-      redact(`Authorization: Bearer DEMO，已完成 42 项`),
-      'Authorization: [已脱敏]，已完成 42 项',
-    )
   }
 })
 

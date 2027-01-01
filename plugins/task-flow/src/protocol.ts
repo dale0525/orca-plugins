@@ -449,7 +449,7 @@ export type CleanupCloseIssue = {
   retryable: boolean
   /** v0.10.0: finer-grained refusal category; absent on legacy persisted issues. */
   category?: CloseRefusalCategory
-  /** v0.10.0: sanitised pure-Chinese reason line (no paths / raw English errors); absent on legacy rows. */
+  /** v0.10.0: 展示用原因行（空白规整并截断至 160 字）；legacy rows 可能缺失。 */
   reasonText?: string
 }
 
@@ -594,7 +594,7 @@ export function truncateByCodePoints(value: string, max: number): string {
 
 /** Delivery credentials kept while a decision answer awaits a newly-created chat id confirmation. */
 export type PendingDecisionRoute = {
-  /** The already-redacted answer that was sent; retry resumes this, never a fresh send. */
+  /** The answer that was sent; retry resumes this, never a fresh send. */
   answer: string
   /** Host message id / request id used to recover the real chat id from the receipt. */
   messageId?: string
@@ -624,7 +624,7 @@ export type StoredDecision = {
    */
   context?: string
   status: 'open' | 'resolved' | 'dismissed'
-  /** Stable sha256 of the original normalized request fields; distinguishes redacted-equal requests. */
+  /** Stable sha256 of the original normalized request fields. */
   requestFingerprint?: string
   answer?: string
   routedToChatId?: string
@@ -1716,7 +1716,7 @@ export type AnswerNeedsYouBatchResponse = {
  *
  * Contract: `GET /api/worker/:dispatchId/transcript?limit=N` → a {@link WorkerTranscriptResponse}.
  * It is read-only and served to LAN/Tailscale phone browsers (NOT loopback-only): it reuses the
- * mobile board's Host/Origin/Sec-Fetch-Site checks, protocol-noise redaction, and clamps `limit ≤ 100`
+ * mobile board's Host/Origin/Sec-Fetch-Site checks, protocol-noise stripping, and clamps `limit ≤ 100`
  * with the same rate limiting, so a phone can watch a worker's progress without any write surface.
  */
 export type WorkerApprovalResponse = {
@@ -2281,7 +2281,7 @@ export type CleanupTargetRecord = {
   nextRetryAt?: number
   /** Last refusal classification (CloseRefusalCategory or CloseReasonKind, as persisted). */
   lastReasonKind?: string
-  /** Sanitised pure-Chinese reason line; never contains local paths or raw English errors. */
+  /** 展示用原因行：空白规整并截断至 160 字。 */
   lastReasonText?: string
   /** Open item ids still blocking this chat (used for the minimal targeted cleanup). */
   openItemIds?: string[]
@@ -2888,14 +2888,14 @@ export type SaveWorkerRoutesResult = {
 export const WORKER_ROUTE_HEALTH_STATUSES = ['ok', 'warning', 'error'] as const
 export type WorkerRouteHealthStatus = (typeof WORKER_ROUTE_HEALTH_STATUSES)[number]
 
-/** 手机唯一允许的三个字段：绝不含路径 / profile / 模型 ID / 原始探针错误。 */
+/** 手机三字段摘要白名单：只含计数与状态，不含路径 / profile / 模型 ID / 原始探针错误。 */
 export type WorkerRouteHealth = {
   ruleCount: number
   status: WorkerRouteHealthStatus
   warningCount: number
 }
 
-/** 由计数构造手机三字段摘要（白名单：只此三键，杜绝泄露）。 */
+/** 由计数构造手机三字段摘要（白名单契约：只此三键）。 */
 export function buildWorkerRouteHealth(input: {
   ruleCount: number
   warningCount: number

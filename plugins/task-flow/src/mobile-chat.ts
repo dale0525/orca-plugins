@@ -1,6 +1,5 @@
 // Pure chat/decision normalization for the mobile web board: `orca agent read` entries become the
 // compact MobileChatEntry list, and owner answers become one deterministic protocol message.
-import { containsSensitiveText, redactSensitiveText } from './orca-cli.ts'
 import {
   OWNER_ANSWER_MARKER,
   OWNER_ANSWER_PROTOCOL_MARKER,
@@ -805,16 +804,16 @@ export function normalizeStoredDecision(decision: StoredDecision): MobileStoredD
   const options: MobileDecisionOption[] = (decision.options ?? []).map((option) => {
     const detail = option.detail?.trim() ?? ''
     return {
-      label: redactSensitiveText(option.label),
-      ...(detail.length > 0 ? { detail: redactSensitiveText(detail) } : {}),
+      label: option.label,
+      ...(detail.length > 0 ? { detail } : {}),
       ...(recommended.length > 0 && option.label === recommended ? { recommended: true } : {}),
     }
   })
   const context =
-    typeof decision.context === 'string' ? redactSensitiveText(decision.context.trim()) : ''
+    typeof decision.context === 'string' ? decision.context.trim() : ''
   const answer =
-    typeof decision.answer === 'string' ? redactSensitiveText(decision.answer.trim()) : ''
-  const ask = redactSensitiveText(decision.ask)
+    typeof decision.answer === 'string' ? decision.answer.trim() : ''
+  const ask = decision.ask
   const status =
     decision.status === 'resolved' ? 'resolved' : decision.status === 'dismissed' ? 'dismissed' : 'open'
   const rawReason =
@@ -822,10 +821,6 @@ export function normalizeStoredDecision(decision: StoredDecision): MobileStoredD
       ? decision.dismissReason.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 500)
       : ''
   const dismissReason = rawReason
-    ? containsSensitiveText(rawReason)
-      ? '原因含敏感信息，已脱敏'
-      : rawReason
-    : ''
   const dismissedAt =
     status === 'dismissed' &&
     typeof decision.dismissedAt === 'number' &&

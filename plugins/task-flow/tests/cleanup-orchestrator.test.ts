@@ -33,7 +33,7 @@ import {
   type StoredCardState,
   type WorkerNode,
 } from '../src/protocol.ts'
-import { WAIT_ITEMS_GRACE_MS } from '../src/cleanup-policy.ts'
+import { WAIT_ITEMS_GRACE_MS, reasonTextForCategory } from '../src/cleanup-policy.ts'
 import { buildGraph, type GraphInput } from '../src/graph-builder.ts'
 
 const NOW = 1_700_000_000_000
@@ -1409,26 +1409,27 @@ test('a fully pushed closeout request carries no redundant upstream guidance', (
 
 /* ------------------------------------------------------------------ 0.6.0 closeChats chain */
 
-test('classifyCloseRefusal maps fixed English reasons to v0.10 categories and pure-Chinese text', () => {
+test('classifyCloseRefusal maps fixed English reasons to v0.10 categories and preserves raw reason text', () => {
   const looking = classifyCloseRefusal('Someone is looking at it.')
   assert.equal(looking.kind, 'looking')
   assert.equal(looking.category, 'looking')
   assert.equal(looking.retryable, true)
-  assert.match(looking.reasonText, /标签页正被查看/)
+  assert.equal(looking.reasonText, 'Someone is looking at it.')
+  assert.equal(looking.message, 'Someone is looking at it.')
 
   const openItems = classifyCloseRefusal('It has open items.')
   assert.equal(openItems.category, 'open_items')
   assert.equal(openItems.kind, 'blocked')
-  assert.match(openItems.reasonText, /未关闭 Item/)
+  assert.equal(openItems.reasonText, 'It has open items.')
 
   const working = classifyCloseRefusal('It is working, has a message waiting, or waits for an answer.')
   assert.equal(working.category, 'safety')
   assert.equal(working.kind, 'blocked')
-  assert.match(working.reasonText, /活跃 Worker|运行中/)
+  assert.equal(working.reasonText, 'It is working, has a message waiting, or waits for an answer.')
 
   const platform = classifyCloseRefusal('It has running workers, unread mail or an unanswered request.')
   assert.equal(platform.category, 'hard_platform')
-  assert.match(platform.reasonText, /系统锁死/)
+  assert.equal(platform.reasonText, 'It has running workers, unread mail or an unanswered request.')
 
   for (const reason of [
     'An automation runs in it.',
@@ -1436,6 +1437,7 @@ test('classifyCloseRefusal maps fixed English reasons to v0.10 categories and pu
   ]) {
     const classified = classifyCloseRefusal(reason)
     assert.equal(classified.retryable, false, reason)
+    assert.equal(classified.reasonText, reason)
   }
   for (const reason of [
     'It is a Home Chat.',
@@ -1445,18 +1447,25 @@ test('classifyCloseRefusal maps fixed English reasons to v0.10 categories and pu
     const manual = classifyCloseRefusal(reason)
     assert.equal(manual.category, 'manual', reason)
     assert.equal(manual.retryable, false)
-    assert.match(manual.reasonText, /需人工处理/)
+    assert.equal(manual.reasonText, reason)
   }
   assert.equal(classifyCloseRefusal('Something unexpected.').category, 'unknown')
+  // Empty/whitespace raw reasons fall back to the categorized Chinese text.
+  const empty = classifyCloseRefusal('   ')
+  assert.equal(empty.category, 'unknown')
+  assert.equal(empty.reasonText, reasonTextForCategory('unknown'))
+  assert.match(classifyCloseRefusal('').message, /Orca 拒绝关闭该会话/)
 })
 
-test('P0-3/P1-5: classifyCloseRefusal strips a leaked path and never leaks raw English errors', () => {
-  const leaked = classifyCloseRefusal('Command failed: /Applications/Orca.app/bin/orca bot chats close')
-  assert.doesNotMatch(leaked.message, /Applications|Command failed/)
-  assert.match(leaked.message, /Orca 拒绝关闭该会话/)
-  // An already-sanitised fallback stays pure Chinese (no double-prefix / raw English).
+test('P0-3/P1-5: classifyCloseRefusal keeps unknown raw errors verbatim (including paths)', () => {
+  const raw = 'Command failed: /Applications/Orca.app/bin/orca bot chats close'
+  const classified = classifyCloseRefusal(raw)
+  assert.equal(classified.category, 'unknown')
+  assert.equal(classified.message, raw)
+  assert.equal(classified.reasonText, raw)
+  // An already-Chinese fallback stays verbatim too.
   assert.equal(classifyCloseRefusal('Orca 拒绝关闭该会话').message, 'Orca 拒绝关闭该会话')
-  assert.match(classifyCloseRefusal('需人工处理：某原因').message, /需人工处理/)
+  assert.equal(classifyCloseRefusal('需人工处理：某原因').message, '需人工处理：某原因')
 })
 
 test('closeCandidatesFor only returns Condition-B settled, still-open chats', () => {
@@ -1509,10 +1518,13 @@ test('advanceCleanup keeps cleaning with the looking hint and retryable issue wh
     now: NOW + 1000,
   })
   assert.equal(result.state, 'cleaning')
-  assert.match(result.message, /标签页正被查看，切离后自动完成/)
+  assert.equal(result.message, 'Someone is looking at it.')
   assert.equal(result.issues.length, 1)
   assert.equal(result.issues[0]?.kind, 'looking')
   assert.equal(result.issues[0]?.retryable, true)
+  assert.equal(result.issues[0]?.message, 'Someone is looking at it.')
+  assert.equal(result.issues[0]?.reasonText, 'Someone is looking at it.')
+  assert.equal(result.targets['chat-pm']?.lastReasonText, 'Someone is looking at it.')
   assert.deepEqual(result.pendingChatIds, ['chat-pm'])
 })
 
@@ -1531,11 +1543,33 @@ test('advanceCleanup retries an open-items refusal boundedly instead of blocking
     now: NOW + 1000,
   })
   assert.equal(first.state, 'cleaning')
-  assert.match(first.message, /仍有未关闭 Item/)
+  assert.equal(first.message, 'It has open items.')
   assert.equal(first.issues[0]?.category, 'open_items')
+  assert.equal(first.issues[0]?.message, 'It has open items.')
   assert.equal(first.targets['chat-pm']?.state, 'retrying')
   assert.equal(first.targets['chat-pm']?.attempts, 1)
+  assert.equal(first.targets['chat-pm']?.lastReasonText, 'It has open items.')
   assert.equal(first.targets['chat-pm']?.nextRetryAt, NOW + 1000 + 30_000)
+})
+
+test('advanceCleanup falls back to the categorized Chinese text when a refusal reason is empty', () => {
+  const result = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ lastActivityAt: NOW }) },
+    closeResults: {
+      'chat-pm': { chatId: 'chat-pm', title: null, status: 'refused', reason: '   ' },
+    },
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 1000,
+  })
+  assert.equal(result.state, 'cleaning')
+  assert.match(result.message, /Orca 拒绝关闭该会话/)
+  assert.match(result.issues[0]?.message ?? '', /Orca 拒绝关闭该会话/)
+  assert.match(result.targets['chat-pm']?.lastReasonText ?? '', /Orca 拒绝关闭该会话/)
 })
 
 test('advanceCleanup quarantines and safely archives a manual-only window', () => {
@@ -1670,7 +1704,7 @@ test('#40 旧 blocked 卡片首次推进自动收敛归档并隔离平台锁死�
   assert.equal(result.issues.length, 0)
 })
 
-test('#40 安全红线（活跃 Worker / unknown）绝不归档，消息不含 chatId/路径/英文裸错', () => {
+test('#40 安全红线（活跃 Worker / unknown）绝不归档，消息优先透传真实拒绝原因', () => {
   const worker = advanceCleanup({
     state: cleaningState(NOW),
     chatsClosed: { 'chat-pm': false },
@@ -1686,7 +1720,55 @@ test('#40 安全红线（活跃 Worker / unknown）绝不归档，消息不含 c
   })
   assert.equal(worker.state, 'blocked')
   assert.equal(worker.archived, undefined)
+  const rawRefusal = 'It is working, has a message waiting, or waits for an answer.'
+  assert.match(worker.message, /It is working, has a message waiting, or waits for an answer\./)
+  assert.equal(worker.issues[0]?.message, rawRefusal)
+  assert.equal(worker.issues[0]?.reasonText, rawRefusal)
+  assert.equal(worker.targets['chat-pm']?.lastReasonText, rawRefusal)
   assert.doesNotMatch(worker.message, /chat-pm|\/Applications|\/Users|Command failed/)
+
+  // Without a real refusal reason, the active-worker safety text remains the fallback.
+  const safetyOnly = advanceCleanup({
+    state: cleaningState(NOW),
+    chatsClosed: { 'chat-pm': false },
+    chatFacts: { 'chat-pm': settledFacts({ activeWorkerCount: 2, lastActivityAt: NOW }) },
+    closeSupported: true,
+    gitProbes: {},
+    worktreePaths: [],
+    closeoutReplyObserved: false,
+    now: NOW + 1000,
+  })
+  assert.equal(safetyOnly.state, 'blocked')
+  assert.match(safetyOnly.message, /仍有 2 个活跃 Worker/)
+  assert.match(safetyOnly.issues[0]?.message ?? '', /仍有 2 个活跃 Worker/)
+  assert.match(safetyOnly.targets['chat-pm']?.lastReasonText ?? '', /仍有 2 个活跃 Worker/)
+
+  // A refused result with a missing or blank reason must also fall back to the active-worker text.
+  const blankReasons: Array<string | undefined> = [undefined, '', '   ']
+  for (const reason of blankReasons) {
+    const blankRefusal = advanceCleanup({
+      state: cleaningState(NOW),
+      chatsClosed: { 'chat-pm': false },
+      chatFacts: { 'chat-pm': settledFacts({ activeWorkerCount: 2, lastActivityAt: NOW }) },
+      closeResults: {
+        'chat-pm': {
+          chatId: 'chat-pm',
+          title: null,
+          status: 'refused',
+          ...(reason !== undefined ? { reason } : {}),
+        },
+      },
+      closeSupported: true,
+      gitProbes: {},
+      worktreePaths: [],
+      closeoutReplyObserved: false,
+      now: NOW + 1000,
+    })
+    assert.equal(blankRefusal.state, 'blocked')
+    assert.match(blankRefusal.message, /仍有 2 个活跃 Worker/)
+    assert.match(blankRefusal.issues[0]?.message ?? '', /仍有 2 个活跃 Worker/)
+    assert.match(blankRefusal.targets['chat-pm']?.lastReasonText ?? '', /仍有 2 个活跃 Worker/)
+  }
 
   const unknown = advanceCleanup({
     state: cleaningState(NOW),
@@ -1916,7 +1998,7 @@ test('#40 waiting_items 第 3 次发送后宽限期内不提前 block_safety，�
   assert.equal(afterGrace.actions.includes('blocked'), true)
 })
 
-test('#40 收尾委派发送失败与 closing_out 复检失败文案脱敏（无绝对路径/英文裸错）', async () => {
+test('#40 收尾委派发送失败保留真实错误，closing_out 复检失败保留真实脏文件', async () => {
   const failedRec = recorder({ failHandoff: true })
   const { tree: built, inspection } = delegationFixture()
   const failed = await executeCleanup({
@@ -1928,8 +2010,7 @@ test('#40 收尾委派发送失败与 closing_out 复检失败文案脱敏（无
     io: failedRec.io,
   })
   assert.equal(failed.cleanupState, 'blocked')
-  assert.match(failed.message, /[\u4e00-\u9fff]/)
-  assert.doesNotMatch(failed.message, /boom|Command failed|\/Users\/|\/Applications\//)
+  assert.match(failed.message, /收尾委派发送失败：boom/)
 
   const base: NonNullable<StoredCardState['cleanup']> = {
     state: 'closing_out',
@@ -1960,7 +2041,6 @@ test('#40 收尾委派发送失败与 closing_out 复检失败文案脱敏（无
   assert.equal(dirty.state, 'blocked')
   assert.match(dirty.message, /pm（分支 feat\/pm）/)
   assert.match(dirty.message, /src\/a\.ts/)
-  assert.doesNotMatch(dirty.message, /\/Users\/alice|\/Applications\/|Command failed/)
 })
 
 // --- C1: a `gone` close result counts as closed (no attempt, no quarantine) ---

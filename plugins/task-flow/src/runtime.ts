@@ -37,7 +37,7 @@ import {
   type CleanupIo,
 } from './cleanup-orchestrator.ts'
 import {
-  sanitizeReasonText,
+  normalizeReasonText,
   type CardConvergenceSafety,
 } from './cleanup-policy.ts'
 import {
@@ -120,16 +120,12 @@ import {
   type MobileWebServer,
 } from './web-server.ts'
 import {
+  boundCliFailureText,
   chatIdOf,
-  containsSensitiveText,
   createExecFile,
   createOrcaCli,
-  hasAmbiguousUnquotedPathBoundary,
   isPlaceholderChatId,
-  leaksInternalPathOrCommand,
   pathPresenceOf,
-  redactCredentialText,
-  redactSensitiveText,
   type ActiveTerminalIdentity,
   type DispatchShowResult,
   type CliErrorEnvelope,
@@ -412,7 +408,7 @@ type PendingMutationRequest = {
   requestId: string
   /** Decision row id bound to this pending notification, so a retry reuses the same payload. */
   decisionId?: string
-  /** Exact redacted handoff params persisted with the pending id, reused verbatim after restart. */
+  /** Exact handoff params persisted with the pending id, reused verbatim after restart. */
   notification?: PendingNotification
   updatedAt: number
 }
@@ -468,32 +464,6 @@ function sanitizePendingNotification(raw: unknown): PendingNotification | undefi
   }
   if (Buffer.byteLength(JSON.stringify(notification), 'utf8') > MAX_PENDING_NOTIFICATION_BYTES) return undefined
   return notification
-}
-
-/** Redacts sensitive text inside a pending notification payload (JSON-aware when possible). */
-function redactPendingNotification(notification: PendingNotification): PendingNotification {
-  const redactValue = (value: unknown): unknown => {
-    if (typeof value === 'string') return redactSensitiveText(value)
-    if (Array.isArray(value)) return value.map(redactValue)
-    if (value && typeof value === 'object') {
-      return Object.fromEntries(
-        Object.entries(value as Record<string, unknown>).map(([key, entry]) => [key, redactValue(entry)]),
-      )
-    }
-    return value
-  }
-  let payload = notification.payload
-  try {
-    payload = JSON.stringify(redactValue(JSON.parse(notification.payload)))
-  } catch {
-    payload = redactSensitiveText(notification.payload)
-  }
-  return {
-    ...notification,
-    subject: redactSensitiveText(notification.subject),
-    body: redactSensitiveText(notification.body),
-    payload,
-  }
 }
 
 class PendingMutationCapacityError extends Error {
@@ -1177,7 +1147,7 @@ export function sanitizeDecisions(raw: unknown): StoredDecision[] {
         : null
     const dismissReason =
       status === 'dismissed' && typeof record.dismissReason === 'string'
-        ? sanitizeDismissReasonText(record.dismissReason)
+        ? normalizeDismissReasonText(record.dismissReason)
         : ''
     out.push({
       decisionId,
@@ -1257,16 +1227,13 @@ export function trimBindings(bindings: readonly StoredBinding[]): StoredBinding[
   )
 }
 
-/** Redact local paths / credentials from a dismiss reason and bound it to 500 characters. */
-export function sanitizeDismissReasonText(raw: string): string {
-  const text = String(raw ?? '')
+/** Normalize a dismiss reason (collapse whitespace/control chars) and bound it to 500 characters. */
+export function normalizeDismissReasonText(raw: string): string {
+  return String(raw ?? '')
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 500)
-  if (!text) return ''
-  if (containsSensitiveText(text)) return '原因含敏感信息，已脱敏'
-  return text
 }
 
 /**
@@ -1923,7 +1890,7 @@ function sanitizeCleanupTarget(
   const lastReasonKind = cardTextOf(raw.lastReasonKind)
   if (lastReasonKind.length > 0) record.lastReasonKind = lastReasonKind
   if (typeof raw.lastReasonText === 'string' && raw.lastReasonText.trim().length > 0) {
-    record.lastReasonText = sanitizeReasonText(raw.lastReasonText, chatId)
+    record.lastReasonText = normalizeReasonText(raw.lastReasonText)
   }
   const openItemIds = cardStringListOf(raw.openItemIds)
   if (openItemIds !== null) record.openItemIds = openItemIds
@@ -1954,14 +1921,14 @@ function sanitizeCloseIssues(raw: unknown): CleanupCloseIssue[] | undefined {
       chatId,
       kind,
       reason,
-      message: sanitizeReasonText(rawMessage || reason, chatId),
+      message: normalizeReasonText(rawMessage || reason),
       retryable: entry.retryable === true,
     }
     if (typeof entry.category === 'string' && CLOSE_REFUSAL_CATEGORY_VALUES.has(entry.category)) {
       issue.category = entry.category as CleanupCloseIssue['category']
     }
     if (typeof entry.reasonText === 'string' && entry.reasonText.trim().length > 0) {
-      issue.reasonText = sanitizeReasonText(entry.reasonText, chatId)
+      issue.reasonText = normalizeReasonText(entry.reasonText)
     }
     out.push(issue)
   }
@@ -4348,8 +4315,7 @@ const MAX_TRANSCRIPT_TITLE_CHARS = 200
 const MAX_TRANSCRIPT_TOOL_INPUT_CHARS = 200
 const MAX_TRANSCRIPT_TOOL_RESULT_CHARS = 600
 
-/** Entries already normalized + sanitized by parseWorkerReadPayload, so the wire loop never re-sanitizes
- *  a tool label like `rg · ...` (a second pass would mistake the leading tool name for a shell command). */
+/** Entries already normalized by parseWorkerReadPayload, so the wire loop never normalizes them twice. */
 const parsedTranscriptEntries = new WeakSet<object>()
 
 type ParsedTranscriptEntry = {
@@ -4362,1066 +4328,12 @@ type ParsedTranscriptEntry = {
   isError?: boolean
 }
 
-const SENSITIVE_KEY_STEMS = [
-  'passw',
-  'passphrase',
-  'passcode',
-  'passwd',
-  'pwd',
-  'secret',
-  'token',
-  'credential',
-  'authorization',
-  'apikey',
-  'privatekey',
-  'secretkey',
-  'accesskey',
-  'authkey',
-  'cookie',
-]
-
-const NON_SENSITIVE_PASS_AUTH_COMPACTS = new Set([
-  'compass',
-  'bypass',
-  'passenger',
-  'passage',
-  'passages',
-  'passive',
-  'passport',
-  'passports',
-  'trespass',
-  'overpass',
-  'underpass',
-  'surpass',
-  'author',
-  'authors',
-  'authoring',
-  'authorship',
-  'authority',
-  'authentic',
-  'authenticate',
-  'authenticated',
-  'authentication',
-])
-
-function hasControlledPassAuthStem(key: string): boolean {
-  const compact = keyCompactOf(key)
-  if (NON_SENSITIVE_PASS_AUTH_COMPACTS.has(compact)) return false
-  const words = keyWordsOf(key)
-  if (words.some((word) => ['pass', 'passes', 'auth'].includes(word))) return true
-  if (compact === 'pass' || compact.endsWith('pass') || compact.startsWith('pass')) return true
-  if (compact === 'auth' || compact.endsWith('auth') || compact.startsWith('auth')) return true
-  return false
-}
-
-const NON_ENV_UPPER_KEYS = new Set([
-  'ERROR',
-  'ERRORS',
-  'ERROR_MESSAGE',
-  'STATUS',
-  'STATUS_CODE',
-  'MESSAGE',
-  'MESSAGES',
-  'OUTPUT',
-  'OUTPUTS',
-  'STDOUT',
-  'STDERR',
-  'EXIT_CODE',
-  'EXIT_STATUS',
-  'FAILED',
-  'PASSED',
-  'SKIPPED',
-  'WARNINGS',
-  'WARNING',
-  'DURATION',
-  'DURATION_MS',
-  'CREATED_AT',
-  'UPDATED_AT',
-  'STARTED_AT',
-  'FINISHED_AT',
-  'FILE_PATH',
-  'IS_ERROR',
-  'BRANCH',
-  'COMMIT',
-  'AUTHOR',
-  'PATH',
-  'PATHS',
-  'CODE',
-  'CODES',
-  'TITLE',
-  'NAME',
-  'ID',
-  'IDS',
-  'TYPE',
-  'KIND',
-  'TEXT',
-  'DATA',
-  'RESULT',
-  'RESULTS',
-  'VALUE',
-  'VALUES',
-  'URL',
-  'URI',
-  'HOST',
-  'PORT',
-  'USER',
-  'USERNAME',
-  'METHOD',
-  'BODY',
-  'HEADERS',
-  'STATE',
-  'MODE',
-  'VERSION',
-  'SUCCESS',
-  'OK',
-  'LEVEL',
-  'TIME',
-  'TIMESTAMP',
-  'COUNT',
-  'TOTAL',
-  'ITEMS',
-  'ROWS',
-  'FIELDS',
-  'DETAIL',
-  'DETAILS',
-  'REASON',
-  'SUMMARY',
-  'SIZE',
-  'LENGTH',
-  'STACK',
-  'CONTENT',
-  'CONTENTS',
-  'CONTENT_TYPE',
-  'INFO',
-  'FOO',
-  'BAR',
-  'FOO_BAR',
-  'COMPASS',
-  'BYPASS',
-  'PASSENGER',
-  'AUTHORING',
-  'PROMPT',
-  'RESPONSE',
-  'REQUEST',
-  'ARGS',
-  'ARGUMENTS',
-  'INPUT',
-  'CWD',
-  'DIR',
-  'DIRECTORY',
-  'FILE',
-  'FILES',
-  'LINE',
-  'LINES',
-])
-
-function keyWordsOf(key: string): string[] {
-  return key
-    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean)
-}
-
-function keyCompactOf(key: string): string {
-  return key.toLowerCase().replace(/[^a-z0-9]/g, '')
-}
-
-const NON_SENSITIVE_KEY_PATTERNS = [
-  /token(?:s)?(?:count|counts|total|totals|usage|limit|length|size|num|number|budget|rate|window|izer|izers)$/,
-  /^(?:prompt|completion|total|input|output|context|max|min)token(?:s)?$/,
-  /^tokenizer(?:s)?$/,
-  /^secretar(?:y|ies)$/,
-]
-
-function isNonSensitiveJsonKey(key: string): boolean {
-  const compact = keyCompactOf(key)
-  return NON_SENSITIVE_KEY_PATTERNS.some((pattern) => pattern.test(compact))
-}
-
-function isTokensMetricKey(key: string): boolean {
-  return keyCompactOf(key) === 'tokens'
-}
-
-function isNumericTokenMetricValue(value: unknown): boolean {
-  if (typeof value === 'number') return Number.isFinite(value)
-  if (Array.isArray(value)) {
-    return value.every((item) => typeof item === 'number' && Number.isFinite(item))
-  }
-  return false
-}
-
-function isNumericTokenMetricAt(text: string, start: number): boolean {
-  if (start >= text.length) return false
-  if (text[start] === '[') {
-    const end = scanBalancedEnd(text, start)
-    try {
-      const parsed: unknown = JSON.parse(text.slice(start, end))
-      return isNumericTokenMetricValue(parsed)
-    } catch {
-      return false
-    }
-  }
-  const match = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/.exec(text.slice(start))
-  if (!match) return false
-  const after = text[start + match[0].length]
-  return after === undefined || /[\s&?;,}\])]/.test(after)
-}
-
-function isSensitiveJsonKey(key: string): boolean {
-  if (isNonSensitiveJsonKey(key)) return false
-  const compact = keyCompactOf(key)
-  if (SENSITIVE_KEY_STEMS.some((stem) => compact.includes(stem))) return true
-  if (hasControlledPassAuthStem(key)) return true
-  const words = keyWordsOf(key)
-  return words.some((word) => ['key', 'pass', 'auth', 'pwd', 'cookie'].includes(word))
-}
-
-function isStructuredEnvNameLike(name: string): boolean {
-  if (NON_SENSITIVE_PASS_AUTH_COMPACTS.has(keyCompactOf(name))) return false
-  if (/[0-9_]/.test(name)) return true
-  return /(?:URL|URI|KEY|TOKEN|SECRET|PASS|AUTH|ENV)$/i.test(name)
-}
-
-function isCommandJsonKey(key: string): boolean {
-  const words = keyWordsOf(key)
-  return words.some((word) =>
-    ['command', 'commands', 'cmd', 'argv', 'script', 'exec', 'shell'].includes(word),
-  )
-}
-
-const ENV_CONTAINER_KEYS = new Set([
-  'env',
-  'envs',
-  'environment',
-  'environments',
-  'variable',
-  'variables',
-  'env_vars',
-  'envvars',
-  'env_variables',
-  'envvariables',
-  'environment_variables',
-  'environmentvariables',
-  'environment_vars',
-  'environmentvars',
-])
-
-function isEnvContainerKey(key: string): boolean {
-  return ENV_CONTAINER_KEYS.has(key.trim().toLowerCase())
-}
-
-function isEnvContainerStringPreserveKey(key: string): boolean {
-  const lower = key.trim().toLowerCase()
-  return lower === 'environment' || lower === 'environments'
-}
-
-function isEnvLikeVariableKey(key: string): boolean {
-  if (isEnvContainerKey(key) || isEnvContainerStringPreserveKey(key)) return false
-  const lower = key.trim().toLowerCase()
-  return lower.includes('_env') || lower.includes('env_')
-}
-
-function isEnvVariableKey(key: string): boolean {
-  const trimmed = key.trim()
-  if (!/^[A-Z][A-Z0-9_]{2,}$/.test(trimmed)) return false
-  return !NON_ENV_UPPER_KEYS.has(trimmed)
-}
-
-function isSensitiveFlag(value: unknown): boolean {
-  if (typeof value !== 'string') return false
-  const trimmed = value.trim()
-  if (!/^--?[A-Za-z0-9_.-]+$/.test(trimmed)) return false
-  return isSensitiveJsonKey(trimmed.replace(/^--?/, ''))
-}
-
-const STRUCTURED_NAME_FIELD_KEYS = new Set(['name', 'key', 'flag', 'header'])
-const STRUCTURED_VALUE_FIELD_KEYS = new Set([
-  'value',
-  'values',
-  'val',
-  'vals',
-  'data',
-  'content',
-  'contents',
-  'default',
-  'defaults',
-  'secret',
-  'secrets',
-  'credential',
-  'credentials',
-])
-
-function isStructuredNameField(key: string): boolean {
-  return STRUCTURED_NAME_FIELD_KEYS.has(key.trim().toLowerCase())
-}
-
-function isStructuredValueField(key: string): boolean {
-  return STRUCTURED_VALUE_FIELD_KEYS.has(key.trim().toLowerCase())
-}
-
-function structuredNameKind(name: string): RedactionKind | null {
-  const trimmed = name.trim()
-  const isFlag = /^--?/.test(trimmed)
-  const flagName = isFlag ? trimmed.replace(/^--?/, '') : trimmed
-  if (isCommandJsonKey(flagName)) return 'command'
-  // A bare `key` is a generic prose/object property, not a credential name; `--key` still is.
-  if (!isFlag && flagName.toLowerCase() === 'key') return null
-  if (isSensitiveJsonKey(flagName) || (isFlag && flagName.toLowerCase() === 'key')) {
-    return 'credential'
-  }
-  if (isEnvLikeVariableKey(flagName)) return 'env'
-  if (isEnvVariableKey(flagName)) {
-    // Avoid treating ordinary all-caps words (VALUE/INFO/FOO) or generic flags as env names.
-    if (isFlag || !isStructuredEnvNameLike(flagName)) return null
-    return 'env'
-  }
-  return null
-}
-
-function structuredNameValueKind(obj: Record<string, unknown>): RedactionKind | null {
-  for (const [key, nested] of Object.entries(obj)) {
-    if (!isStructuredNameField(key) || typeof nested !== 'string') continue
-    const kind = structuredNameKind(nested)
-    if (kind) return kind
-  }
-  return null
-}
-
-function structuredMarkerForKind(kind: RedactionKind): string {
-  return kind === 'env' ? '[环境变量已脱敏]' : kind === 'command' ? '[命令已脱敏]' : '[凭据已脱敏]'
-}
-
-function structuredArrayPairKind(value: unknown): RedactionKind | null {
-  if (typeof value !== 'string') return null
-  const trimmed = value.trim()
-  if (!/^--?[A-Za-z0-9_.{}-]+$/.test(trimmed) && !/^[A-Za-z0-9_.{}-]+$/.test(trimmed)) return null
-  return structuredNameKind(trimmed)
-}
-
-function tryStructuredJson(text: string, depth: number): string | null {
-  if (depth > 2) return null
-  const trimmed = text.trim()
-  if (!(trimmed.startsWith('{') || trimmed.startsWith('['))) return null
-  try {
-    const parsed: unknown = JSON.parse(trimmed)
-    if (!parsed || typeof parsed !== 'object') return null
-    return JSON.stringify(sanitizeStructuredValue(parsed, undefined, depth))
-  } catch {
-    return null
-  }
-}
-
-function sanitizeStructuredValue(
-  value: unknown,
-  keyHint: string | undefined,
-  depth: number,
-  envContext = false,
-): unknown {
-  if (keyHint && isCommandJsonKey(keyHint)) return '[命令已脱敏]'
-  const envContainer = keyHint ? isEnvContainerKey(keyHint) : false
-  if (keyHint && (envContext || envContainer) && isTokensMetricKey(keyHint)) {
-    return '[环境变量已脱敏]'
-  }
-  if (
-    keyHint &&
-    isTokensMetricKey(keyHint) &&
-    isNumericTokenMetricValue(value) &&
-    !envContext &&
-    !envContainer
-  ) {
-    return value
-  }
-  if (keyHint && isSensitiveJsonKey(keyHint)) return '[凭据已脱敏]'
-  if (keyHint && isEnvVariableKey(keyHint)) return '[环境变量已脱敏]'
-  if (keyHint && isEnvLikeVariableKey(keyHint)) return '[环境变量已脱敏]'
-  const valueIsContainer = Array.isArray(value) || (!!value && typeof value === 'object')
-  if (
-    keyHint &&
-    envContainer &&
-    !valueIsContainer &&
-    !(typeof value === 'string' && isEnvContainerStringPreserveKey(keyHint))
-  ) {
-    return '[环境变量已脱敏]'
-  }
-  if (keyHint && !envContainer && envContext) return '[环境变量已脱敏]'
-  if (typeof value === 'string') {
-    const nested = tryStructuredJson(value, depth + 1)
-    return nested ?? sanitizePlainTranscriptText(value)
-  }
-  if (Array.isArray(value)) {
-    const out: unknown[] = []
-    let redactNextKind: RedactionKind | null = null
-    for (const item of value) {
-      if (redactNextKind) {
-        out.push(structuredMarkerForKind(redactNextKind))
-        redactNextKind = null
-        continue
-      }
-      if (envContext || envContainer) {
-        out.push(
-          item && typeof item === 'object'
-            ? sanitizeStructuredValue(item, undefined, depth + 1, true)
-            : '[环境变量已脱敏]',
-        )
-        continue
-      }
-      out.push(sanitizeStructuredValue(item, undefined, depth + 1, false))
-      const pairKind = structuredArrayPairKind(item)
-      if (pairKind) redactNextKind = pairKind
-    }
-    return out
-  }
-  if (value && typeof value === 'object') {
-    const obj = value as Record<string, unknown>
-    const pairKind = structuredNameValueKind(obj)
-    const out: Record<string, unknown> = {}
-    for (const [key, nested] of Object.entries(obj)) {
-      if (pairKind && (isStructuredValueField(key) || !isStructuredNameField(key))) {
-        out[key] = structuredMarkerForKind(pairKind)
-        continue
-      }
-      if (pairKind && isStructuredNameField(key) && typeof nested === 'string') {
-        out[key] = nested
-        continue
-      }
-      out[key] = sanitizeStructuredValue(nested, key, depth + 1, envContext || envContainer)
-    }
-    return out
-  }
-  return value
-}
-
-function scanQuotedEnd(text: string, start: number, quote: string): number {
-  let i = start + 1
-  while (i < text.length) {
-    if (text[i] === '\\') {
-      i += 2
-      continue
-    }
-    if (text[i] === quote) return i + 1
-    i += 1
-  }
-  return text.length
-}
-
-function backslashRunLength(text: string, start: number): number {
-  let i = start
-  while (text[i] === '\\') i += 1
-  return i - start
-}
-
-function countBackslashesBefore(text: string, index: number): number {
-  let count = 0
-  while (index - count >= 0 && text[index - count] === '\\') count += 1
-  return count
-}
-
-function escapedQuoteAt(text: string, start: number): string | null {
-  if (text[start] !== '\\') return null
-  const run = backslashRunLength(text, start)
-  const ch = text[start + run]
-  return ch === '"' || ch === "'" ? ch : null
-}
-
-function scanEscapedQuotedEnd(text: string, start: number, quote: string): number {
-  const run = backslashRunLength(text, start)
-  if (run === 0 || text[start + run] !== quote) return start
-  let i = start + run + 1
-  while (i < text.length) {
-    if (text[i] === quote && countBackslashesBefore(text, i - 1) >= run) return i + 1
-    i += 1
-  }
-  return text.length
-}
-
-function scanBalancedEnd(text: string, start: number): number {
-  const open = text[start]!
-  const close = open === '[' ? ']' : '}'
-  let depth = 0
-  let i = start
-  while (i < text.length) {
-    const ch = text[i]!
-    if (ch === '\\') {
-      const escapedQuote = escapedQuoteAt(text, i)
-      if (escapedQuote) {
-        i = scanEscapedQuotedEnd(text, i, escapedQuote)
-        continue
-      }
-    }
-    if (ch === '"' || ch === "'" || ch === '`') {
-      i = scanQuotedEnd(text, i, ch)
-      continue
-    }
-    if (ch === open) depth += 1
-    else if (ch === close) {
-      depth -= 1
-      if (depth === 0) return i + 1
-    }
-    i += 1
-  }
-  return text.length
-}
-
-const SAFE_ABSORB_BOUNDARY_KEYS = new Set([
-  'status',
-  'status_code',
-  'error',
-  'error_message',
-  'message',
-  'reason',
-  'code',
-  'state',
-  'result',
-  'success',
-  'failed',
-  'ok',
-  'count',
-  'total',
-  'duration',
-  'duration_ms',
-  'elapsed',
-  'elapsed_ms',
-  'exit_code',
-  'exitcode',
-  'level',
-  'type',
-  'mode',
-  'version',
-])
-
-function trySanitizeEmbeddedJson(fragment: string): string | null {
-  const candidates: [string, boolean][] = [[fragment, false]]
-  if (fragment.includes('\\"') || fragment.includes("\\'")) {
-    candidates.push([fragment.replace(/\\"/g, '"').replace(/\\'/g, "'"), true])
-  }
-  for (const [candidate, escaped] of candidates) {
-    try {
-      const parsed: unknown = JSON.parse(candidate)
-      if (!parsed || typeof parsed !== 'object') continue
-      const sanitized = JSON.stringify(sanitizeStructuredValue(parsed, undefined, 0))
-      return escaped ? sanitized.replace(/"/g, '\\"') : sanitized
-    } catch {
-      continue
-    }
-  }
-  return null
-}
-
-function scanPlainValueEnd(text: string, start: number, absorbSensitive = false): number {
-  if (start >= text.length) return start
-  const ch = text[start]!
-  if (ch === '\\') {
-    const escapedQuote = escapedQuoteAt(text, start)
-    if (escapedQuote) return scanEscapedQuotedEnd(text, start, escapedQuote)
-  }
-  if (ch === '"' || ch === "'" || ch === '`') return scanQuotedEnd(text, start, ch)
-  if (ch === '[' || ch === '{') return scanBalancedEnd(text, start)
-  let i = start
-  if (absorbSensitive) {
-    while (i < text.length) {
-      const current = text[i]!
-      if (/[\r\n}\])]/.test(current)) break
-      if (/[ \t]/.test(current)) {
-        let j = i
-        while (j < text.length && /[ \t]/.test(text[j]!)) j += 1
-        if (j < text.length) {
-          if (text[j] === '-' && /^--?[A-Za-z0-9]/.test(text.slice(j))) break
-          const keyMatch = /^([A-Za-z0-9_.{}-]+)\s*[:=]/.exec(text.slice(j))
-          if (keyMatch && SAFE_ABSORB_BOUNDARY_KEYS.has(keyMatch[1]!.toLowerCase())) break
-        }
-      }
-      i += 1
-    }
-    return i
-  }
-  while (i < text.length && !/[\s&?=;,}\]]/.test(text[i]!)) i += 1
-  return i
-}
-
-type QuotedToken = {
-  raw: string
-  end: number
-  quote: string
-  escaped: boolean
-}
-
-function readQuotedToken(text: string, start: number): QuotedToken | null {
-  const ch = text[start]
-  if (ch === '\\') {
-    const run = backslashRunLength(text, start)
-    const quote = text[start + run]
-    if (quote === '"' || quote === "'") {
-      const end = scanEscapedQuotedEnd(text, start, quote)
-      const closingBackslashes = countBackslashesBefore(text, end - 2)
-      const rawStart = start + run + 1
-      const rawEnd = end - 1 - closingBackslashes
-      if (rawEnd < rawStart) return null
-      return { raw: text.slice(rawStart, rawEnd), end, quote, escaped: true }
-    }
-  }
-  if (ch === '"' || ch === "'") {
-    const end = scanQuotedEnd(text, start, ch)
-    if (end <= start + 1) return null
-    return { raw: text.slice(start + 1, end - 1), end, quote: ch, escaped: false }
-  }
-  return null
-}
-
-type RedactionKind = 'env' | 'credential' | 'command'
-
-function classifyRedactionKey(
-  key: string,
-  valueChar: string | undefined,
-  text?: string,
-  valueStart?: number,
-): RedactionKind | null {
-  if (isCommandJsonKey(key)) return 'command'
-  if (
-    text !== undefined &&
-    valueStart !== undefined &&
-    isTokensMetricKey(key) &&
-    isNumericTokenMetricAt(text, valueStart)
-  ) {
-    return null
-  }
-  if (isSensitiveJsonKey(key)) return 'credential'
-  if (isEnvVariableKey(key)) return 'env'
-  if (isEnvLikeVariableKey(key)) return 'env'
-  if (isEnvContainerKey(key)) {
-    if (valueChar === '{' || valueChar === '[') return 'env'
-    return isEnvContainerStringPreserveKey(key) ? null : 'env'
-  }
-  return null
-}
-
-function markerForKind(kind: RedactionKind, text: string, valueStart: number): string {
-  const label = kind === 'env' ? '环境变量已脱敏' : kind === 'command' ? '命令已脱敏' : '凭据已脱敏'
-  if (text[valueStart] === '\\') {
-    const run = backslashRunLength(text, valueStart)
-    const quote = text[valueStart + run]
-    if (quote === '"' || quote === "'") {
-      const prefix = text.slice(valueStart, valueStart + run + 1)
-      return `${prefix}[${label}]${prefix}`
-    }
-  }
-  const quote = text[valueStart]
-  if (quote === '"' || quote === "'" || quote === '`') return `${quote}[${label}]${quote}`
-  return `[${label}]`
-}
-
-const KEY_TOKEN_RE = /^[A-Za-z0-9_.{}-]+$/
-const FLAG_TOKEN_RE = /^--?[A-Za-z0-9_.-]+$/
-const ENGLISH_STOPWORDS = new Set([
-  'a',
-  'about',
-  'above',
-  'after',
-  'again',
-  'against',
-  'all',
-  'am',
-  'an',
-  'and',
-  'any',
-  'are',
-  'as',
-  'at',
-  'be',
-  'because',
-  'been',
-  'before',
-  'being',
-  'below',
-  'between',
-  'both',
-  'but',
-  'by',
-  'can',
-  'could',
-  'did',
-  'do',
-  'does',
-  'doing',
-  'down',
-  'during',
-  'each',
-  'few',
-  'for',
-  'from',
-  'further',
-  'had',
-  'has',
-  'have',
-  'having',
-  'he',
-  'her',
-  'here',
-  'hers',
-  'herself',
-  'him',
-  'himself',
-  'his',
-  'how',
-  'i',
-  'if',
-  'in',
-  'into',
-  'is',
-  'it',
-  'its',
-  'itself',
-  'just',
-  'me',
-  'more',
-  'most',
-  'my',
-  'myself',
-  'no',
-  'nor',
-  'not',
-  'now',
-  'of',
-  'off',
-  'on',
-  'once',
-  'only',
-  'or',
-  'other',
-  'our',
-  'ours',
-  'ourselves',
-  'out',
-  'over',
-  'own',
-  'same',
-  'she',
-  'should',
-  'so',
-  'some',
-  'such',
-  'than',
-  'that',
-  'the',
-  'their',
-  'theirs',
-  'them',
-  'themselves',
-  'then',
-  'there',
-  'these',
-  'they',
-  'this',
-  'those',
-  'through',
-  'to',
-  'too',
-  'under',
-  'until',
-  'up',
-  'very',
-  'was',
-  'we',
-  'were',
-  'what',
-  'when',
-  'where',
-  'which',
-  'while',
-  'who',
-  'whom',
-  'why',
-  'will',
-  'with',
-  'would',
-  'you',
-  'your',
-  'yours',
-  'yourself',
-  'yourselves',
-])
-
-const PROSE_FLAG_CONTEXT_WORDS = new Set([
-  ...ENGLISH_STOPWORDS,
-  'said',
-  'says',
-  'asked',
-  'asks',
-  'wrote',
-  'writes',
-  'mentioned',
-  'mentions',
-  'called',
-  'calls',
-  'named',
-  'names',
-  'means',
-  'mean',
-  'meant',
-  'described',
-  'describes',
-  'explained',
-  'explains',
-  'requires',
-  'require',
-  'required',
-  'needs',
-  'need',
-  'needed',
-  'accepts',
-  'accept',
-  'takes',
-  'take',
-  'supports',
-  'support',
-  'allows',
-  'allow',
-  'used',
-  'uses',
-])
-
-const PROSE_FLAG_OBJECT_WORDS = new Set([
-  'option',
-  'flag',
-  'parameter',
-  'argument',
-  'setting',
-  'variable',
-  'field',
-  'syntax',
-  'format',
-  'usage',
-  'description',
-  'documentation',
-  'docs',
-  'requirement',
-  'required',
-  'optional',
-  'supported',
-  'available',
-  'property',
-  'value',
-  'name',
-  'word',
-])
-
-function nextWordAt(text: string, start: number): string | null {
-  if (start >= text.length) return null
-  let j = start
-  while (j < text.length && !/[\s&?=;,}\])"'`]/.test(text[j]!)) j += 1
-  if (j === start) return null
-  return text.slice(start, j)
-}
-
-function looksLikeSecretToken(token: string): boolean {
-  return !/^[a-z]+$/.test(token)
-}
-
-function isObviousProseFlagContext(text: string, flagStart: number): boolean {
-  const lineStart = text.lastIndexOf('\n', Math.max(0, flagStart - 1)) + 1
-  const before = text.slice(lineStart, flagStart).trim()
-  if (!before) return false
-  const lastToken = before
-    .split(/\s+/)
-    .pop()
-    ?.replace(/^["'`]+|["'`]+$/g, '')
-    .toLowerCase()
-  return lastToken ? PROSE_FLAG_CONTEXT_WORDS.has(lastToken) : false
-}
-
-/** Single-pass scanner for plain text key/value, assignment, URL-query and flag credentials. */
-function sanitizePlainStructuredText(text: string): string {
-  let out = ''
-  let i = 0
-  const n = text.length
-  const tryFlagValue = (
-    flagStart: number,
-    flagEnd: number,
-    quoted: boolean,
-  ): { valueStart: number; valueEnd: number } | null => {
-    let j = flagEnd
-    while (j < n && /\s/.test(text[j]!)) j += 1
-    let explicitSeparator = false
-    if (j < n && (text[j] === ',' || text[j] === '=' || text[j] === ':')) {
-      explicitSeparator = true
-      j += 1
-      while (j < n && /\s/.test(text[j]!)) j += 1
-    }
-    if (j >= n) return null
-    const next = text[j]!
-    if (next === ']' || next === '}' || next === ')') return null
-    if (next === '-' && /^--?[A-Za-z0-9_.-]/.test(text.slice(j))) return null
-    if (!explicitSeparator) {
-      const nextWord = nextWordAt(text, j)
-      const nextWordEnd = nextWord ? j + nextWord.length : j
-      const hasAssignmentSuffix = nextWordEnd < n && /[=&,;?]/.test(text[nextWordEnd]!)
-      if (nextWord && !hasAssignmentSuffix && ENGLISH_STOPWORDS.has(nextWord)) return null
-      const proseContext = isObviousProseFlagContext(text, flagStart)
-      if (quoted && proseContext && nextWord && !hasAssignmentSuffix && !looksLikeSecretToken(nextWord)) {
-        return null
-      }
-      if (!quoted && proseContext && nextWord && !hasAssignmentSuffix && PROSE_FLAG_OBJECT_WORDS.has(nextWord)) {
-        return null
-      }
-    }
-    const valueEnd = scanPlainValueEnd(text, j, true)
-    if (valueEnd <= j) return null
-    return { valueStart: j, valueEnd }
-  }
-  while (i < n) {
-    const ch = text[i]!
-    if (ch === '{' || ch === '[') {
-      const end = scanBalancedEnd(text, i)
-      if (end > i) {
-        const embedded = trySanitizeEmbeddedJson(text.slice(i, end))
-        if (embedded !== null) {
-          out += embedded
-          i = end
-          continue
-        }
-      }
-    }
-    // Quoted or escaped-quoted token: flag or key.
-    if (ch === '"' || ch === "'" || (ch === '\\' && escapedQuoteAt(text, i) !== null)) {
-      const token = readQuotedToken(text, i)
-      if (token) {
-        if (FLAG_TOKEN_RE.test(token.raw)) {
-          if (isSensitiveJsonKey(token.raw.replace(/^--?/, ''))) {
-            const value = tryFlagValue(i, token.end, true)
-            if (value) {
-              out += text.slice(i, value.valueStart) + '[凭据已脱敏]'
-              i = value.valueEnd
-              continue
-            }
-          }
-          // Consume the whole quoted flag token so an inner unquoted-flag pass cannot re-pair it.
-          out += text.slice(i, token.end)
-          i = token.end
-          continue
-        }
-        if (KEY_TOKEN_RE.test(token.raw)) {
-          let j = token.end
-          while (j < n && /\s/.test(text[j]!)) j += 1
-          if (j < n && (text[j] === ':' || text[j] === '=')) {
-            let v = j + 1
-            while (v < n && /\s/.test(text[v]!)) v += 1
-            const kind = classifyRedactionKey(token.raw, text[v], text, v)
-            if (kind) {
-              let scanStart = v
-              if (kind === 'credential') {
-                const authPrefix = /^(?:Bearer|Basic|Token)\s+/i.exec(text.slice(v))
-                if (authPrefix) {
-                  scanStart = v + authPrefix[0].length
-                }
-              }
-              const valueEnd = scanPlainValueEnd(text, scanStart, true)
-              out += text.slice(i, v) + markerForKind(kind, text, v)
-              i = valueEnd
-              continue
-            }
-          }
-        }
-      }
-    }
-    // Unquoted flag.
-    if (ch === '-' && (i === 0 || !/[A-Za-z0-9_.-]/.test(text[i - 1]!))) {
-      const match = /^--?[A-Za-z0-9_.-]+/.exec(text.slice(i))
-      if (match) {
-        const flagToken = match[0]
-        if (FLAG_TOKEN_RE.test(flagToken) && isSensitiveJsonKey(flagToken.replace(/^--?/, ''))) {
-          const value = tryFlagValue(i, i + flagToken.length, false)
-          if (value) {
-            out += text.slice(i, value.valueStart) + '[凭据已脱敏]'
-            i = value.valueEnd
-            continue
-          }
-        }
-      }
-    }
-    // Unquoted assignment key (including {{PASSWORD}} style keys).
-    if (
-      /[A-Za-z0-9_{]/.test(ch) &&
-      (i === 0 || !/[A-Za-z0-9_.{}-]/.test(text[i - 1]!))
-    ) {
-      let j = i
-      while (j < n && /[A-Za-z0-9_.{}-]/.test(text[j]!)) j += 1
-      const keyRaw = text.slice(i, j)
-      if (KEY_TOKEN_RE.test(keyRaw)) {
-        let k = j
-        while (k < n && /\s/.test(text[k]!)) k += 1
-        if (k < n && (text[k] === ':' || text[k] === '=')) {
-          let v = k + 1
-          while (v < n && /\s/.test(text[v]!)) v += 1
-          const kind = classifyRedactionKey(keyRaw, text[v], text, v)
-          if (kind) {
-            let scanStart = v
-            if (kind === 'credential') {
-              const authPrefix = /^(?:Bearer|Basic|Token)\s+/i.exec(text.slice(v))
-              if (authPrefix) scanStart = v + authPrefix[0].length
-            }
-            const valueEnd = scanPlainValueEnd(text, scanStart, true)
-            out += text.slice(i, v) + markerForKind(kind, text, v)
-            i = valueEnd
-            continue
-          }
-        }
-      }
-    }
-    out += ch
-    i += 1
-  }
-  return out
-}
-
-function sanitizePlainTranscriptText(raw: string): string {
-  const base = cleanExplanationMarkdown(raw).replace(
-    /\[(?:task-flow|orchestration|worker)[^\]]*\]/giu,
-    '',
-  )
-  return sanitizePlainStructuredText(base)
-    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/giu, '[私钥已脱敏]')
-    .replace(
-      /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{12,})\b/g,
-      '[凭据已脱敏]',
-    )
-    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[凭据已脱敏]')
-    .replace(/\bBearer\s+[A-Za-z0-9._~-]{8,}/giu, '[凭据已脱敏]')
-    .replace(/^\s*(?:\$|PS>)\s+.*$/gm, '[命令已脱敏]')
-    .replace(
-      /^\s*(?:sudo\s+)?(?:orca|git|npm|pnpm|yarn|node|npx|bash|sh|zsh|curl|wget|docker|kubectl|ssh|scp|cat|echo|rm|ls|sqlite3|find|grep|rg|sed|awk|head|tail|chmod|chown|cp|mv|mkdir|touch|python|python3|go|cargo|make)\s+.*$/gm,
-      '[命令已脱敏]',
-    )
-    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)([^\s/@:]*):([^\s/?#]+)@/giu, '$1[凭据已脱敏]@')
-    .replace(/\bfile:\/\/\/[^\s"'`]+/giu, '[本地路径]')
-    .replace(
-      /\bhttps?:\/\/[^\s/"'`]+\/(?:Users|home|Volumes|private|var|tmp|root|mnt|[A-Za-z]:)\/[^\s"'`]*/giu,
-      '[本地路径]',
-    )
-    .replace(/(?<![:\w/])\/(?:[A-Za-z0-9._~-]+\/)+[A-Za-z0-9._~-]+/g, '[本地路径]')
-    .replace(/\b[A-Za-z]:\\[^\s"'`]+/g, '[本地路径]')
-    .replace(/\\\\[A-Za-z0-9._$-]+\\[^\s"'`]*/g, '[本地路径]')
-    // Bare long random-looking tokens (letters + digits), excluding 40-hex git SHAs and UUIDs.
-    .replace(
-      /(?<![A-Za-z0-9_\-+/=])(?=[A-Za-z0-9_\-+/=]*[A-Za-z])(?=[A-Za-z0-9_\-+/=]*[0-9])[A-Za-z0-9_\-+/=]{24,}(?![A-Za-z0-9_\-+/=])/g,
-      (match) => {
-        if (/^[0-9a-f]{40}$/i.test(match)) return match
-        if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(match)) return match
-        return '[凭据已脱敏]'
-      },
-    )
-}
-
-/**
- * Redact protocol noise, credentials, local paths, commands and environment variables from one
- * transcript block. JSON-parseable blocks are walked structurally (key-aware redaction of every
- * nested value), non-JSON text uses hardened line/quote rules; single-entry length is capped.
- */
-export function sanitizeTranscriptText(raw: unknown): { text: string; truncated: boolean } {
+/** Normalize one transcript block: strip protocol noise/markdown wrappers and cap the entry length. */
+export function normalizeTranscriptText(raw: unknown): { text: string; truncated: boolean } {
   const input = typeof raw === 'string' ? raw : String(raw ?? '')
-  const trimmed = input.trim()
-  const structured =
-    trimmed.startsWith('{') || trimmed.startsWith('[') ? tryStructuredJson(trimmed, 0) : null
-  const cleaned = (structured ?? sanitizePlainTranscriptText(input)).trim()
+  const cleaned = cleanExplanationMarkdown(input)
+    .replace(/\[(?:task-flow|orchestration|worker)[^\]]*\]/giu, '')
+    .trim()
   if (cleaned.length > MAX_TRANSCRIPT_ENTRY_CHARS) {
     return { text: cleaned.slice(0, MAX_TRANSCRIPT_ENTRY_CHARS), truncated: true }
   }
@@ -5456,7 +4368,7 @@ function conciseTranscriptText(text: string, max: number): { text: string; trunc
 
 function normalizeLegacyTranscriptEntry(raw: unknown): { entry: ParsedTranscriptEntry | null; truncated: boolean } {
   if (typeof raw === 'string') {
-    const sanitized = sanitizeTranscriptText(raw)
+    const sanitized = normalizeTranscriptText(raw)
     if (sanitized.text.length === 0) return { entry: null, truncated: sanitized.truncated }
     return {
       entry: { kind: 'message', role: 'assistant', text: sanitized.text },
@@ -5471,7 +4383,7 @@ function normalizeLegacyTranscriptEntry(raw: unknown): { entry: ParsedTranscript
   const legacyApprovalId = legacyInspection?.state === 'open' ? legacyInspection.approvalId : null
   if (kindRaw === 'approval' || kindRaw === 'question') {
     const rawPrompt = record.text ?? record.title ?? record.content ?? record.message ?? ''
-    const sanitizedPrompt = sanitizeTranscriptText(rawPrompt)
+    const sanitizedPrompt = normalizeTranscriptText(rawPrompt)
     const text = sanitizedPrompt.text || (kindRaw === 'approval' ? '需要审批' : '需要确认')
     return {
       entry: {
@@ -5492,7 +4404,7 @@ function normalizeLegacyTranscriptEntry(raw: unknown): { entry: ParsedTranscript
     const rawLabel = isToolResult
       ? record.output ?? record.result ?? record.label ?? record.text ?? record.name ?? '工具'
       : record.label ?? record.command ?? record.text ?? record.name ?? '工具'
-    const sanitized = sanitizeTranscriptText(rawLabel)
+    const sanitized = normalizeTranscriptText(rawLabel)
     let label = sanitized.text
     let truncated = sanitized.truncated
     if (isToolResult) {
@@ -5515,7 +4427,7 @@ function normalizeLegacyTranscriptEntry(raw: unknown): { entry: ParsedTranscript
     }
   }
   const rawText = record.text ?? record.content ?? record.message ?? record.line ?? record.output ?? ''
-  const sanitized = sanitizeTranscriptText(rawText)
+  const sanitized = normalizeTranscriptText(rawText)
   if (sanitized.text.length === 0) return { entry: null, truncated: sanitized.truncated }
   return {
     entry: {
@@ -5735,7 +4647,7 @@ export function parseWorkerReadPayload(input: unknown): WorkerReadResult {
         const blockType = String(block.type ?? block.kind ?? '').trim().toLowerCase()
         if (blockType === 'reasoning' || blockType === 'thinking') continue
         if (blockType === 'text') {
-          const sanitized = sanitizeTranscriptText(block.text ?? block.content ?? '')
+          const sanitized = normalizeTranscriptText(block.text ?? block.content ?? '')
           if (sanitized.truncated) truncated = true
           if (sanitized.text.length === 0) continue
           parsed.push({
@@ -5748,12 +4660,12 @@ export function parseWorkerReadPayload(input: unknown): WorkerReadResult {
         }
         if (blockType === 'tool-call' || blockType === 'tool_call') {
           const rawName = block.name ?? block.toolName ?? block.tool ?? '工具'
-          const sanitizedName = sanitizeTranscriptText(rawName)
+          const sanitizedName = normalizeTranscriptText(rawName)
           if (sanitizedName.truncated) truncated = true
           const toolName = conciseTranscriptText(sanitizedName.text || '工具', 80)
           if (toolName.truncated) truncated = true
           const rawInput = block.input ?? block.arguments ?? block.args ?? block.parameters ?? ''
-          const sanitizedInput = sanitizeTranscriptText(stringifyToolValue(rawInput))
+          const sanitizedInput = normalizeTranscriptText(stringifyToolValue(rawInput))
           if (sanitizedInput.truncated) truncated = true
           const summary = conciseTranscriptText(sanitizedInput.text, MAX_TRANSCRIPT_TOOL_INPUT_CHARS)
           if (summary.truncated) truncated = true
@@ -5768,7 +4680,7 @@ export function parseWorkerReadPayload(input: unknown): WorkerReadResult {
         if (blockType === 'tool-result' || blockType === 'tool_result') {
           const isError = block.isError === true || block.is_error === true || block.error === true
           const rawOutput = block.output ?? block.result ?? block.content ?? block.text ?? ''
-          const sanitized = sanitizeTranscriptText(stringifyToolValue(rawOutput))
+          const sanitized = normalizeTranscriptText(stringifyToolValue(rawOutput))
           if (sanitized.truncated) truncated = true
           const short = conciseTranscriptText(sanitized.text, MAX_TRANSCRIPT_TOOL_RESULT_CHARS)
           if (short.truncated) truncated = true
@@ -5792,7 +4704,7 @@ export function parseWorkerReadPayload(input: unknown): WorkerReadResult {
         typeof message.text === 'string' &&
         message.text.trim().length > 0
       ) {
-        const fallback = sanitizeTranscriptText(message.text)
+        const fallback = normalizeTranscriptText(message.text)
         if (fallback.truncated) truncated = true
         if (fallback.text.length > 0) {
           parsed.push({
@@ -5810,7 +4722,7 @@ export function parseWorkerReadPayload(input: unknown): WorkerReadResult {
     const parsed: ParsedTranscriptEntry[] = []
     let truncated = false
     for (const line of terminalTail ?? []) {
-      const sanitized = sanitizeTranscriptText(typeof line === 'string' ? line : stringifyToolValue(line))
+      const sanitized = normalizeTranscriptText(typeof line === 'string' ? line : stringifyToolValue(line))
       if (sanitized.truncated) truncated = true
       if (sanitized.text.length === 0) continue
       parsed.push({ kind: 'message', role: 'assistant', text: sanitized.text })
@@ -5906,43 +4818,11 @@ export function normalizeProjectId(value: string | null | undefined): string | n
 }
 
 /**
- * LAN 手机响应白名单：整份快照不得携带原始告警 / CLI 错误 / 本机路径 / 路由原文。
- * 路由探针的原始失败会经共享 `warnings` 旁路进入快照，所以这里彻底清空 `warnings` 与 `cliError`，
- * 并抹去 settings 里的本机路径 / 命令（手机只依赖 orchestratorBot）；`workerRouteHealth` 严格三字段。
+ * 手机 `/api/snapshot` 响应：附带 Worker 路由三字段摘要（白名单契约）。手机网页版仅 owner
+ * 局域网/Tailscale 自用，不做路径/诊断脱敏。
  */
-/**
- * LAN 手机响应：**只做定向脱敏**，保留现有看板诊断 API 与安全状态。
- * - `warnings` / `cliError` 只剔除会泄露本机路径、原始 CLI 错误文本的项，普通中文诊断原样保留；
- * - 路由探针本已有封闭错误码，不会落入原始诊断，因此无需清空全部告警；
- * - `workerRouteHealth` 严格三字段（防路由泄露），其余既有 `settings` 字段不改。
- */
-function isSensitiveCliDiagnostic(text: string): boolean {
-  if (leaksInternalPathOrCommand(text)) return true
-  // Raw CLI failure warnings come from `runJson`'s `<english label> 失败：<stderr>`; a Chinese-only
-  // board hint (e.g.「设置里的编排 Bot…不在…」) never matches this, so normal diagnostics survive.
-  if (/[A-Za-z][A-Za-z0-9 ._\/-]*\s*失败：/.test(text)) return true
-  return /\b(stderr|ENOENT|EACCES|EPERM|ETIMEDOUT|Command failed|no such file|not recognized)\b/i.test(text) ||
-    /不是内部或外部命令/.test(text)
-}
-
-export function sanitizeSnapshotForLan(snapshot: Snapshot, health?: WorkerRouteHealth | null): Snapshot {
-  const safeHealth = sanitizeWorkerRouteHealth(health) ?? EMPTY_WORKER_ROUTE_HEALTH
-  // Keep normal board diagnostics; only drop entries carrying a raw CLI error / internal path.
-  // A persistence warning is never dropped entirely: if it carries diagnostic detail (e.g. raw
-  // ETIMEDOUT), replace it with the fixed, detail-free warning so the phone still shows it.
-  const warnings = snapshot.warnings.flatMap((warning) => {
-    if (!isSensitiveCliDiagnostic(warning)) return [warning]
-    if (warning.includes('本地存储')) {
-      return [`${PERSIST_WARNING_PREFIX}：分片读写未完成（storage_error）`]
-    }
-    return []
-  })
-  // Redact a raw CLI error detail to a safe status instead of blanking the whole field.
-  const cliError =
-    snapshot.cliError !== null && isSensitiveCliDiagnostic(snapshot.cliError)
-      ? 'orca CLI 暂不可用'
-      : snapshot.cliError
-  return { ...snapshot, warnings, cliError, workerRouteHealth: safeHealth }
+export function mobileSnapshotWithHealth(snapshot: Snapshot, health: WorkerRouteHealth): Snapshot {
+  return { ...snapshot, workerRouteHealth: sanitizeWorkerRouteHealth(health) ?? EMPTY_WORKER_ROUTE_HEALTH }
 }
 
 export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {}): WorkerRuntime {
@@ -6034,9 +4914,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           dataDir: userDataDir(env, deps.platform),
         } as never)
         return { probe, service }
-      } catch {
-        // Closed, path-free diagnostic: never echo the loader error (it can carry absolute paths).
-        orca.log('task-flow: Worker 路由服务暂不可用（模块未就绪）')
+      } catch (error) {
+        const detail = boundCliFailureText(error instanceof Error ? error.message : String(error))
+        orca.log(`task-flow: Worker 路由服务暂不可用（模块未就绪）${detail ? `：${detail}` : ''}`)
         return null
       }
     },
@@ -6048,7 +4928,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return lastWorkerRouteHealth
   }
   /**
-   * 手机 `/api/snapshot` 专用：叠加即时三字段摘要并抹去一切原始诊断。
+   * 手机 `/api/snapshot` 专用：叠加即时三字段摘要。
    * 只在手机 HTTP 路径调用；桌面看板读路径仍走 currentSnapshot()（零额外 await）。
    */
   const mobileSnapshot = async (
@@ -6056,7 +4936,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   ): Promise<Snapshot> => {
     const snapshot = (await invoke('taskflow.getSnapshot', input as never)) as Snapshot
     const health = await refreshWorkerRouteHealth()
-    return sanitizeSnapshotForLan(snapshot, health)
+    return mobileSnapshotWithHealth(snapshot, health)
   }
 
   let settings: SettingsView = { ...DEFAULT_SETTINGS }
@@ -6237,7 +5117,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
    * `(sessionId, chatId, kind, body)` maps to the message it already sent, so a retry never double-mails.
    * FIFO-bounded; different content always mails again (never silently dropped by a time window).
    */
-  const reportSent = new Map<string, { messageId: string | null; redacted: boolean; notified: boolean }>()
+  const reportSent = new Map<string, { messageId: string | null; notified: boolean }>()
   const MAX_REPORT_LEDGER = 200
   /** Operation + request fingerprint -> pending request id whose host outcome is still unknown. */
   const pendingMutationRequests = new Map<string, PendingMutationRequest>()
@@ -6357,13 +5237,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
     return cli!
   }
-  /** Notification subject/body redaction shared by every decision handoff (ask/answer/reason). */
-  const redactHandoffNotification = <T extends { subject: string; body: string }>(input: T): T => ({
-    ...input,
-    subject: redactSensitiveText(input.subject),
-    body: redactSensitiveText(input.body),
-  })
-
   const PERMANENT_DELIVERY_CODES_FOR_RUNTIME = new Set([
     'session_caller_not_live',
     'bot_chat_not_found',
@@ -6510,7 +5383,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     }
     const normalizedDecision = decisionId?.trim() || previous?.decisionId
     // The first persisted notification is authoritative: a retry after a restart must keep sending
-    // the original redacted params even if display fields (e.g. sourceBot) changed meanwhile.
+    // the original persisted params even if display fields (e.g. sourceBot) changed meanwhile.
     const normalizedNotification = previous?.notification ?? sanitizePendingNotification(notification)
     const unchanged =
       previous !== undefined &&
@@ -6586,7 +5459,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       operation?: string
       fingerprint?: string
       decisionId?: string
-      /** Persist the exact redacted handoff params and reuse them verbatim on retries/restarts. */
+      /** Persist the exact handoff params and reuse them verbatim on retries/restarts. */
       persistNotification?: boolean
       deferClear?: boolean
       /** Final async re-check right before every host send attempt (after probes/persist). */
@@ -6612,16 +5485,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const decisionId = pending?.decisionId ?? options?.decisionId
     let notification = pending?.notification
     if (!notification && options?.persistNotification) {
-      const candidate = sanitizePendingNotification(
-        redactPendingNotification({
-          bot: input.bot,
-          chat: input.chat ?? '',
-          subject: input.subject,
-          body: input.body,
-          type: input.type ?? 'handoff',
-          payload: input.payload ?? '',
-        }),
-      )
+      const candidate = sanitizePendingNotification({
+        bot: input.bot,
+        chat: input.chat ?? '',
+        subject: input.subject,
+        body: input.body,
+        type: input.type ?? 'handoff',
+        payload: input.payload ?? '',
+      })
       if (!candidate) {
         const message = '决策通知参数超限（超过单条持久化上限），已拒绝发送'
         orca.log(`task-flow: ${message}`)
@@ -6635,7 +5506,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       return { ok: false, message, errorCode: 'pending_notification_invalid' }
     }
     // The persisted notification is the single source of truth for both storage and the host call:
-    // never fall back to the raw unredacted input after a redaction/size failure.
+    // never fall back to the raw input after a validation/size failure.
     const hadPendingBefore = pendingMutationRequests.has(key)
     const effectiveInput: HandoffInput = notification
       ? {
@@ -6908,7 +5779,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             entry.status === 'fenced')
         if (incomplete) {
           const label = normalizedChat.length > 0 ? `会话 ${normalizedChat} 的` : ''
-          const warning = sanitizeReasonText(
+          const warning = normalizeReasonText(
             `task-flow: ${label}Agent 等待未完成（status=${entry.status ?? 'unknown'}${
               entry.stage ? ` stage=${entry.stage}` : ''
             }${entry.blockedOn ? ` blockedOn=${entry.blockedOn}` : ''}${
@@ -7216,7 +6087,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   /**
    * Writes ONLY the dirty / previously failed shards (plus uncommitted migration shards), serialized
    * on `persistChain`. Any thrown error or `{ ok: false }` keeps the legacy key and meta unwritten,
-   * records a closed redacted warning, and retries on later persists / snapshot rounds.
+   * records a bounded warning, and retries on later persists / snapshot rounds.
    */
   const persist = async (
     dirtyKeys?: readonly StorageShard[],
@@ -9000,7 +7871,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
       return { closed: false, note: null }
     }
     if (!result.ok) {
-      const errorText = sanitizeReasonText(result.error ?? '未知原因', rootId)
+      const errorText = normalizeReasonText(result.error ?? '未知原因')
       orca.log(`task-flow: 自动关闭编排会话 ${rootId} 失败：${errorText}`)
       return { closed: false, note: `编排会话未能自动关闭：${errorText}` }
     }
@@ -10438,7 +9309,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           type: 'handoff',
         })
         if (sent.ok) cleanupSent[directive.chatId] = true
-        else orca.log(`task-flow: 向会话发送最小清理指令失败：${sanitizeReasonText(sent.message, directive.chatId)}`)
+        else orca.log(`task-flow: 向会话发送最小清理指令失败：${normalizeReasonText(sent.message)}`)
       }
 
       if (superseded()) {
@@ -10866,7 +9737,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
   /**
    * v2 startup is already authoritative once meta + all five shards read successfully. Residual
    * legacy-key probing/deleting is therefore an independent backoff task: a failed probe/delete only
-   * keeps a redacted warning and retries later, never blocking ready or reloading v2 shards.
+   * keeps a bounded warning and retries later, never blocking ready or reloading v2 shards.
    */
   const runLegacyResidualCleanup = async (): Promise<void> => {
     if (disposed) return
@@ -11670,7 +10541,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     return resolveBot(fresh, needle)
   }
 
-  /** Stable non-plaintext request identity: differs on original fields even when redaction collides. */
+  /** Stable request identity derived from the original request fields. */
   const decisionRequestFingerprint = (
     input: Pick<RequestDecisionInput, 'ask' | 'options' | 'recommended' | 'multi' | 'context'>,
   ): string =>
@@ -11774,13 +10645,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           }
           if (live && live.closed !== true) resolvedChat = live.id
         }
-        // Dispatch bodies legitimately name project paths (/workspace/...): only credentials/secret
-        // key-values are redacted here, never the repo path the downstream bot has to work in.
-        const safeRoleTopic = redactCredentialText(input.roleTopic.trim())
-        const safeCurrentAction = input.currentAction ? redactCredentialText(input.currentAction) : undefined
-        const safeSubject =
-          input.subject !== undefined ? redactCredentialText(input.subject) : undefined
-        const safeBody = redactCredentialText(input.body)
+        const roleTopic = input.roleTopic.trim()
+        const currentAction = input.currentAction
+        const subject = input.subject
+        const body = input.body
         const dispatchFingerprint = shortFingerprint([
           'dispatch',
           dispatchKey,
@@ -11788,7 +10656,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           input.subject ?? '',
           input.body,
         ])
-        const dispatchBody = `${buildReturnCommandHint(input.sessionId)}\n\n${safeBody}`
+        const dispatchBody = `${buildReturnCommandHint(input.sessionId)}\n\n${body}`
         // Total final body is measured in UTF-16 code units (`String.length`).
         if (dispatchBody.length > MAX_HANDOFF_BODY_CHARS) {
           return {
@@ -11800,14 +10668,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           {
             bot: targetBot,
             chat: resolvedChat,
-            subject: safeSubject ?? `[task-flow:dispatch] ${safeRoleTopic}`,
+            subject: subject ?? `[task-flow:dispatch] ${roleTopic}`,
             body: dispatchBody,
             type: 'handoff',
             payload: JSON.stringify({
               kind: 'dispatch',
               sessionId: input.sessionId,
               targetBot,
-              roleTopic: safeRoleTopic,
+              roleTopic: roleTopic,
               ...(input.chatId?.trim() ? { chatId: input.chatId.trim() } : {}),
             }),
           },
@@ -11850,8 +10718,8 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           targetChatId: normalizedChatId,
           targetBot,
           status: 'active',
-          roleTopic: safeRoleTopic,
-          ...(safeCurrentAction ? { currentAction: safeCurrentAction } : {}),
+          roleTopic: roleTopic,
+          ...(currentAction ? { currentAction: currentAction } : {}),
           dispatchKey,
           ...((sent.hostRequestId ?? sent.requestId)
             ? { lastRequestId: sent.hostRequestId ?? sent.requestId }
@@ -11926,22 +10794,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             ...(prior.notified ? { messageId: prior.messageId, notified: true } : { notified: false }),
             binding: bindingProjectionOf(binding),
             idempotent: true,
-            ...(prior.redacted ? { redacted: true } : {}),
           }
         }
-        // Every display/persisted field goes through the full credential + path redactor, not only body.
-        const rawSourceBot = input.sourceBot?.trim() || binding.targetBot
-        const sourceBot = redactSensitiveText(rawSourceBot)
+        const sourceBot = input.sourceBot?.trim() || binding.targetBot
         const statusLabel = REPORT_KIND_LABEL[kind]
-        const rawSubjectTail = input.subject?.trim() || statusLabel
-        const subjectTail = redactSensitiveText(rawSubjectTail)
+        const subjectTail = input.subject?.trim() || statusLabel
         const subject = `${REPORT_MARKER} 来自「${sourceBot}」：${subjectTail}`
-        // In-place redaction preserves the report prose while removing paths / commands / secrets.
-        const safeBody = redactSensitiveText(input.body)
-        const redacted =
-          safeBody !== input.body || subjectTail !== rawSubjectTail || sourceBot !== rawSourceBot
-        // Summarise from the already-redacted body: never re-read raw `input.body` after redaction.
-        const firstLine = safeBody.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim() ?? ''
+        const reportBody = input.body
+        const firstLine = reportBody.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim() ?? ''
         const summary = (firstLine || subjectTail || statusLabel).slice(0, 300)
         const bindingKey = (value: StoredBinding): string =>
           `${(normalizeSessionId(value.sessionId) ?? value.sessionId.toLowerCase())}\u0000${(normalizeSessionId(value.targetChatId) ?? value.targetChatId.toLowerCase())}`
@@ -11958,8 +10818,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             statusLabel,
             `来源 Bot：${sourceBot}`,
             '',
-            safeBody,
-            ...(redacted ? ['', '注：部分路径或敏感字段已原位脱敏。'] : []),
+            reportBody,
             '',
             '（本消息由 task-flow 以 plugin:task-flow 身份代下游 Bot 发出，请直接忠实转达 owner；勿重复派单。）',
           ].join('\n')
@@ -12027,7 +10886,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         }
         if (pendingKey) await clearPendingMutationRequestByKey(pendingKey)
         // Remember only after a successful send + persist, so a failed send can always be retried.
-        reportSent.set(dedupKey, { messageId, redacted, notified: shouldNotify })
+        reportSent.set(dedupKey, { messageId, notified: shouldNotify })
         while (reportSent.size > MAX_REPORT_LEDGER) {
           const oldest = reportSent.keys().next().value
           if (oldest === undefined) break
@@ -12039,7 +10898,6 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           ok: true,
           ...(shouldNotify ? { messageId, notified: true } : { notified: false }),
           binding: bindingProjectionOf(persistedBinding),
-          ...(redacted ? { redacted: true } : {}),
         }
       })
     },
@@ -12077,23 +10935,19 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           }
         }
         const sourceBot = boundSourceBot
-        const safeAsk = redactSensitiveText(input.ask)
-        const safeOptions = input.options.map((option) => ({
-          ...option,
-          label: redactSensitiveText(option.label),
-          ...(option.detail ? { detail: redactSensitiveText(option.detail) } : {}),
-        }))
-        const safeRecommended = input.recommended ? redactSensitiveText(input.recommended) : undefined
-        const safeContext = input.context ? redactSensitiveText(input.context) : undefined
-        const seenSafeLabels = new Set<string>()
-        for (const option of safeOptions) {
-          if (seenSafeLabels.has(option.label)) {
+        const ask = input.ask
+        const options = input.options
+        const recommended = input.recommended
+        const context = input.context
+        const seenLabels = new Set<string>()
+        for (const option of options) {
+          if (seenLabels.has(option.label)) {
             return {
               ok: false,
-              error: `options 脱敏后 label 重复（${option.label}），请改用不敏感别名/短标签区分选项`,
+              error: `options label 重复（${option.label}），请用不同 label 区分选项`,
             }
           }
-          seenSafeLabels.add(option.label)
+          seenLabels.add(option.label)
         }
         const requestFingerprint = decisionRequestFingerprint(input)
         const normalizedSession = normalizeSessionId(input.sessionId) ?? input.sessionId.toLowerCase()
@@ -12131,18 +10985,18 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           sessionId: input.sessionId,
           targetChatId: input.chatId,
           targetBot: sourceBot,
-          ask: safeAsk,
-          options: safeOptions,
-          ...(safeRecommended ? { recommended: safeRecommended } : {}),
+          ask,
+          options,
+          ...(recommended ? { recommended } : {}),
           ...(input.multi ? { multi: true } : {}),
-          ...(safeContext ? { context: safeContext } : {}),
+          ...(context ? { context } : {}),
           status: 'open',
           requestFingerprint,
           createdAt: stamp,
           updatedAt: stamp,
         }
         const sent = await sendHandoffReliable(
-          redactHandoffNotification({
+          {
             bot: orchestrator.botName,
             chat: decision.sessionId,
             subject: buildDecisionHandoffSubject(decision),
@@ -12155,7 +11009,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               chatId: decision.targetChatId,
               sourceBot: decision.targetBot,
             }),
-          }),
+          },
           {
             operation: decisionOperation,
             fingerprint: decisionPendingFingerprint,
@@ -12165,7 +11019,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           },
         )
         if (!sent.ok) {
-          const detail = containsSensitiveText(sent.message) ? '诊断信息已脱敏' : sent.message
+          const detail = sent.message
           return { ok: false, error: `通知编排 Bot 失败：${detail}` }
         }
         const previousStored = stored
@@ -12204,20 +11058,14 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             routedToChatId: decision.routedToChatId ?? null,
           }
         }
-        if (hasAmbiguousUnquotedPathBoundary(input.answer)) {
-          return {
-            ok: false,
-            error: '答案中的路径与后续文字紧邻，无法安全脱敏；请用引号包裹路径，或在路径后加空格/改用非敏感别名分隔后重试',
-          }
-        }
         const client = getCli()
         const decisionAnswerOperation = 'decision_answer'
-        const decisionAnswerFingerprint = (decisionId: string, safeAnswer: string): string =>
-          shortFingerprint([decisionAnswerOperation, decisionId, safeAnswer])
-        const clearAnswerPending = async (decisionId: string, safeAnswer: string): Promise<void> => {
+        const decisionAnswerFingerprint = (decisionId: string, answerText: string): string =>
+          shortFingerprint([decisionAnswerOperation, decisionId, answerText])
+        const clearAnswerPending = async (decisionId: string, answerText: string): Promise<void> => {
           await clearPendingMutationRequest(
             decisionAnswerOperation,
-            decisionAnswerFingerprint(decisionId, safeAnswer),
+            decisionAnswerFingerprint(decisionId, answerText),
           )
         }
         const bindingKeyOf = (value: Pick<StoredBinding, 'sessionId' | 'targetChatId'>): string =>
@@ -12246,7 +11094,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           )
         const finalizeAnswer = async (params: {
           targetDecision: StoredDecision
-          safeAnswer: string
+          answerText: string
           where: 'new' | 'existing'
           routedToChatId: string
           messageId: string | null
@@ -12259,7 +11107,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               const resolvedCandidate: StoredDecision = {
                 ...candidate,
                 status: 'resolved' as const,
-                answer: params.safeAnswer,
+                answer: params.answerText,
                 routedToChatId: params.routedToChatId,
                 updatedAt: stamp,
                 resolvedAt: stamp,
@@ -12270,7 +11118,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             now(),
           )
           const pendingRoute: NonNullable<StoredDecision['pendingRoute']> = {
-            answer: params.safeAnswer,
+            answer: params.answerText,
             ...(params.messageId ? { messageId: params.messageId } : {}),
             ...(params.requestId ? { requestId: params.requestId } : {}),
             routedToChatId: params.routedToChatId,
@@ -12341,13 +11189,13 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
                 ...previousStored,
                 decisions: pendingDecisionList(
                   params.targetDecision.decisionId,
-                  params.safeAnswer,
+                  params.answerText,
                   pendingRoute,
                   stamp,
                 ),
               }
               const fallbackSaved = await persistShardConfirmed(['decisions'])
-              if (fallbackSaved) await clearAnswerPending(params.targetDecision.decisionId, params.safeAnswer)
+              if (fallbackSaved) await clearAnswerPending(params.targetDecision.decisionId, params.answerText)
               return {
                 ok: false,
                 error: '拍板结果已送达但保存活跃绑定失败，已保留待恢复状态',
@@ -12356,7 +11204,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               }
             }
             recoveryPersisted = true
-            await clearAnswerPending(params.targetDecision.decisionId, params.safeAnswer)
+            await clearAnswerPending(params.targetDecision.decisionId, params.answerText)
           }
           // Persist the recoverable pending receipt first: if the final resolved write dies, a restart
           // can still resume from these delivery credentials without blindly re-sending.
@@ -12364,7 +11212,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             ...stored,
             decisions: pendingDecisionList(
               params.targetDecision.decisionId,
-              params.safeAnswer,
+              params.answerText,
               pendingRoute,
               stamp,
             ),
@@ -12379,7 +11227,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             }
           }
           if (!recoveryPersisted) {
-            await clearAnswerPending(params.targetDecision.decisionId, params.safeAnswer)
+            await clearAnswerPending(params.targetDecision.decisionId, params.answerText)
           }
           stored = { ...stored, decisions: nextDecisions }
           const decisionsSaved = await persistShardConfirmed(['decisions'])
@@ -12388,7 +11236,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               ...stored,
               decisions: pendingDecisionList(
                 params.targetDecision.decisionId,
-                params.safeAnswer,
+                params.answerText,
                 pendingRoute,
                 stamp,
               ),
@@ -12417,7 +11265,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             ok: true,
             decisionId: params.targetDecision.decisionId,
             status: 'resolved',
-            answer: params.safeAnswer,
+            answer: params.answerText,
             routedToChatId: params.routedToChatId,
             messageId: params.messageId,
           }
@@ -12430,7 +11278,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const effectivePending = decision.pendingRoute ?? bindingPending
         if (effectivePending) {
           const pending = effectivePending
-          const attemptedAnswer = redactSensitiveText(input.answer)
+          const attemptedAnswer = input.answer
           if (attemptedAnswer !== pending.answer) {
             return {
               ok: false,
@@ -12443,7 +11291,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           if (pendingChat) {
             return await finalizeAnswer({
               targetDecision: decision,
-              safeAnswer: pending.answer,
+              answerText: pending.answer,
               where: pending.wasNewChat ? 'new' : 'existing',
               routedToChatId: pendingChat,
               messageId: pending.messageId ?? null,
@@ -12485,7 +11333,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           }
           return await finalizeAnswer({
             targetDecision: decision,
-            safeAnswer: pending.answer,
+            answerText: pending.answer,
             where: 'new',
             routedToChatId: resolvedFromReceipt,
             messageId: pending.messageId ?? null,
@@ -12504,55 +11352,53 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         const wanted = normalizeSessionId(decision.targetChatId) ?? decision.targetChatId.toLowerCase()
         const live = chats.find((chat) => (normalizeSessionId(chat.id) ?? chat.id.toLowerCase()) === wanted)
         const targetChat = live && live.closed !== true && live.home !== true ? live.id : 'new'
-        const safeAsk = redactSensitiveText(decision.ask)
-        const safeAnswer = redactSensitiveText(input.answer)
-        const safeContext = decision.context ? redactSensitiveText(decision.context) : undefined
+        const askText = decision.ask
+        const answerText = input.answer
+        const contextText = decision.context
         const optionLines = decision.options.map((option) => {
-          const label = redactSensitiveText(option.label)
-          const detail = option.detail ? redactSensitiveText(option.detail) : ''
-          return `- ${label}${detail ? `（${detail}）` : ''}`
+          const detail = option.detail ?? ''
+          return `- ${option.label}${detail ? `（${detail}）` : ''}`
         })
         const body = [
           buildReturnCommandHint(decision.sessionId),
           '',
           `${DECISION_MARKER} owner 已拍板 ${decision.decisionId}`,
           '',
-          `问题：${safeAsk}`,
+          `问题：${askText}`,
           ...(optionLines.length > 0 ? ['选项：', ...optionLines] : []),
-          `owner 的决定：${safeAnswer}`,
+          `owner 的决定：${answerText}`,
           ...(targetChat === 'new'
-            ? [`原下游会话 ${decision.targetChatId} 已关闭或不存在，本会话为新建承接会话；背景：${safeContext ?? '（无）'}`]
+            ? [`原下游会话 ${decision.targetChatId} 已关闭或不存在，本会话为新建承接会话；背景：${contextText ?? '（无）'}`]
             : []),
         ].join('\n')
-        const answerHandoff = redactHandoffNotification({
+        const answerHandoff = {
           bot: botName,
           chat: targetChat,
-          subject: `${DECISION_MARKER} 拍板结果：${safeAsk.slice(0, 60)}`,
+          subject: `${DECISION_MARKER} 拍板结果：${askText.slice(0, 60)}`,
           body,
-          type: 'handoff',
+          type: 'handoff' as const,
           payload: JSON.stringify({
             kind: 'decision_answer',
             decisionId: decision.decisionId,
             sessionId: decision.sessionId,
             targetChatId: decision.targetChatId,
           }),
-        })
-        // Measure the final post-redaction body (UTF-16 code units, `String.length`) so replacement
-        // text can never push the actual outbound payload past the safe delivery limit.
+        }
+        // Measure the final body (UTF-16 code units, `String.length`) against the delivery limit.
         if (answerHandoff.body.length > MAX_HANDOFF_BODY_CHARS) {
           return {
             ok: false,
             error: `拍板结果正文总长度超过安全投递上限（${MAX_HANDOFF_BODY_CHARS} 字），请压缩正文或落盘后引用文件路径`,
           }
         }
-        const answerFingerprint = decisionAnswerFingerprint(decision.decisionId, safeAnswer)
+        const answerFingerprint = decisionAnswerFingerprint(decision.decisionId, answerText)
         const sent = await sendHandoffReliable(answerHandoff, {
           operation: decisionAnswerOperation,
           fingerprint: answerFingerprint,
           deferClear: true,
         })
         if (!sent.ok) {
-          const detail = containsSensitiveText(sent.message) ? '诊断信息已脱敏' : sent.message
+          const detail = sent.message
           return { ok: false, error: `路由拍板结果失败：${detail}` }
         }
         if (targetChat === 'new') {
@@ -12562,7 +11408,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             // or mark the decision resolved: keep the pending delivery credentials for a receipt retry.
             const stamp = now()
             const pendingRoute: NonNullable<StoredDecision['pendingRoute']> = {
-              answer: safeAnswer,
+              answer: answerText,
               ...(sent.messageId ? { messageId: sent.messageId } : {}),
               ...(sent.requestId ? { requestId: sent.requestId } : {}),
               wasNewChat: true,
@@ -12572,7 +11418,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             }
             stored = {
               ...stored,
-              decisions: pendingDecisionList(decision.decisionId, safeAnswer, pendingRoute, stamp),
+              decisions: pendingDecisionList(decision.decisionId, answerText, pendingRoute, stamp),
             }
             const saved = await persistShardConfirmed(['decisions'])
             if (!saved) {
@@ -12585,7 +11431,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
                 pending: true,
               }
             }
-            await clearAnswerPending(decision.decisionId, safeAnswer)
+            await clearAnswerPending(decision.decisionId, answerText)
             if (!sent.messageId) {
               return {
                 ok: false,
@@ -12595,7 +11441,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
                 pending: true,
                 retryable: false,
                 error: '拍板结果已送达，但回执缺少新会话 ID 且无法按原请求自动回查；请人工核对新会话并补写活跃绑定',
-                answer: safeAnswer,
+                answer: answerText,
                 routedToChatId: null,
                 messageId: null,
               }
@@ -12606,7 +11452,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               status: 'pending',
               pending: true,
               alreadyResolved: false,
-              answer: safeAnswer,
+              answer: answerText,
               routedToChatId: null,
               messageId: sent.messageId ?? null,
               retryable: true,
@@ -12614,7 +11460,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           }
           return await finalizeAnswer({
             targetDecision: decision,
-            safeAnswer,
+            answerText,
             where: 'new',
             routedToChatId,
             messageId: sent.messageId ?? null,
@@ -12623,7 +11469,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         }
         return await finalizeAnswer({
           targetDecision: decision,
-          safeAnswer,
+          answerText,
           where: 'existing',
           routedToChatId: targetChat,
           messageId: sent.messageId ?? null,
@@ -12702,7 +11548,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         if (decision.status === 'resolved') {
           return { ok: false, error: '该决策已拍板（resolved），不可作废' }
         }
-        const safeReason = sanitizeDismissReasonText(input.reason) || '已被 owner 新消息替代'
+        const dismissReason = normalizeDismissReasonText(input.reason) || '已被 owner 新消息替代'
         const notifyDownstream = input.notifyDownstream !== false
         let messageId: string | null = null
         if (notifyDownstream) {
@@ -12720,22 +11566,21 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             (chat) => (normalizeSessionId(chat.id) ?? chat.id.toLowerCase()) === wanted,
           )
           const targetChat = live && live.closed !== true && live.home !== true ? live.id : 'new'
-          const safeAsk = redactSensitiveText(decision.ask)
           const body = [
             `${DECISION_MARKER} 决策已作废/由 owner 新消息替代`,
             `decisionId：${decision.decisionId}`,
-            `问题：${safeAsk}`,
-            `原因：${safeReason}`,
+            `问题：${decision.ask}`,
+            `原因：${dismissReason}`,
             '',
             '该待确认决策已作废，无需再等待 owner 拍板；请按 owner 最新消息/指示处理。',
             ...(targetChat === 'new'
               ? [`原下游会话 ${decision.targetChatId} 已关闭或不存在，本会话为新建通知会话。`]
               : []),
           ].join('\n')
-          const sent = await sendHandoffReliable(redactHandoffNotification({
+          const sent = await sendHandoffReliable({
             bot: botName,
             chat: targetChat,
-            subject: `${DECISION_MARKER} 决策已作废：${redactSensitiveText(decision.ask).slice(0, 60)}`,
+            subject: `${DECISION_MARKER} 决策已作废：${decision.ask.slice(0, 60)}`,
             body,
             type: 'handoff',
             payload: JSON.stringify({
@@ -12744,9 +11589,9 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
               sessionId: decision.sessionId,
               targetChatId: decision.targetChatId,
             }),
-          }))
+          })
           if (!sent.ok) {
-            const detail = containsSensitiveText(sent.message) ? '诊断信息已脱敏' : sent.message
+            const detail = sent.message
             return { ok: false, error: `通知下游失败：${detail}` }
           }
           messageId = sent.messageId ?? null
@@ -12757,7 +11602,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             ? {
                 ...candidate,
                 status: 'dismissed' as const,
-                dismissReason: safeReason,
+                dismissReason: dismissReason,
                 dismissedAt: stamp,
                 dismissNotified: notifyDownstream,
                 updatedAt: stamp,
@@ -12770,7 +11615,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           ok: true,
           decisionId: decision.decisionId,
           status: 'dismissed',
-          dismissReason: safeReason,
+          dismissReason: dismissReason,
           notified: notifyDownstream,
           dismissNotified: notifyDownstream,
           ...(messageId !== null ? { messageId } : {}),
@@ -12918,9 +11763,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           refused: true,
           retryable: classified.retryable,
           category: classified.category,
-          // P0-3: never carry a raw path / CLI command line onward in the refusal reason.
-          reason:
-            outcome.reason && !leaksInternalPathOrCommand(outcome.reason) ? outcome.reason : '',
+          reason: outcome.reason ?? '',
           message: classified.reasonText,
         }
       })
@@ -12931,9 +11774,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           profile: String(input?.profile ?? ''),
           ...(typeof input?.worktree === 'string' ? { worktree: input.worktree } : {}),
         })) as unknown as ToolResult
-      } catch {
-        // Closed, path-free failure: the MCP layer must never echo a raw exception message.
-        return { ok: false, error: 'Worker 路由查询失败' }
+      } catch (error) {
+        const detail = boundCliFailureText(error instanceof Error ? error.message : String(error))
+        orca.log(`task-flow: Worker 路由查询失败${detail ? `：${detail}` : ''}`)
+        return { ok: false, error: detail ? `Worker 路由查询失败：${detail}` : 'Worker 路由查询失败' }
       }
     },
     async listWorkerRoutes(input: WorkerRouteListInput): Promise<ToolResult> {
@@ -12941,8 +11785,10 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         return (await workerRoutesGateway.listWorkerRoutes(
           typeof input?.worktree === 'string' ? { worktree: input.worktree } : undefined,
         )) as unknown as ToolResult
-      } catch {
-        return { ok: false, error: 'Worker 路由查询失败' }
+      } catch (error) {
+        const detail = boundCliFailureText(error instanceof Error ? error.message : String(error))
+        orca.log(`task-flow: Worker 路由列表失败${detail ? `：${detail}` : ''}`)
+        return { ok: false, error: detail ? `Worker 路由列表失败：${detail}` : 'Worker 路由列表失败' }
       }
     },
   }
@@ -13128,7 +11974,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         }
         return {
           delivered: false,
-          hardRefusalSignature: `${classified.category}:${classified.reasonText}`,
+          hardRefusalSignature: classified.category,
           message: classified.reasonText,
         }
       }
@@ -13185,7 +12031,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
             updatedAt: stamp,
           }
           const sent = await sendHandoffReliable(
-            redactHandoffNotification({
+            {
               bot: orchestrator.botName,
               chat: sessionId,
               subject: buildDecisionHandoffSubject(decision),
@@ -13198,7 +12044,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
                 chatId: decision.targetChatId,
                 sourceBot: decision.targetBot,
               }),
-            }),
+            },
             {
               operation: relayOperation,
               fingerprint: relayPendingFingerprint,
@@ -14448,11 +13294,11 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
 
   type NeedsYouSlot = { questionIndex: number; decision: StoredDecision }
 
-  const safeDecisionContext = (decision: StoredDecision | undefined): string | undefined => {
+  const normalizeDecisionContext = (decision: StoredDecision | undefined): string | undefined => {
     const raw = typeof decision?.context === 'string' ? decision.context.trim() : ''
     if (raw.length === 0) return undefined
-    const safe = truncateByCodePoints(redactSensitiveText(raw), DECISION_TEXT_MAX_LENGTH).trim()
-    return safe.length > 0 ? safe : undefined
+    const bounded = truncateByCodePoints(raw, DECISION_TEXT_MAX_LENGTH).trim()
+    return bounded.length > 0 ? bounded : undefined
   }
 
   const distinctDecisionTargetChats = (decisions: readonly StoredDecision[]): string[] => {
@@ -14492,7 +13338,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
     const decisions = question.decisions.map((decision, index) => {
       const slot = slots.find((candidate) => candidate.questionIndex === index)
       if (!slot) return decision
-      const context = safeDecisionContext(slot.decision)
+      const context = normalizeDecisionContext(slot.decision)
       const attachContext = slots.length >= 2 || question.decisions.length > 1
       return {
         ...decision,
@@ -14544,7 +13390,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         ? normalized.question.gist.trim()
         : undefined
     const coreSummary =
-      matchedAll.length >= 2 ? distinctItemGist(item) : safeDecisionContext(matchedAll[0]) || gist
+      matchedAll.length >= 2 ? distinctItemGist(item) : normalizeDecisionContext(matchedAll[0]) || gist
     const sourceChain = crossSource
       ? undefined
       : buildNeedsYouSourceChain(downstreamChatId, rootChatId, sourceDecision?.targetBot)
@@ -15846,7 +14692,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           reason: input.reason,
         })
         if (!result.ok) {
-          const safeError = sanitizeTranscriptText(result.error ?? '未知错误').text.trim() || '未知错误'
+          const safeError = normalizeTranscriptText(result.error ?? '未知错误').text.trim() || '未知错误'
           return {
             ok: false,
             status: 502,
@@ -15862,7 +14708,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
           message: '已拒绝本次权限请求并带原因续跑，Worker 未停止',
         }
       } catch (error) {
-        const safeError = sanitizeTranscriptText(error instanceof Error ? error.message : String(error)).text.trim() || '未知错误'
+        const safeError = normalizeTranscriptText(error instanceof Error ? error.message : String(error)).text.trim() || '未知错误'
         return { ok: false, status: 502, error: 'deny_failed', message: `拒绝权限请求失败：${safeError}` }
       }
     } finally {
@@ -15963,7 +14809,7 @@ export function createWorkerRuntime(orca: OrcaWorkerApi, deps: RuntimeDeps = {})
         ? normalizeWorkerState(read.state)
         : normalizeWorkerState(rawWorker?.state ?? detail?.dispatch?.status)
       const rawTitle = read.title ?? work?.title?.trim() ?? ''
-      const sanitizedTitle = rawTitle ? sanitizeTranscriptText(rawTitle) : null
+      const sanitizedTitle = rawTitle ? normalizeTranscriptText(rawTitle) : null
       let title = sanitizedTitle?.text ?? ''
       if (title.length > MAX_TRANSCRIPT_TITLE_CHARS) {
         title = title.slice(0, MAX_TRANSCRIPT_TITLE_CHARS)

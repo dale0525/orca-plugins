@@ -652,9 +652,9 @@ export type AgentModelsResult =
   | { ok: false; agent: string; error: WorkerRoutesProbeError }
 
 /**
- * The closed-code answer of `orca agent installed` for the Worker-route probe. Unlike
- * `agentInstalled` (which flags failures through the shared warning channel), this must never route
- * raw stderr / paths / markers into `onWarning`, `onLog` or the returned value.
+ * The closed-code answer of `orca agent installed` for the Worker-route probe. The return value and
+ * shared warning channel carry only the closed code; bounded raw stderr / paths / markers may be
+ * written to `onLog` for local diagnostics.
  */
 export type AgentInstalledProbeResult =
   | { ok: true; agents: RawInstalledAgent[] }
@@ -733,8 +733,8 @@ export type OrcaCli = {
   agentInstalled?(): Promise<RawInstalledAgent[] | null>
   /**
    * `orca agent installed --json` for the Worker-route probe: a closed-code result
-   * (`timeout` / `cli_missing` / `parse_error` / `unknown`) that NEVER sends raw diagnostics to the
-   * shared warning channel, the log, or the return value — only the closed code travels.
+   * (`timeout` / `cli_missing` / `parse_error` / `unknown`). The return value and shared warning
+   * channel carry only the closed code; bounded raw diagnostics may be written to the log.
    */
   agentInstalledProbe?(): Promise<AgentInstalledProbeResult>
   /**
@@ -800,15 +800,9 @@ export type OrcaCliOptions = {
   platform?: NodeJS.Platform
   exists?: (path: string) => boolean
   isExecutable?: (path: string) => boolean
-  /**
-   * Person-facing warnings (sanitised, safe to surface to the board). Must NEVER carry raw stderr, a
-   * binary path or `Command failed`.
-   */
+  /** Person-facing warnings surfaced to the board; raw CLI stderr/paths are preserved as-is. */
   onWarning?: (message: string) => void
-  /**
-   * Diagnostic log channel for raw CLI stderr / failure detail. Wired to `orca.log` at runtime and
-   * never surfaced to the board, so a leaked `/Applications/...` path stays out of `snapshot.warnings`.
-   */
+  /** Diagnostic log channel for CLI stderr / failure detail. Wired to `orca.log` at runtime. */
   onLog?: (message: string) => void
 }
 
@@ -937,38 +931,26 @@ export function parseCliErrorEnvelope(stdout: string): CliErrorEnvelope | null {
   }
 }
 
-/** Redacts credentials/paths and bounds CLI failure text before it reaches callers or warnings. */
-function sanitizeCliFailureText(text: string): string {
-  return redactSensitiveText(text.trim()).slice(0, 300)
+/** Bounds CLI failure text before it reaches callers or warnings; keeps the original text. */
+export function boundCliFailureText(text: string): string {
+  return String(text ?? '').trim().slice(0, 300)
 }
 
 const CLI_ERROR_DATA_MAX_DEPTH = 6
 const CLI_ERROR_DATA_MAX_ITEMS = 50
 const CLI_ERROR_DATA_MAX_NODES = 500
-const CLI_ERROR_DATA_SENSITIVE_KEY =
-  /token|secret|password|passwd|authorization|auth|apikey|cookie|credential|privatekey|bearer|密钥|令牌|密码|口令|凭据|凭证|授权|私钥/
-
-function isSensitiveCliErrorKey(key: string): boolean {
-  const normalized = key.toLowerCase().replace(/[-_\s]/g, '')
-  return (
-    CLI_ERROR_DATA_SENSITIVE_KEY.test(normalized) ||
-    normalized === 'key' ||
-    normalized === 'path' ||
-    normalized === 'pass'
-  )
-}
 
 type CliErrorDataState = { seen: WeakSet<object>; nodes: number }
 
-/** Recursively redacts structured `error.data` with depth/item/node limits and cycle protection. */
-function sanitizeCliErrorData(
+/** Bounds structured `error.data` (depth/item/node limits + cycle protection) without altering content. */
+function boundCliErrorData(
   value: unknown,
   depth = 0,
   state: CliErrorDataState = { seen: new WeakSet<object>(), nodes: 0 },
 ): unknown {
   state.nodes += 1
   if (state.nodes > CLI_ERROR_DATA_MAX_NODES) return '[Truncated]'
-  if (typeof value === 'string') return sanitizeCliFailureText(value)
+  if (typeof value === 'string') return boundCliFailureText(value)
   if (value === null || typeof value === 'number' || typeof value === 'boolean') return value
   if (typeof value !== 'object') return undefined
   if (depth >= CLI_ERROR_DATA_MAX_DEPTH) return '[Truncated]'
@@ -978,13 +960,13 @@ function sanitizeCliErrorData(
     if (Array.isArray(value)) {
       return value
         .slice(0, CLI_ERROR_DATA_MAX_ITEMS)
-        .map((entry) => sanitizeCliErrorData(entry, depth + 1, state))
+        .map((entry) => boundCliErrorData(entry, depth + 1, state))
     }
     const out: Record<string, unknown> = {}
     const entries = Object.entries(value as Record<string, unknown>).slice(0, CLI_ERROR_DATA_MAX_ITEMS)
-    const assign = (key: string, sanitized: unknown): void => {
+    const assign = (key: string, bounded: unknown): void => {
       Object.defineProperty(out, key, {
-        value: sanitized,
+        value: bounded,
         enumerable: true,
         configurable: true,
         writable: true,
@@ -992,16 +974,10 @@ function sanitizeCliErrorData(
     }
     for (const [key, entry] of entries) {
       if (state.nodes >= CLI_ERROR_DATA_MAX_NODES) break
-      if (isSensitiveCliErrorKey(key)) {
-        state.nodes += 1
-        if (state.nodes > CLI_ERROR_DATA_MAX_NODES) break
-        assign(key, '[REDACTED]')
-        continue
-      }
-      const sanitized = sanitizeCliErrorData(entry, depth + 1, state)
-      if (sanitized === undefined) continue
+      const bounded = boundCliErrorData(entry, depth + 1, state)
+      if (bounded === undefined) continue
       if (state.nodes > CLI_ERROR_DATA_MAX_NODES) break
-      assign(key, sanitized)
+      assign(key, bounded)
     }
     return out
   } finally {
@@ -1016,11 +992,11 @@ function structuredFailureOf(
 ): { error: string; errorCode?: string; errorObject?: CliErrorEnvelope } {
   const rawStructured = parseCliErrorEnvelope(result.stdout)
   const structuredCode =
-    rawStructured?.code !== undefined ? sanitizeCliFailureText(rawStructured.code) : undefined
+    rawStructured?.code !== undefined ? boundCliFailureText(rawStructured.code) : undefined
   const structuredMessage =
-    rawStructured?.message !== undefined ? sanitizeCliFailureText(rawStructured.message) : undefined
+    rawStructured?.message !== undefined ? boundCliFailureText(rawStructured.message) : undefined
   const structuredData =
-    rawStructured?.data !== undefined ? sanitizeCliErrorData(rawStructured.data) : undefined
+    rawStructured?.data !== undefined ? boundCliErrorData(rawStructured.data) : undefined
   const structured: CliErrorEnvelope | null =
     rawStructured !== null
       ? {
@@ -1030,8 +1006,8 @@ function structuredFailureOf(
           ...(structuredData !== undefined ? { data: structuredData } : {}),
         }
       : null
-  const stderrText = sanitizeCliFailureText(result.stderr)
-  const stdoutText = sanitizeCliFailureText(result.stdout)
+  const stderrText = boundCliFailureText(result.stderr)
+  const stdoutText = boundCliFailureText(result.stdout)
   const structuredCodeFallback =
     structuredCode !== undefined && structuredCode.length > 0
       ? `Orca CLI error: ${structuredCode}`
@@ -1128,154 +1104,6 @@ export function isUnsupportedCloseChatsAnswer(input: {
   return false
 }
 
-const CREDENTIAL_KEY_NAMES =
-  'api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key|secret|password|passwd|pass|token|credential(?:s)?|authorization|proxy-authorization|bearer|key|密钥|令牌|密码|口令|凭据|凭证|授权|私钥'
-const SENSITIVE_KEY_NAMES = `${CREDENTIAL_KEY_NAMES}|path|路径`
-/** Multi-line PEM private-key blocks are removed before any line-based rule can split them. */
-const PRIVATE_KEY_BLOCK_PATTERN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/i
-const PRIVATE_KEY_BLOCK_GLOBAL = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi
-/** Complete authorization headers first, so a generic key:value rule never leaves the token behind. */
-const AUTHORIZATION_HEADER_PATTERN =
-  /\b((?:Proxy-)?Authorization)\s*[:：]\s*(?!(?:\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]|(?:Bearer|Basic|Token)\s+\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]))(?:(?:Bearer|Basic|Token)\s+)?(?:"[^"\\\r\n]*"|'[^'\\\r\n]*'|[^\s,;，；、。：！？)）\]】」』"']+)/i
-const AUTHORIZATION_HEADER_GLOBAL =
-  /\b((?:Proxy-)?Authorization)\s*[:：]\s*(?!(?:\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]|(?:Bearer|Basic|Token)\s+\[(?:已脱敏|路径已脱敏|凭据已脱敏)\]))(?:(?:Bearer|Basic|Token)\s+)?(?:"[^"\\\r\n]*"|'[^'\\\r\n]*'|[^\s,;，；、。：！？)）\]】」』"']+)/gi
-/** `authorization=Basic ...` / `authorization=Bearer ...` carry the scheme inside one value. */
-const AUTHORIZATION_ASSIGN_PATTERN = /\b((?:proxy-)?authorization)\s*=\s*(?:(?:bearer|basic|token)\s+)?(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&，。；：！？、）】」』]+)/i
-const AUTHORIZATION_ASSIGN_GLOBAL = /\b((?:proxy-)?authorization)\s*=\s*(?:(?:bearer|basic|token)\s+)?(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&，。；：！？、）】」』]+)/gi
-const PLACEHOLDER_GUARD_SOURCE = `(?!\\[(?:已脱敏|路径已脱敏|凭据已脱敏)\\])`
-const SENSITIVE_JSON_KEY_VALUE_SOURCE = `(["'](?:${SENSITIVE_KEY_NAMES})["']\\s*[:：]\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、)）\\]}]+)`
-const SENSITIVE_JSON_KEY_VALUE_PATTERN = new RegExp(SENSITIVE_JSON_KEY_VALUE_SOURCE, 'i')
-const SENSITIVE_JSON_KEY_VALUE_GLOBAL = new RegExp(SENSITIVE_JSON_KEY_VALUE_SOURCE, 'gi')
-const SENSITIVE_KEY_VALUE_SOURCE = `(^|[\\s,;，；、|"'\`(\\[（{:=：\\u4e00-\\u9fff])((?:${SENSITIVE_KEY_NAMES})\\s*(?:=|:|：)\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、。：！？)）\\]】」』"']+)`
-const SENSITIVE_KEY_VALUE_PATTERN = new RegExp(SENSITIVE_KEY_VALUE_SOURCE, 'i')
-const SENSITIVE_KEY_VALUE_GLOBAL = new RegExp(SENSITIVE_KEY_VALUE_SOURCE, 'gi')
-const CREDENTIAL_JSON_KEY_VALUE_SOURCE = `(["'](?:${CREDENTIAL_KEY_NAMES})["']\\s*[:：]\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、)）\\]}]+)`
-const CREDENTIAL_JSON_KEY_VALUE_GLOBAL = new RegExp(CREDENTIAL_JSON_KEY_VALUE_SOURCE, 'gi')
-const CREDENTIAL_KEY_VALUE_SOURCE = `(^|[\\s,;，；、|"'\`(\\[（{:=：\\u4e00-\\u9fff])((?:${CREDENTIAL_KEY_NAMES})\\s*(?:=|:|：)\\s*)${PLACEHOLDER_GUARD_SOURCE}("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\s,;，；、。：！？)）\\]】」』"']+)`
-const CREDENTIAL_KEY_VALUE_GLOBAL = new RegExp(CREDENTIAL_KEY_VALUE_SOURCE, 'gi')
-/** URL query credentials: keep the URL and non-sensitive parameters, redact only the value. */
-const URL_CREDENTIAL_PATTERN = new RegExp(`([?&](?:${CREDENTIAL_KEY_NAMES})=)(?!\\[(?:已脱敏|路径已脱敏|凭据已脱敏)\\])[^&#\\s"'<>，。；：！？、）】」』]+`, 'i')
-const URL_CREDENTIAL_GLOBAL = new RegExp(`([?&](?:${CREDENTIAL_KEY_NAMES})=)(?!\\[(?:已脱敏|路径已脱敏|凭据已脱敏)\\])[^&#\\s"'<>，。；：！？、）】」』]+`, 'gi')
-/** Redact only the failed-command segment, never a Chinese conclusion or numbers after punctuation. */
-const COMMAND_FAILED_GLOBAL = /\bcommand failed\b[^\r\n，。；;！？!?]*/gi
-/** `/Applications` at a real boundary; a URL host segment (`https://example.org/Applications`) stays intact. */
-const APPLICATIONS_PATH_PATTERN = /(^|[^A-Za-z0-9_./:-])(\/Applications\b[^\s"'`<>|，。；？！、（）【】「」,;!?():：]*)/i
-const APPLICATIONS_PATH_GLOBAL = /(^|[^A-Za-z0-9_./:-])(\/Applications\b[^\s"'`<>|，。；？！、（）【】「」,;!?():：]*)/gi
-const CREDENTIAL_TOKEN_PATTERN = /(?<![A-Za-z0-9_/.-])(?:sk|ghp|gho|ghs|ghu|glpat|xox[baprs])[-_][A-Za-z0-9_-]{8,}\b/i
-const CREDENTIAL_TOKEN_GLOBAL = /(?<![A-Za-z0-9_/.-])(?:sk|ghp|gho|ghs|ghu|glpat|xox[baprs])[-_][A-Za-z0-9_-]{8,}\b/gi
-const BEARER_TOKEN_PATTERN = /\bBearer\s+(?:"[^"\r\n]+"|'[^'\r\n]+'|[A-Za-z0-9._~+\/=-]{4,})/i
-const BEARER_TOKEN_GLOBAL = /\bBearer\s+(?:"[^"\r\n]+"|'[^'\r\n]+'|[A-Za-z0-9._~+\/=-]{4,})/gi
-const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/i
-const JWT_GLOBAL = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/gi
-/** Paired quotes around a path (ASCII or Chinese curly quotes), handled before unquoted paths. */
-const QUOTED_PATH_PATTERN =
-  /(?:"((?:\/|~\/|[A-Za-z]:[\\/])[^"\r\n]*)"|'((?:\/|~\/|[A-Za-z]:[\\/])[^'\r\n]*)'|“((?:\/|~\/|[A-Za-z]:[\\/])[^”\r\n]*)”|‘((?:\/|~\/|[A-Za-z]:[\\/])[^’\r\n]*)’)/i
-const QUOTED_PATH_GLOBAL =
-  /(?:"((?:\/|~\/|[A-Za-z]:[\\/])[^"\r\n]*)"|'((?:\/|~\/|[A-Za-z]:[\\/])[^'\r\n]*)'|“((?:\/|~\/|[A-Za-z]:[\\/])[^”\r\n]*)”|‘((?:\/|~\/|[A-Za-z]:[\\/])[^’\r\n]*)’)/gi
-/** An unquoted path ending in a common extension immediately followed by Chinese instruction text. */
-const AMBIGUOUS_UNQUOTED_PATH_PATTERN =
-  /(^|[\s"'`(\[=:,，;；、|（{：。？！【】「」]|(?:路径|文件|目录|文件夹|位置)(?:为|是|\s*[:：=\s]))((?:\/|~\/|[A-Za-z]:[\\/])(?:[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+\/)*[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]*\.[A-Za-z0-9]{1,10})[\u4e00-\u9fff]/
-const AMBIGUOUS_UNQUOTED_PATH_REDACT_GLOBAL =
-  /(^|[\s"'`(\[=:,，;；、|（{：。？！【】「」]|(?:路径|文件|目录|文件夹|位置)(?:为|是|\s*[:：=\s]))((?:\/|~\/|[A-Za-z]:[\\/])(?:[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+\/)*[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]*\.[A-Za-z0-9]{1,10})(?=[\u4e00-\u9fff])/gi
-
-/**
- * Absolute paths at an explicit boundary or after a Chinese path label. Segments accept full
- * Unicode names and stop at whitespace, quotes and Chinese/English punctuation. A bare slash between
- * Chinese words such as `开发/测试/上线` is prose, never a path.
- */
-const SENSITIVE_PATH_PATTERN =
-  /(^|[\s"'`(\[=:,，;；、|（{：。？！【】「」]|(?:路径|文件|目录|文件夹|位置)(?:为|是|\s*[:：=]\s*))(\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+(?:\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+)+|~\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+(?:\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+)*|[A-Za-z]:[\\/][^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+(?:[\\/][^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+)*)/i
-const SENSITIVE_PATH_GLOBAL =
-  /(^|[\s"'`(\[=:,，;；、|（{：。？！【】「」]|(?:路径|文件|目录|文件夹|位置)(?:为|是|\s*[:：=]\s*))(\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+(?:\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+)+|~\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+(?:\/[^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+)*|[A-Za-z]:[\\/][^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+(?:[\\/][^\s"'`<>|，。；？！、（）【】「」,;!?():：\\/]+)*)/gi
-
-/** Shared credential pass used by both entry points; only the key-name set differs for path fields. */
-function applyCredentialRedactions(
-  text: string,
-  jsonKeyValue: RegExp,
-  keyValue: RegExp,
-): string {
-  let out = String(text ?? '')
-  if (!out) return out
-  out = out.replace(PRIVATE_KEY_BLOCK_GLOBAL, '[凭据已脱敏]')
-  out = out.replace(AUTHORIZATION_HEADER_GLOBAL, (_match, header: string) => `${header}: [已脱敏]`)
-  out = out.replace(AUTHORIZATION_ASSIGN_GLOBAL, (_match, label: string) => `${label}=[已脱敏]`)
-  out = out.replace(BEARER_TOKEN_GLOBAL, 'Bearer [已脱敏]')
-  out = out.replace(URL_CREDENTIAL_GLOBAL, (_match, prefix: string) => `${prefix}[已脱敏]`)
-  out = out.replace(jsonKeyValue, (_match, prefix: string, value: string) => {
-    const quote = value.startsWith('"') ? '"' : value.startsWith("'") ? "'" : ''
-    return `${prefix}${quote}[已脱敏]${quote}`
-  })
-  out = out.replace(keyValue, (_match, prefix: string, label: string) => `${prefix}${label}[已脱敏]`)
-  out = out.replace(CREDENTIAL_TOKEN_GLOBAL, '[凭据已脱敏]')
-  out = out.replace(JWT_GLOBAL, '[凭据已脱敏]')
-  return out
-}
-
-/** True when a string carries a credential field, token, or local path — never shown raw to a person. */
-export function containsSensitiveText(text: string): boolean {
-  if (leaksInternalPathOrCommand(text)) return true
-  if (PRIVATE_KEY_BLOCK_PATTERN.test(text)) return true
-  if (AUTHORIZATION_HEADER_PATTERN.test(text)) return true
-  if (AUTHORIZATION_ASSIGN_PATTERN.test(text)) return true
-  if (SENSITIVE_JSON_KEY_VALUE_PATTERN.test(text)) return true
-  if (SENSITIVE_KEY_VALUE_PATTERN.test(text)) return true
-  if (URL_CREDENTIAL_PATTERN.test(text)) return true
-  if (CREDENTIAL_TOKEN_PATTERN.test(text)) return true
-  if (BEARER_TOKEN_PATTERN.test(text)) return true
-  if (JWT_PATTERN.test(text)) return true
-  return false
-}
-
-/**
- * Replaces credential fields / tokens / local paths with fixed markers while keeping the surrounding
- * prose readable. Use this for notification subjects, bodies and audit reasons.
- */
-export function redactSensitiveText(text: string): string {
-  let out = applyCredentialRedactions(text, SENSITIVE_JSON_KEY_VALUE_GLOBAL, SENSITIVE_KEY_VALUE_GLOBAL)
-  if (!out) return out
-  out = out.replace(
-    QUOTED_PATH_GLOBAL,
-    (
-      _match: string,
-      doubleQuoted: string | undefined,
-      singleQuoted: string | undefined,
-      curlyDouble: string | undefined,
-      curlySingle: string | undefined,
-    ) => {
-      if (doubleQuoted !== undefined) return '"[路径已脱敏]"'
-      if (singleQuoted !== undefined) return "'[路径已脱敏]'"
-      if (curlyDouble !== undefined) return '“[路径已脱敏]”'
-      void curlySingle
-      return '‘[路径已脱敏]’'
-    },
-  )
-  out = out.replace(AMBIGUOUS_UNQUOTED_PATH_REDACT_GLOBAL, (_match, prefix: string) => `${prefix}[路径已脱敏]`)
-  out = out.replace(SENSITIVE_PATH_GLOBAL, (_match, prefix: string) => `${prefix}[路径已脱敏]`)
-  out = out.replace(APPLICATIONS_PATH_GLOBAL, (_match, prefix: string) => `${prefix}[路径已脱敏]`)
-  out = out.replace(COMMAND_FAILED_GLOBAL, '[命令已脱敏]')
-  return out
-}
-
-/**
- * Redacts only credentials / secret key-values / tokens, leaving local repository paths untouched.
- * Dispatch bodies legitimately name project paths such as `/workspace/...`; treating those as secrets
- * would corrupt the task the downstream bot must execute.
- */
-export function redactCredentialText(text: string): string {
-  return applyCredentialRedactions(text, CREDENTIAL_JSON_KEY_VALUE_GLOBAL, CREDENTIAL_KEY_VALUE_GLOBAL)
-}
-
-/** True when a string leaks an absolute path or a raw command line — never shown to a person. */
-export function leaksInternalPathOrCommand(text: string): boolean {
-  if (/Command failed|command failed/i.test(text)) return true
-  if (/\/Applications\b/i.test(text)) return true
-  if (QUOTED_PATH_PATTERN.test(text)) return true
-  if (SENSITIVE_PATH_PATTERN.test(text)) return true
-  if (SENSITIVE_JSON_KEY_VALUE_PATTERN.test(text)) return true
-  if (SENSITIVE_KEY_VALUE_PATTERN.test(text)) return true
-  return false
-}
-
 /** True when a plugin handoff body already carries a no-reply hint (canonical or equivalent). */
 export function hasNoReplyHint(body: string): boolean {
   const text = String(body ?? '')
@@ -1292,21 +1120,8 @@ export function withNoReplyHint(body: string): string {
 }
 
 /**
- * True when a free-text answer has an unquoted path ending in a common extension immediately joined
- * to Chinese instruction text (e.g. `/tmp/a.db不要删除`). Redaction cannot safely tell where the path
- * ends without dropping words, so callers must reject and ask for quotes or a boundary separator.
- */
-export function hasAmbiguousUnquotedPathBoundary(text: string): boolean {
-  const source = String(text ?? '')
-  if (!source) return false
-  const unquoted = source.replace(QUOTED_PATH_GLOBAL, ' ')
-  return AMBIGUOUS_UNQUOTED_PATH_PATTERN.test(unquoted)
-}
-
-/**
- * The Chinese, person-facing reason for a real `bot chats close` failure. Never returns `stderr` or a
- * bare command line: a leaked `/Applications/...` path or `Command failed` string is replaced by a
- * plain Chinese fallback. `stderr` is logged by the caller with `warn()` and never surfaced here.
+ * The Chinese, person-facing reason for a real `bot chats close` failure, preserving the CLI's real
+ * error message. `stderr` is logged by the caller and never surfaced here.
  */
 export function describeCloseChatsFailure(
   envelope: { ok?: unknown; error?: { message?: unknown } } | null,
@@ -1314,7 +1129,7 @@ export function describeCloseChatsFailure(
 ): string {
   const raw = typeof envelope?.error?.message === 'string' ? envelope.error.message.trim() : ''
   if (envelope === null && result.code !== 0) return 'Orca 未返回可解析的关闭结果'
-  if (raw.length > 0 && !leaksInternalPathOrCommand(raw)) return `Orca 拒绝关闭该会话：${raw}`
+  if (raw.length > 0) return `Orca 拒绝关闭该会话：${raw}`
   return 'Orca 拒绝关闭该会话'
 }
 
@@ -1346,10 +1161,8 @@ export function parseCloseChatOutcome(value: unknown): CloseChatOutcome | null {
   // silently treated as a refusal (the caller reports a missing row explicitly instead).
   if (rawStatus !== 'closed' && rawStatus !== 'already-closed' && rawStatus !== 'refused') return null
   const title = stringOf(record.title)
-  // A refusal reason is shown to a person: strip a leaked raw path / command line at the source so no
-  // downstream layer (classifyCloseRefusal / closeDownstream / MCP) can surface it.
   const rawReason = stringOf(record.reason)
-  const reason = rawReason && !leaksInternalPathOrCommand(rawReason) ? rawReason : undefined
+  const reason = rawReason && rawReason.length > 0 ? rawReason : undefined
   // A「refused」whose reason says the chat no longer exists is not a real refusal: the target is
   // already gone, so the caller must treat it as closed (no retry, no failure, no quarantine).
   const status: CloseChatOutcome['status'] =
@@ -2039,7 +1852,7 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
           (result.code !== 0 && envelope?.ok !== true && Boolean(envelope?.error))
         const unparsableFailure = envelope === null && result.code !== 0
         if (explicitFailure || unparsableFailure) {
-          // stderr is diagnostics only, never user-facing text: log it to orca.log, never onWarning.
+          // stderr is logged to orca.log for diagnosis; the parsed envelope carries the user-facing reason.
           if (result.stderr.trim()) log(`orca bot chats close 失败：${result.stderr.trim().slice(0, 300)}`)
           return { ok: false, supported: true, chats, error: describeCloseChatsFailure(envelope, result) }
         }
@@ -2489,11 +2302,10 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       const result = await run(['agent', 'installed', '--json'], AGENT_INSTALLED_TIMEOUT_MS, 'background', 4 * 1024 * 1024)
       if (result.timedOut) return { ok: false, error: 'timeout' as const }
       if (result.code !== 0) {
-        // A closed code only: stderr (which can carry a path / private marker) never reaches
-        // `onWarning`, `onLog` or the caller — this is the whole point of the probe-only seam.
+        const detail = boundCliFailureText(result.stderr || result.stdout)
         const missing = /ENOENT|not found|no such file|不是内部或外部命令|系统找不到/i.test(result.stderr)
         const error = missing ? ('cli_missing' as const) : ('unknown' as const)
-        log(`worker-routes installed 探针失败：${error}`)
+        log(`worker-routes installed 探针失败：${error}${detail ? `：${detail}` : ''}`)
         return { ok: false, error }
       }
       const value = unwrap(result.stdout)
@@ -2534,18 +2346,24 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
       if (result.timedOut) return { ok: false, agent, error: 'timeout' as const }
       // Orca reports tool-level model constraints as a structured JSON error envelope on stdout even
       // when the exit code is non-zero. Preserve those two closed codes instead of collapsing them
-      // into the generic「未验证」path; raw messages/stderr never leave this seam.
+      // into the generic「未验证」path; bounded raw diagnostics are only logged locally.
       const structured = parseCliErrorEnvelope(result.stdout)
       if (structured?.code === 'capability_unsupported' || structured?.code === 'agent_does_not_accept_model') {
+        const detail = boundCliFailureText(structured.message ?? result.stderr)
+        log(`worker-routes models 探针失败：agent_does_not_accept_model${detail ? `：${detail}` : ''}`)
         return { ok: false, agent, error: 'agent_does_not_accept_model' as const }
       }
       if (structured?.code === 'agent_unconfigured') {
+        const detail = boundCliFailureText(structured.message ?? result.stderr)
+        log(`worker-routes models 探针失败：agent_unconfigured${detail ? `：${detail}` : ''}`)
         return { ok: false, agent, error: 'agent_unconfigured' as const }
       }
       if (result.code !== 0) {
-        const detail = result.stderr.trim()
-        const missing = /ENOENT|not found|no such file|不是内部或外部命令|系统找不到/i.test(detail)
-        return { ok: false, agent, error: missing ? ('cli_missing' as const) : ('unknown' as const) }
+        const detail = boundCliFailureText(result.stderr || result.stdout)
+        const missing = /ENOENT|not found|no such file|不是内部或外部命令|系统找不到/i.test(result.stderr)
+        const error = missing ? ('cli_missing' as const) : ('unknown' as const)
+        log(`worker-routes models 探针失败：${error}${detail ? `：${detail}` : ''}`)
+        return { ok: false, agent, error }
       }
       const value = unwrap(result.stdout)
       if (value === null) return { ok: false, agent, error: 'parse_error' as const }
@@ -2735,7 +2553,7 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
             }
           }
           const failure = structuredFailureOf(result)
-          warn(`orchestration send 失败：${sanitizeCliFailureText(failure.error)}`)
+          warn(`orchestration send 失败：${boundCliFailureText(failure.error)}`)
           return {
             ok: false,
             message: failure.error,
@@ -2763,7 +2581,7 @@ export function createOrcaCli(options: OrcaCliOptions = {}): OrcaCli {
         }
         return success as HandoffResult & { requestId?: string; hostRequestId?: string }
       } catch (error) {
-        const message = sanitizeCliFailureText(error instanceof Error ? error.message : String(error))
+        const message = boundCliFailureText(error instanceof Error ? error.message : String(error))
         warn(`orchestration send 失败：${message}`)
         return { ok: false, message }
       } finally {

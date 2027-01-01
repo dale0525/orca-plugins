@@ -49,13 +49,13 @@ import { icon } from '../ui/icons.ts'
 import { patchKeyedList } from '../ui/keyed.ts'
 import {
   CLEANUP_GENERIC_ERROR,
+  cleanupMessageText,
   DONE_PAGE_SIZE,
   finishButtonState,
   loadMoreLabel,
   paginateDoneCards,
+  normalizeCleanupReasonText,
   renderBoardNote,
-  safeCleanupMessage,
-  sanitizeCleanupReasonText,
   shouldLoadMoreOnScroll,
   showsCleanupStrip,
   watchdogPillModel,
@@ -1118,10 +1118,9 @@ function cleanupStrip(card: BoardCard): string {
     case 'reclaimed':
       return `<div class="tf-card__cleanup tf-card__cleanup--done"><span class="tf-card__cleanup-text"><span class="tf-success">${icon('check-circle', 13)}</span> 已收尾</span></div>`
     case 'blocked': {
-      // Legacy snapshots may still carry a raw cleanupMessage (paths / raw English errors / chatId):
-      // always pass it through the sanitizer and fall back to generic Chinese「清理异常」.
-      const safeReason = safeCleanupMessage(card.cleanupMessage)
-      const reason = safeReason === CLEANUP_GENERIC_ERROR ? CLEANUP_GENERIC_ERROR : `清理异常：${safeReason}`
+      // 旧快照可能带原始 cleanupMessage：非空原因规整后展示，空原因回落到「清理异常」。
+      const reasonText = cleanupMessageText(card.cleanupMessage)
+      const reason = reasonText === CLEANUP_GENERIC_ERROR ? CLEANUP_GENERIC_ERROR : `清理异常：${reasonText}`
       const retryButton = `<button class="tf-card__cleanup-link" type="button" data-action="retry-close" data-card-id="${escapeHtml(card.cardId)}"${retryBusy ? ' disabled' : ''} title="重试收尾">${retryBusy ? '重试中…' : '重试'}</button>`
       return `<div class="tf-card__cleanup tf-card__cleanup--error" data-cleanup-kind="blocked">
         <span class="tf-card__cleanup-text" title="${escapeHtml(reason)}">${escapeHtml(reason)}</span>
@@ -2557,7 +2556,7 @@ async function moveToDone(cardId: string, options: MoveToDoneOptions = {}): Prom
       const inspection = answer.inspection
       const rawReasons = inspection && Array.isArray(inspection.reasons) ? inspection.reasons : []
       const reasons = rawReasons
-        .map((reason) => sanitizeCleanupReasonText(String(reason ?? '')))
+        .map((reason) => normalizeCleanupReasonText(String(reason ?? '')))
         .filter((reason) => reason.length > 0)
       if (!options.suppressBlockedToast) {
         showToast(reasons.length > 0 ? reasons.join('；') : '当前无法收尾，请稍后重试', 4000)

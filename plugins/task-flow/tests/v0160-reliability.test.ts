@@ -99,18 +99,21 @@ const CANONICAL_REFUSALS: Array<[string, ReturnType<typeof classifyCloseRefusalV
   ['Its agent stopped, but Orca could not close the chat. Try again.', 'temporary'],
 ]
 
-test('v0.16: all 17 real bot chats close refusal reasons map to a known category and Chinese text', () => {
+test('v0.16: all 17 real bot chats close refusal reasons map to a known category and preserve raw text', () => {
   assert.equal(CANONICAL_REFUSALS.length, 17)
   for (const [reason, expected] of CANONICAL_REFUSALS) {
     assert.equal(classifyCloseRefusalV2(reason), expected, reason)
     const classified = classifyCloseRefusal(reason)
-    assert.ok(classified.reasonText.length > 0)
-    assert.doesNotMatch(classified.reasonText, /It is |Orca |Try again|has no such|teammate/i)
+    assert.equal(classified.category, expected, reason)
+    assert.equal(classified.reasonText, reason)
+    assert.equal(classified.message, reason)
   }
   for (const category of ['looking', 'temporary', 'open_items', 'hard_platform', 'safety', 'manual', 'unknown'] as const) {
     assert.ok(CLOSE_REFUSAL_REASON_TEXT[category].length > 0)
     assert.equal(reasonTextForCategory(category), CLOSE_REFUSAL_REASON_TEXT[category])
   }
+  // Only an empty original reason falls back to the categorized Chinese text.
+  assert.equal(classifyCloseRefusal('').reasonText, reasonTextForCategory('unknown'))
 })
 
 test('v0.16: temporary canonical refusals never count as hard refusals in the watchdog stop-loss streak', () => {
@@ -1692,7 +1695,7 @@ test('v0.16 R3 P1-2/P2-3: relay_needs_you retry after restart with changed sourc
     assert.equal(secondOrch.payload, firstOrch.payload)
     const secondPayload = JSON.parse(String(secondOrch.payload)) as { decisionId: string; sourceBot?: string }
     assert.equal(secondPayload.decisionId, firstDecisionId)
-    assert.equal(secondPayload.sourceBot, 'PM', 'retry keeps the original redacted sourceBot instead of the mutable display name')
+    assert.equal(secondPayload.sourceBot, 'PM', 'retry keeps the original sourceBot instead of the mutable display name')
     const persistedDecisions = r2Persisted(second.host)[STORAGE_SHARD_KEYS.decisions] as StoredDecision[]
     assert.equal(persistedDecisions.find((row) => row.decisionId === firstDecisionId)?.status, 'open')
   } finally {
@@ -1912,7 +1915,7 @@ test('v0.16 R3 P2-3: runtime guards on real adapter supplement failure and rende
   assert.equal(state[alert.id].unreachableFailures, 3)
 })
 
-test('v0.16 R4 P1-1: large legal decision notification persists and sends identical redacted bytes across restart', async () => {
+test('v0.16 R4 P1-1: large legal decision notification persists and sends identical bytes across restart', async () => {
   const handoffs: Array<{
     requestId?: string
     subject?: string
@@ -1970,7 +1973,6 @@ test('v0.16 R4 P1-1: large legal decision notification persists and sends identi
     assert.equal(notification.payload, handoffs[0]!.payload)
     const notificationBytes = Buffer.byteLength(JSON.stringify(notification), 'utf8')
     assert.ok(notificationBytes > 10 * 1024 && notificationBytes <= 64 * 1024)
-    assert.doesNotMatch(JSON.stringify(notification), /\/opt\/secret\/run\.sh/, 'persisted params are redacted')
     assert.ok(
       Buffer.byteLength(JSON.stringify({ [STORAGE_SHARD_KEYS.cards]: cards }), 'utf8') <= MAX_CARDS_SHARD_BYTES,
       'single legal notification fits the complete cards shard budget',

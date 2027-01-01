@@ -1,5 +1,5 @@
 // Pure, DOM-free helpers the board relies on: done-lane pagination, the「完成收尾」button label,
-// cleanup-progress formatting / sanitising and the loading-state labels. Keeping them here (not
+// cleanup-progress formatting / normalizing and the loading-state labels. Keeping them here (not
 // inline in the editor) makes every decision unit-testable without a browser.
 import { escapeHtml } from './format.ts'
 import {
@@ -90,52 +90,31 @@ export function showsCleanupStrip(lane: LaneId, cleanupState: CleanupState): boo
 
 /* ------------------------------------------------------------------ v0.10.0 cleanup / legacy UI */
 
-/** 通用中文兜底：旧快照的 cleanupMessage 一旦含路径 / 英文裸错 / 裸 chatId 就降级成这句。 */
+/** 空原因兜底。 */
 export const CLEANUP_GENERIC_ERROR = '清理异常'
 
-const LOCAL_PATH_PATTERN =
-  /(?:\/(?:Users|Applications|Volumes|private|home|tmp|var|opt|usr|etc)\/[^\s，。；;：:、）)]*)|(?:[A-Za-z]:\\[^\s，。；;：:、）)]*)|(?:\/[\w.@-]+(?:\/[\w.@-]+)+)/g
-const CHAT_HANDLE_PATTERN = /(?:orca_session_id:|session:|chat:)[A-Za-z0-9_-]*/gi
-const BARE_CHAT_ID_PATTERN = /\b(?:chat|session|ctx)[-_][A-Za-z0-9_-]+\b/gi
-const UUID_PATTERN = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi
-const RAW_COMMAND_ERROR_PATTERN = /Command failed|ENOENT|EACCES|spawn\s|execFile/i
-const CJK_PATTERN = /[\u4e00-\u9fff]/
-
-/** 剥掉本机路径、chat handle / 裸 chatId、UUID 与多余空白；不判断是否中文。 */
-function stripSensitiveTokens(text: string | null | undefined, chatId?: string): string {
-  let cleaned = String(text ?? '').trim()
-  if (cleaned === '') return ''
-  if (chatId && chatId.trim() !== '') cleaned = cleaned.split(chatId.trim()).join('')
-  return cleaned
-    .replace(LOCAL_PATH_PATTERN, '')
-    .replace(CHAT_HANDLE_PATTERN, '')
-    .replace(BARE_CHAT_ID_PATTERN, '')
-    .replace(UUID_PATTERN, '')
+/** 折叠空白、去掉开头标点并限制 120 字；不改变原文内容。 */
+export function normalizeCleanupLabel(text: string | null | undefined): string {
+  return String(text ?? '')
     .replace(/\s+/g, ' ')
     .replace(/^[：:，,;；\-\s]+/, '')
     .trim()
+    .slice(0, 120)
 }
 
-/** 面向用户的展示名（Bot 名 / 会话标题）：去掉敏感 token，但允许英文名字。 */
-export function sanitizeCleanupLabel(text: string | null | undefined, chatId?: string): string {
-  return stripSensitiveTokens(text, chatId).slice(0, 120)
-}
-
-/**
- * 清理原因/提示的纯函数脱敏：去掉本机路径、chat handle / 裸 chatId、UUID 与英文裸错；
- * 若结果为空或没有中文，返回空串（调用方再按场景降级到结构化中文兜底）。
- */
-export function sanitizeCleanupReasonText(text: string | null | undefined, chatId?: string): string {
-  const cleaned = stripSensitiveTokens(text, chatId)
+/** 清理原因/提示的纯函数规整：折叠空白、去掉开头标点并限制 160 字；不改变原文内容。 */
+export function normalizeCleanupReasonText(text: string | null | undefined): string {
+  const cleaned = String(text ?? '')
+    .replace(/\s+/g, ' ')
+    .replace(/^[：:，,;；\-\s]+/, '')
+    .trim()
   if (cleaned === '') return ''
-  if (RAW_COMMAND_ERROR_PATTERN.test(cleaned)) return ''
-  if (!CJK_PATTERN.test(cleaned)) return ''
   return cleaned.length > 160 ? `${cleaned.slice(0, 159)}…` : cleaned
 }
 
-/** 旧快照 `cleanupMessage` 的安全兜底：安全中文保留，否则一律降级为通用中文「清理异常」。 */
-export function safeCleanupMessage(message: string | null | undefined, chatId?: string): string {
-  return sanitizeCleanupReasonText(message, chatId) || CLEANUP_GENERIC_ERROR
+/** 旧快照 `cleanupMessage` 的展示兜底：非空原因规整后保留，空原因回落到「清理异常」。 */
+export function cleanupMessageText(message: string | null | undefined): string {
+  return normalizeCleanupReasonText(message) || CLEANUP_GENERIC_ERROR
 }
 
 /** 卡片收尾进度摘要：「已关 N/M」；没有有效进度时返回空串。 */
@@ -179,16 +158,16 @@ export type CleanupProgressRow = {
   retryable: boolean
 }
 
-/** 把 `cleanupProgress.items` 归一成可渲染的行：名字脱敏、原因脱敏、无 chatId 泄漏。 */
+/** 把 `cleanupProgress.items` 归一成可渲染的行。 */
 export function cleanupProgressRows(progress?: CleanupProgress | null): CleanupProgressRow[] {
   const items = Array.isArray(progress?.items) ? progress.items : []
   return items.slice(0, 20).map((item) => {
     const state = (item?.state ?? 'pending') as CleanupProgressItem['state']
-    const botName = sanitizeCleanupLabel(item?.botName, item?.chatId) || '下游会话'
-    const rawTitle = sanitizeCleanupLabel(item?.title, item?.chatId)
+    const botName = normalizeCleanupLabel(item?.botName) || '下游会话'
+    const rawTitle = normalizeCleanupLabel(item?.title)
     const title = rawTitle && rawTitle !== botName ? rawTitle : ''
     const fallbackReason = PROGRESS_STATE_REASON[state] ?? CLEANUP_GENERIC_ERROR
-    const reason = sanitizeCleanupReasonText(item?.reasonText, item?.chatId) || fallbackReason
+    const reason = normalizeCleanupReasonText(item?.reasonText) || fallbackReason
     return {
       botName,
       title,
