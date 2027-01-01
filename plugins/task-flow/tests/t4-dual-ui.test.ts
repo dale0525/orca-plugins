@@ -273,7 +273,7 @@ test('T4 mobile worker approval fetch has a monotonic seq race guard and refresh
   const slice = sliceBetween(
     app,
     'async function loadWorkerApproval(worker) {',
-    'async function loadMessages({ autoScroll = false } = {}) {',
+    'async function loadDecision({ silent = false, preserveOnError = false } = {}) {',
   )
   const calls: { url: string; d: ReturnType<typeof deferred<any>> }[] = []
   let nextTranscript: any = {
