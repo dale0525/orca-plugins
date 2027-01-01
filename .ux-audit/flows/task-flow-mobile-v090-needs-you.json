@@ -300,7 +300,7 @@
     {
       "name": "等待部分提交进入等待态",
       "action": "wait",
-      "ms": 800,
+      "ms": 150,
       "screenshot": "none"
     },
     {

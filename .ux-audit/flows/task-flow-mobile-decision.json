@@ -172,7 +172,7 @@
     {
       "name": "等待进入等待同步态",
       "action": "wait",
-      "ms": 700,
+      "ms": 150,
       "screenshot": "none"
     },
     {
@@ -315,7 +315,7 @@
     {
       "name": "等待 stored-only 进入等待态",
       "action": "wait",
-      "ms": 700,
+      "ms": 150,
       "screenshot": "none"
     },
     {
@@ -557,7 +557,7 @@
     {
       "name": "等待部分提交进入等待态",
       "action": "wait",
-      "ms": 700,
+      "ms": 150,
       "screenshot": "none"
     },
     {

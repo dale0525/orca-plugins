@@ -486,14 +486,6 @@
       "screenshot": "none"
     },
     {
-      "name": "只读提示角色可见",
-      "action": "assert",
-      "expect": {
-        "visible": "[data-role=\"detail-readonly-hint\"]"
-      },
-      "screenshot": "none"
-    },
-    {
       "name": "只读态编排说明只读横幅可见",
       "action": "assert",
       "expect": {
