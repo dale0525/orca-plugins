@@ -3538,3 +3538,54 @@ test('#96 提交拍板后首拍轮询延迟 500ms（DECISION_WAIT_FIRST_POLL_MS�
   assert.equal(dec.waitingByKey['item:142'].sentAt, sentAt)
   assert.equal(dec.waitingByKey['item:142'].timedOut, false)
 })
+
+test('#96 brief 先 502 错误、随后 decision 返回 closed:true 时总结卡片自动刷新出唯一只读横幅且重试仍可用', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const card = {
+    ...briefCard,
+    cardId: 'card-error-closed',
+    lane: 'in_progress',
+    participants: [
+      { chatId: 'chat-downstream', botName: '下游 Bot', status: 'working', isDelivered: false },
+    ],
+  }
+  const detail = setup(runtime, { card, decision: decisionData([]) })
+  api.renderDetailMain({ preserveScroll: false })
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(decisionData([])),
+    runtime.jsonResponse({ error: 'agent_read_failed', message: '读取编排会话失败' }, 502),
+  )
+  await api.loadDetailData()
+  let zone = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+  assert.match(zone, /data-role="orchestrator-brief-error"/)
+  assert.match(zone, /读取最新说明失败：读取编排会话失败/)
+  assert.equal((zone.match(/data-role="orchestrator-brief-readonly"/g) || []).length, 0)
+
+  runtime.fetchHandlers.push(runtime.jsonResponse(decisionData([], true)))
+  await api.loadDecision()
+  assert.equal(detail.decision.data.closed, true)
+  zone = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+  assert.equal((zone.match(/data-role="orchestrator-brief-readonly"/g) || []).length, 1)
+  assert.match(zone, /该会话已关闭，仅支持查看历史/)
+  assert.match(zone, /data-role="orchestrator-brief-error"/)
+  assert.match(zone, /读取最新说明失败：读取编排会话失败/)
+  const retryButton = zone.match(/<button[^>]*data-action="retry-orchestrator-brief"[^>]*>/)
+  assert.ok(retryButton, 'retry button stays rendered after the closed-state refresh')
+  assert.doesNotMatch(retryButton[0], /\bdisabled\b/)
+
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(
+      briefPayload({ closed: true, latestBurst: [{ role: 'assistant', markdown: '关闭后重试恢复的总结', index: 1 }] }),
+    ),
+  )
+  const fetchesBeforeRetry = runtime.fetchCalls.length
+  clickAction(runtime, 'retry-orchestrator-brief')
+  await flush()
+  assert.ok(runtime.fetchCalls.length > fetchesBeforeRetry)
+  zone = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+  assert.match(zone, /关闭后重试恢复的总结/)
+  assert.match(zone, /data-role="orchestrator-brief-readonly"/)
+  assert.equal((zone.match(/data-role="orchestrator-brief-readonly"/g) || []).length, 1)
+  assert.doesNotMatch(zone, /data-role="orchestrator-brief-error"/)
+})
