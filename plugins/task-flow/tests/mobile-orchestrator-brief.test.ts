@@ -3257,3 +3257,180 @@ test('#96 1.2s 补拉回调重查草稿/焦点/阅读位置，避免滚底；安
     assert.equal(ctx.scroller.scrollTop, 1000)
   }
 })
+
+test('#96 R4 审批拒绝弹窗：同卡 liveCard.orchestratorChatId 变更时 fail-closed 不发 POST /deny', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const card = {
+    ...briefCard,
+    cardId: 'card-deny-live-chat',
+    lane: 'needs_confirm',
+    confirmSummary: '',
+    orchestratorChatId: 'chat-brief',
+    participants: [
+      {
+        chatId: 'chat-live',
+        botName: '下游 Bot',
+        status: 'working',
+        isDelivered: false,
+        directActiveWorkers: [
+          { dispatchId: 'ctx-deny-live', title: '审批任务', state: 'waiting', ownerBotName: '下游 Bot' },
+        ],
+      },
+    ],
+  }
+  let approvalGets = 0
+  pushFetchRoute(runtime, (url, init: any) => {
+    const method = String((init && init.method) || 'GET').toUpperCase()
+    if (url.includes('/api/worker/ctx-deny-live/approval') && method === 'GET') {
+      approvalGets += 1
+      return runtime.jsonResponse({ ok: true, dispatchId: 'ctx-deny-live', approvalId: `appr-${approvalGets}` })
+    }
+    if (url.includes('/needs-you-context')) return runtime.jsonResponse({ source: 'downstream', entries: [] })
+    if (method === 'POST' && url.includes('/deny')) return runtime.jsonResponse({ ok: true })
+    throw new Error(`unexpected fetch ${method} ${url}`)
+  })
+  const detail = setup(runtime, { card, decision: decisionData([decisionItem()]) })
+  api.renderDetailMain({ preserveScroll: false })
+  await flush()
+  await flush()
+  assert.equal(approvalGets, 1)
+  clickAction(runtime, 'deny-approval', {
+    approvalId: 'appr-1',
+    dispatchId: 'ctx-deny-live',
+    workerTitle: '审批任务',
+  })
+  assert.equal(api.state.modal && api.state.modal.variant, 'deny')
+  api.state.modal.reason = '仅拒绝本次'
+  card.orchestratorChatId = 'chat-renamed'
+  await api.runConfirm()
+  await flush()
+  await flush()
+  assert.equal(
+    runtime.fetchCalls.filter((call) => call.method === 'POST' && call.url.includes('/deny')).length,
+    0,
+  )
+  assert.equal(api.state.modal.error, '会话状态或审批项已变更，请关闭弹窗后重试')
+  assert.match(runtime.document.getElementById('toast-root').innerHTML, /会话状态或审批项已变更/)
+  assert.equal(approvalGets, 2)
+  const entry = detail.approvals.entries.get('ctx-deny-live')
+  assert.ok(entry)
+  assert.equal(entry.approvalId, 'appr-2')
+})
+
+test('#96 R4 chat 审批确认在 closed 时 fail-closed，且空 dispatchId 失配仍刷新 chat 消息', async () => {
+  const staleMessage = '会话状态或审批项已变更，请关闭弹窗后重试'
+  const setupChatDeny = async () => {
+    const runtime = appRuntime()
+    const { api } = runtime
+    api.state.snapshot = { cards: [briefCard], todos: [] }
+    api.state.view = 'board'
+    runtime.history.reset('/mobile/')
+    let messagesGets = 0
+    let denyPosts = 0
+    pushFetchRoute(
+      runtime,
+      (url, init: any) => {
+        const method = String((init && init.method) || 'GET').toUpperCase()
+        if (url.includes('/api/chat/chat-deny/messages') && method === 'GET') {
+          messagesGets += 1
+          return runtime.jsonResponse({
+            chatId: 'chat-deny',
+            closed: false,
+            entries: [{ kind: 'approval', approvalId: 'appr-1', pending: true, text: '请求权限' }],
+          })
+        }
+        if (method === 'POST' && url.includes('/deny')) {
+          denyPosts += 1
+          return runtime.jsonResponse({ ok: true })
+        }
+        throw new Error(`unexpected fetch ${method} ${url}`)
+      },
+      30,
+    )
+    api.showBotChat('card-brief', 'chat-deny', '编排主对话', 'bot-orc', { push: false })
+    await flush()
+    const openModal = () => {
+      clickAction(runtime, 'deny-approval', { approvalId: 'appr-1' })
+      assert.equal(api.state.modal && api.state.modal.variant, 'deny')
+      assert.equal(api.state.modal.origin.dispatchId, '')
+      api.state.modal.reason = '仅拒绝本次'
+    }
+    return { runtime, api, openModal, messagesGets: () => messagesGets, denyPosts: () => denyPosts }
+  }
+
+  for (const variant of ['chat-closed', 'messages-closed', 'empty-dispatch-mismatch'] as const) {
+    const s = await setupChatDeny()
+    s.openModal()
+    if (variant === 'chat-closed') s.api.state.chat.closed = true
+    else if (variant === 'messages-closed') s.api.state.chat.messages.data.closed = true
+    else s.api.state.chat.messages.data.entries[0].approvalId = 'appr-2'
+    await s.api.runConfirm()
+    await flush()
+    await flush()
+    assert.equal(s.denyPosts(), 0, variant)
+    assert.equal(s.api.state.modal.error, staleMessage, variant)
+    assert.match(s.runtime.document.getElementById('toast-root').innerHTML, /会话状态或审批项已变更/)
+    assert.equal(s.messagesGets(), 2, `${variant} refreshes chat messages`)
+  }
+})
+
+test('#96 R4 1.2s 补拉 GET /messages 异步响应落地前新输入草稿并上滑不强制滚底', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  api.state.snapshot = { cards: [briefCard], todos: [] }
+  api.state.view = 'board'
+  runtime.history.reset('/mobile/')
+  const deferredMessages = runtime.deferred()
+  let messagesGets = 0
+  pushFetchRoute(
+    runtime,
+    (url, init: any) => {
+      const method = String((init && init.method) || 'GET').toUpperCase()
+      if (url.includes('/api/chat/chat-async/send') && method === 'POST') {
+        return runtime.jsonResponse({ ok: true, requestId: 'req-async', delivery: 'sent' })
+      }
+      if (url.includes('/api/chat/chat-async/messages') && method === 'GET') {
+        messagesGets += 1
+        if (messagesGets === 3) return deferredMessages.promise
+        return runtime.jsonResponse({ chatId: 'chat-async', closed: false, entries: [] })
+      }
+      throw new Error(`unexpected fetch ${method} ${url}`)
+    },
+    30,
+  )
+  api.showBotChat('card-brief', 'chat-async', '编排主对话', 'bot-orc', { push: false })
+  await flush()
+  const input = runtime.makeInput('followup-input', { value: '首条消息' })
+  runtime.elements.set('followup-input', input)
+  api.handleInput({ target: input })
+  await api.sendChatFollowup()
+  await flush()
+  assert.equal(messagesGets, 2)
+  const scroller = runtime.document.getElementById('chat-scroll')
+  scroller.scrollHeight = 1000
+  scroller.clientHeight = 400
+  input.value = ''
+  runtime.elements.set('followup-input', input)
+  runtime.document.activeElement = null
+  scroller.scrollTop = 600
+  runtime.runPendingTimers()
+  await flush()
+  assert.equal(messagesGets, 3)
+
+  input.value = '响应前新草稿'
+  runtime.elements.set('followup-input', input)
+  api.handleInput({ target: input })
+  scroller.scrollTop = 120
+  deferredMessages.resolve(
+    runtime.jsonResponse({
+      chatId: 'chat-async',
+      closed: false,
+      entries: [{ kind: 'message', role: 'assistant', text: '新消息' }],
+    }),
+  )
+  await flush()
+  await flush()
+  assert.equal(scroller.scrollTop, 120)
+  assert.equal(api.state.chatDrafts.get('chat-async').text, '响应前新草稿')
+})
