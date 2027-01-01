@@ -1062,3 +1062,149 @@ test('cancelled preview commit neither registers hash nor overwrites the shot fr
     rmSync(dataDir, { recursive: true, force: true })
   }
 })
+
+
+test('cancelling the last flow step capture returns partial with nextStepIndex null', async () => {
+  for (const screenshotMode of ['last', 'all'] as const) {
+    const dataDir = tmp(`ux-audit-token-last-step-${screenshotMode}-`)
+    try {
+      const rec = recorder()
+      const base = makeDriver(rec)
+      const controller = new AbortController()
+      const driver: AuditDriver = {
+        ...base,
+        async screenshot() {
+          controller.abort()
+          const error = new Error('aborted during final capture')
+          error.name = 'AbortError'
+          throw error
+        },
+      }
+      const config = normalizeSettings({ dataDir })
+      const tools = createUxAuditTools({ getConfig: () => config, logger: { info() {}, warn() {} }, makeDriver: () => driver })
+      const opened = await tools.callTool('ux_open', { targetType: 'web', url: 'http://127.0.0.1/x', screenshot: 'none' })
+      const runId = parse(opened).runId as string
+      const result = await tools.callTool('ux_run_flow', {
+        runId,
+        screenshotMode,
+        steps: [{ name: '末步点击', action: 'click', target: '0' }],
+      }, { signal: controller.signal })
+      assert.equal(result.isError, undefined)
+      const value = parse(result)
+      assert.equal(value.status, 'partial')
+      assert.equal(value.aborted, true)
+      assert.equal(value.nextStepIndex, null, `${screenshotMode}: no unexecuted step remains`)
+      assert.equal((value.steps as unknown[]).length, 1)
+      assert.equal(rec.acts.length, 1, 'the completed click ran once')
+      await tools.dispose()
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true })
+    }
+  }
+})
+
+test('a non-cancellation IO error is not swallowed when the signal is already aborted', async () => {
+  const dataDir = tmp('ux-audit-token-io-error-')
+  try {
+    const rec = recorder()
+    const base = makeDriver(rec)
+    const controller = new AbortController()
+    const driver: AuditDriver = {
+      ...base,
+      async screenshot() {
+        controller.abort()
+        const error = Object.assign(new Error('EACCES: permission denied, open shot.png'), { code: 'EACCES' })
+        throw error
+      },
+    }
+    const config = normalizeSettings({ dataDir })
+    const tools = createUxAuditTools({ getConfig: () => config, logger: { info() {}, warn() {} }, makeDriver: () => driver })
+    const opened = await tools.callTool('ux_open', { targetType: 'web', url: 'http://127.0.0.1/x', screenshot: 'none' })
+    const runId = parse(opened).runId as string
+    const result = await tools.callTool('ux_run_flow', {
+      runId,
+      screenshotMode: 'all',
+      steps: [{ name: '等待', action: 'wait', ms: 1 }],
+    }, { signal: controller.signal })
+    assert.equal(result.isError, true, 'the real EACCES failure must surface')
+    const text = (result.content[0] as { text?: string }).text ?? ''
+    assert.match(text, /EACCES/)
+    assert.equal(text.includes('"status":"partial"'), false)
+    await tools.dispose()
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('Web flow inline viewport syncs the frame, maps the preview centre and dedupes a reshot', async () => {
+  const dataDir = tmp('ux-audit-token-web-flow-frame-')
+  try {
+    const rec = recorder()
+    rec.shots = [{ data: PNG, mediaType: 'image/png', width: 1024, height: 640 }]
+    const base = makeDriver(rec, 'web')
+    let frame = { width: 0, height: 0 }
+    const mapped: { x: number; y: number }[] = []
+    const driver: AuditDriver = {
+      ...base,
+      syncShotFrame(width, height) {
+        frame = { width, height }
+        rec.frames.push(frame)
+      },
+      async act(request) {
+        rec.acts.push(request)
+        if (request.x !== undefined && request.y !== undefined) {
+          mapped.push(mapShotPoint(request.x, request.y, frame, { width: 1440, height: 900 }))
+        }
+        return { target: request.target ?? request.action, changed: true }
+      },
+    }
+    const config = normalizeSettings({ dataDir })
+    const tools = createUxAuditTools({ getConfig: () => config, logger: { info() {}, warn() {} }, makeDriver: () => driver })
+    const opened = await tools.callTool('ux_open', { targetType: 'web', url: 'http://127.0.0.1/x', screenshot: 'none' })
+    const runId = parse(opened).runId as string
+    const flow = await tools.callTool('ux_run_flow', {
+      runId,
+      screenshotMode: 'last',
+      inlineImages: true,
+      steps: [{ name: '等待', action: 'wait', ms: 1 }],
+    })
+    assert.equal(flow.isError, undefined)
+    assert.equal(flow.content.length, 2, 'the viewport image is inlined')
+    assert.deepEqual(rec.frames.at(-1), { width: 1024, height: 640 })
+    await tools.callTool('ux_act', { runId, action: 'click', x: 512, y: 320, screenshot: 'none' })
+    assert.deepEqual(mapped.at(-1), { x: 720, y: 450 })
+    const again = await tools.callTool('ux_screenshot', { runId, inlineImages: true })
+    assert.equal(again.content.length, 1, 'the flow image hash was registered')
+    assert.equal((parse(again).shots as { deduped?: boolean }[])[0]?.deduped, true)
+    assert.deepEqual(rec.frames.at(-1), { width: 1024, height: 640 })
+    await tools.dispose()
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('concurrent identical screenshots inline only once and dedupe the other', async () => {
+  const dataDir = tmp('ux-audit-token-concurrent-dedupe-')
+  try {
+    const rec = recorder()
+    const tools = makeTools(dataDir, rec, 'web')
+    const opened = await tools.callTool('ux_open', { targetType: 'web', url: 'http://127.0.0.1/x', screenshot: 'none' })
+    const runId = parse(opened).runId as string
+    const [first, second] = await Promise.all([
+      tools.callTool('ux_screenshot', { runId, inlineImages: true }),
+      tools.callTool('ux_screenshot', { runId, inlineImages: true }),
+    ])
+    assert.equal(first.isError, undefined)
+    assert.equal(second.isError, undefined)
+    const results = [first, second]
+    assert.equal(results.filter((result) => result.content.length === 2).length, 1, 'exactly one call inlines')
+    assert.equal(
+      results.filter((result) => (parse(result).shots as { deduped?: boolean }[])[0]?.deduped === true).length,
+      1,
+      'the other call is marked deduped',
+    )
+    await tools.dispose()
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})

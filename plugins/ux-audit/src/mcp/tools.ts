@@ -103,6 +103,8 @@ interface SavedShot {
   readonly data: Buffer
   /** SHA-256 of the saved bytes, used for per-run inline dedup. */
   readonly hash: string
+  /** True only for a plain viewport capture, whose dimensions define the displayed coordinate frame. */
+  readonly viewport: boolean
   /** Set when this shot is one band of a split full-page capture. */
   readonly segment?: { readonly index: number; readonly total: number; readonly top: number }
 }
@@ -531,12 +533,13 @@ function slug(name: string): string {
   return (cleaned === '' ? 'step' : cleaned).slice(0, 32)
 }
 
-/** True only for cancellation, so a real failure is never swallowed as a partial result. */
+/** True only for an explicit cancellation error, never merely because a signal happens to be aborted. */
 function isCancellationError(error: unknown, signal?: AbortSignal): boolean {
-  if (signal?.aborted === true) return true
+  if (signal?.aborted === true && signal.reason !== undefined && error === signal.reason) return true
   if (error instanceof UxAuditError && error.code === 'ABORTED') return true
-  return typeof error === 'object' && error !== null
-    && 'name' in error && (error as { name?: unknown }).name === 'AbortError'
+  if (typeof error !== 'object' || error === null) return false
+  const details = error as { name?: unknown; code?: unknown }
+  return details.name === 'AbortError' || details.code === 'ERR_ABORTED'
 }
 
 function shotMeta(shot: SavedShot): ShotMeta {
@@ -888,6 +891,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       segment?: { index: number; total: number; top: number }
     },
     label: string,
+    viewport = true,
   ): Promise<SavedShot> {
     const { shotsDir } = await ensureRunDirs(runsRoot(), run.runId)
     const extension = shot.mediaType === 'image/png' ? 'png' : 'jpg'
@@ -902,6 +906,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       height: shot.height,
       data: shot.data,
       hash: createHash('sha256').update(shot.data).digest('hex'),
+      viewport,
       ...(shot.segment === undefined ? {} : { segment: shot.segment }),
     }
   }
@@ -939,7 +944,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     const captured = await run.driver.screenshot(options, call)
     const seq = String((run.shotSeq += 1)).padStart(3, '0')
     const saved = await Promise.all(
-      captured.shots.map((shot, index) => saveShot(run, shot, `${seq}-${label}-${index + 1}`)),
+      captured.shots.map((shot, index) => saveShot(run, shot, `${seq}-${label}-${index + 1}`, !fullPage)),
     )
     return saved
   }
@@ -970,44 +975,17 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     if (saved.length === 0) return { shots: [], inline: [], note: '' }
     const metas: ShotMeta[] = saved.map((shot) => shotMeta(shot))
     const paths = saved.map((shot) => shot.path).join(', ')
-
-    // Commit frame changes and hash registration under the run's serial lock, rechecking the
-    // signal so a cancellation that raced the build can never pollute the run state.
-    const commitState = async (
-      frame: { readonly width: number; readonly height: number } | undefined,
-      hashes: readonly SavedShot[],
-    ): Promise<boolean> => {
-      if (run.live === false || run.runId === undefined) {
-        return options.signal?.aborted !== true
-      }
-      return session.exclusive(run.runId, async (active) => {
-        if (options.signal?.aborted === true) return false
-        if (frame !== undefined) active.driver.syncShotFrame?.(frame.width, frame.height)
-        for (const shot of hashes) active.inlineHashes.add(shot.hash)
-        return true
-      })
-    }
-
     if (!options.inlineRequested) {
       return { shots: metas, inline: [], note: `截图已落盘：${paths}` }
     }
     const mobile = run.kind === 'android' || run.kind === 'ios'
     const cap = mobile ? Math.min(options.maxInline, MAX_MOBILE_INLINE_IMAGES) : options.maxInline
-    const selected: SavedShot[] = []
-    const selectedHashes = new Set<string>()
+    // Build candidate previews outside the run lock; the authoritative dedupe decision, frame sync
+    // and hash registration all happen atomically inside one exclusive section below.
+    const candidates: { index: number; shot: SavedShot; image: InlineImage }[] = []
     for (let index = 0; index < Math.min(cap, saved.length); index += 1) {
       const shot = saved[index]
       if (shot === undefined) continue
-      if (options.dedup && (run.inlineHashes.has(shot.hash) || selectedHashes.has(shot.hash))) {
-        metas[index] = { ...(metas[index] as ShotMeta), deduped: true }
-        continue
-      }
-      selectedHashes.add(shot.hash)
-      selected.push(shot)
-    }
-    const inline: InlineImage[] = []
-    const built: SavedShot[] = []
-    for (const shot of selected) {
       let image: InlineImage
       if (mobile) {
         const preview = await buildMobilePreview(
@@ -1020,19 +998,45 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       } else {
         image = { data: shot.data, mediaType: shot.mediaType, width: shot.width, height: shot.height }
       }
-      inline.push(image)
-      built.push(shot)
+      candidates.push({ index, shot, image })
     }
-    // The caller addresses coordinates against the image block it actually received. Update the
-    // displayed frame only for an image that will really be returned (a deduped shot with no new
-    // inline block keeps the previous frame); Web/CDP previews are the captured bytes themselves.
-    const shouldUpdateFrame = options.updateFrame === true && inline[0] !== undefined
-    if (built.length > 0 || shouldUpdateFrame) {
-      const committed = await commitState(shouldUpdateFrame ? inline[0] : undefined, built)
-      if (!committed) {
-        return { shots: metas, inline: [], note: `已取消，未内联；截图已落盘：${paths}` }
+
+    let accepted: { index: number; shot: SavedShot; image: InlineImage }[] = []
+    const commit = async (active: AuditRun | undefined): Promise<boolean> => {
+      if (options.signal?.aborted === true) return false
+      const hashes = active?.inlineHashes ?? run.inlineHashes
+      const seen = new Set<string>()
+      const selected: { index: number; shot: SavedShot; image: InlineImage }[] = []
+      for (const candidate of candidates) {
+        if (options.dedup && (hashes.has(candidate.shot.hash) || seen.has(candidate.shot.hash))) {
+          metas[candidate.index] = { ...(metas[candidate.index] as ShotMeta), deduped: true }
+          continue
+        }
+        seen.add(candidate.shot.hash)
+        selected.push(candidate)
       }
+      // The caller addresses coordinates against the image block it actually received. Sync the
+      // displayed frame only to an actually inlined plain viewport shot; deduped shots keep it.
+      const frameCandidate = options.updateFrame === true
+        ? selected.find((candidate) => candidate.shot.viewport)
+        : undefined
+      if (frameCandidate !== undefined) {
+        active?.driver.syncShotFrame?.(frameCandidate.image.width, frameCandidate.image.height)
+      }
+      for (const candidate of selected) active?.inlineHashes.add(candidate.shot.hash)
+      accepted = selected
+      return true
     }
+    let committed: boolean
+    if (run.live === false || run.runId === undefined) {
+      committed = await commit(undefined)
+    } else {
+      committed = await session.exclusive(run.runId, (active) => commit(active))
+    }
+    if (!committed) {
+      return { shots: metas, inline: [], note: `已取消，未内联；截图已落盘：${paths}` }
+    }
+    const inline = accepted.map((candidate) => candidate.image)
     const deduped = metas.filter((meta) => meta.deduped === true).length
     let note: string
     if (inline.length === 0) {
@@ -1210,7 +1214,8 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         const result = await active.driver.screenshot(options, call)
         const seq = String((active.shotSeq += 1)).padStart(3, '0')
         const shots = await Promise.all(
-          result.shots.map((shot, index) => saveShot(active, shot, `${seq}-shot-${index + 1}`)),
+          result.shots.map((shot, index) =>
+            saveShot(active, shot, `${seq}-shot-${index + 1}`, fullPage !== true && clip === undefined)),
         )
         return { captured: result, saved: shots, run: active }
       })
@@ -1636,7 +1641,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
           if (call.signal.aborted) {
             aborted = true
             truncationReason = 'aborted'
-            nextStepIndex = index < steps.length - 1 ? index + 1 : index
+            nextStepIndex = index < steps.length - 1 ? index + 1 : null
           }
         } catch (error) {
           // Cancellation mid-capture must still return the completed steps as partial; a real
@@ -1644,7 +1649,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
           if (!isCancellationError(error, call.signal)) throw error
           aborted = true
           truncationReason = 'aborted'
-          nextStepIndex = index < steps.length - 1 ? index + 1 : index
+          nextStepIndex = index < steps.length - 1 ? index + 1 : null
         }
       }
       if (refreshTree && !call.signal.aborted) {
@@ -1653,7 +1658,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
           if (call.signal.aborted) {
             aborted = true
             truncationReason = 'aborted'
-            nextStepIndex = index < steps.length - 1 ? index + 1 : index
+            nextStepIndex = index < steps.length - 1 ? index + 1 : null
           } else {
             active.elements = snapshot.elements
             active.tree = snapshot
@@ -1662,7 +1667,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
           if (!isCancellationError(error, call.signal)) throw error
           aborted = true
           truncationReason = 'aborted'
-          nextStepIndex = index < steps.length - 1 ? index + 1 : index
+          nextStepIndex = index < steps.length - 1 ? index + 1 : null
         }
       }
       active.target = active.driver.describeTarget()
@@ -1684,7 +1689,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       // makes this a partial result, unless a mid-capture/mid-read cancellation already forced one.
       if (aborted || (call.signal.aborted && index < steps.length - 1)) {
         aborted = true
-        nextStepIndex = nextStepIndex ?? (index < steps.length - 1 ? index + 1 : index)
+        nextStepIndex = nextStepIndex ?? (index < steps.length - 1 ? index + 1 : null)
         truncationReason = truncationReason ?? 'aborted'
         break
       }
@@ -1709,7 +1714,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
           if (!isCancellationError(error, call.signal)) throw error
           aborted = true
           truncationReason = 'aborted'
-          nextStepIndex = last.index < steps.length - 1 ? last.index + 1 : last.index
+          nextStepIndex = last.index < steps.length - 1 ? last.index + 1 : null
         }
       }
     }
@@ -2071,7 +2076,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
             inlineRequested: inlineImages,
             maxInline: MAX_INLINE_IMAGES,
             dedup: false,
-            updateFrame: run.kind === 'android' || run.kind === 'ios',
+            updateFrame: true,
             ...(signal === undefined ? {} : { signal }),
           },
         )
