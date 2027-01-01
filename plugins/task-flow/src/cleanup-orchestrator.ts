@@ -36,7 +36,7 @@ import {
 } from './protocol.ts'
 import { cleanDisplayTitle, normalizeSessionId } from './graph-builder.ts'
 import { scanCleanupDescendants } from './cleanup-scan.ts'
-import { leaksInternalPathOrCommand, type HandoffInput, type HandoffResult } from './orca-cli.ts'
+import { type HandoffInput, type HandoffResult } from './orca-cli.ts'
 import {
   MAX_CLEANUP_ATTEMPTS,
   WAIT_ITEMS_GRACE_MS,
@@ -48,7 +48,7 @@ import {
   minimalCleanupFingerprint,
   minimalCleanupRetryDelayMs,
   reasonTextForCategory,
-  sanitizeReasonText,
+  normalizeReasonText,
   type CardConvergenceSafety,
   type IsolatedWindowDecision,
 } from './cleanup-policy.ts'
@@ -600,7 +600,7 @@ export async function executeCleanup(input: ExecuteCleanupInput): Promise<Execut
         }),
       })
       if (!sent.ok) {
-        const message = `收尾委派发送失败：${sanitizeReasonText(sent.message)}`
+        const message = `收尾委派发送失败：${normalizeReasonText(sent.message)}`
         return {
           cardId: request.cardId,
           cleanupState: 'blocked',
@@ -801,7 +801,7 @@ export type CloseRefusalClassification = {
   retryable: boolean
   /** v0.10.0 finer-grained refusal category. */
   category: CloseRefusalCategory
-  /** v0.10.0 sanitised pure-Chinese reason line. */
+  /** 展示用原因行：空白规整并截断至 160 字。 */
   reasonText: string
 }
 
@@ -820,7 +820,7 @@ export function classifyCloseRefusal(
   readiness?: ChatCloseReadiness,
 ): CloseRefusalClassification {
   const category = classifyCloseRefusalV2(reason, readiness)
-  const reasonText = reasonTextForCategory(category)
+  const reasonText = normalizeReasonText(reason, reasonTextForCategory(category))
   return {
     kind: legacyKindForCategory(category),
     message: reasonText,
@@ -1073,13 +1073,13 @@ function issueKindForCategory(category: CloseRefusalCategory): CleanupCloseIssue
   return legacyKindForCategory(category)
 }
 
-function sanitizeIssue(issue: CleanupCloseIssue, chatId: string): CleanupCloseIssue {
+function normalizeIssue(issue: CleanupCloseIssue, chatId: string): CleanupCloseIssue {
   const category = categoryOfIssue(issue) ?? 'unknown'
-  const reasonText = sanitizeReasonText(issue.reasonText ?? issue.message, chatId)
+  const reasonText = normalizeReasonText(issue.reasonText ?? issue.message)
   return {
     chatId,
     kind: issue.kind,
-    reason: '',
+    reason: issue.reason,
     message: reasonText,
     retryable: issue.retryable,
     category,
@@ -1105,7 +1105,7 @@ function synthesizeTargets(state: NonNullable<StoredCardState['cleanup']>): Reco
     if (!chatId || out[chatId]) continue
     const issue = issues.find((candidate) => (normalizeSessionId(candidate.chatId) ?? candidate.chatId) === chatId)
     const category = categoryOfIssue(issue)
-    const reasonText = issue ? sanitizeReasonText(issue.reasonText ?? issue.message, chatId) : undefined
+    const reasonText = issue ? normalizeReasonText(issue.reasonText ?? issue.message) : undefined
     out[chatId] = {
       chatId,
       state: issue ? 'blocked_safety' : 'pending',
@@ -1138,8 +1138,9 @@ function retryOrQuarantineFallback(
   category: CloseRefusalCategory,
   attempts: number,
   now: number,
+  rawReason?: string,
 ): { state: CleanupTargetState; attempts: number; nextRetryAt?: number; reasonKind: string; reasonText: string; quarantined?: boolean } {
-  const reasonText = reasonTextForCategory(category)
+  const reasonText = normalizeReasonText(rawReason, reasonTextForCategory(category))
   if (attempts < MAX_CLEANUP_ATTEMPTS) {
     return {
       state: 'retrying',
@@ -1176,7 +1177,7 @@ function progressFromTargets(targets: Record<string, CleanupTargetRecord>): Clea
     ...(record.botName ? { botName: record.botName } : {}),
     ...(record.title ? { title: record.title } : {}),
     state: progressStateOf(record),
-    ...(record.lastReasonText ? { reasonText: sanitizeReasonText(record.lastReasonText, record.chatId) } : {}),
+    ...(record.lastReasonText ? { reasonText: normalizeReasonText(record.lastReasonText) } : {}),
     retryable: record.state !== 'closed' && record.state !== 'quarantined',
   }))
   return {
@@ -1193,7 +1194,7 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
     (chatId) => normalizeSessionId(chatId) ?? chatId,
   )
   const previousIssues = (input.state.closeIssues ?? []).map((issue) =>
-    sanitizeIssue(issue, normalizeSessionId(issue.chatId) ?? issue.chatId),
+    normalizeIssue(issue, normalizeSessionId(issue.chatId) ?? issue.chatId),
   )
   const legacyBlocked =
     input.state.state === 'blocked' || input.state.archiveOnReclaim === true
@@ -1341,8 +1342,10 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
 
       const closeResult = input.closeResults?.[chatId]
       let refusalCategory: CloseRefusalCategory | undefined
+      let refusalReasonText: string | undefined
       if (closeResult && closeResult.status === 'refused') {
         refusalCategory = classifyCloseRefusalV2(closeResult.reason, readiness)
+        refusalReasonText = normalizeReasonText(closeResult.reason, '')
       }
 
       if (!readiness) {
@@ -1354,10 +1357,10 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
               chatId,
               kind: issueKindForCategory(category),
               reason: '',
-              message: sanitizeReasonText(record.lastReasonText ?? reasonTextForCategory(category), chatId),
+              message: normalizeReasonText(record.lastReasonText ?? reasonTextForCategory(category)),
               retryable: true,
               category,
-              reasonText: sanitizeReasonText(record.lastReasonText ?? reasonTextForCategory(category), chatId),
+              reasonText: normalizeReasonText(record.lastReasonText ?? reasonTextForCategory(category)),
             })
           }
         }
@@ -1385,7 +1388,14 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
 
       let action = decideTargetAction({
         readiness,
-        ...(refusalCategory ? { refusal: { category: refusalCategory } } : {}),
+        ...(refusalCategory
+          ? {
+              refusal: {
+                category: refusalCategory,
+                ...(refusalReasonText !== undefined ? { reasonText: refusalReasonText } : {}),
+              },
+            }
+          : {}),
         attempts,
         now: input.now,
         startedAt,
@@ -1397,7 +1407,7 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
 
       if (action.action === 'close_now' && refusalCategory === 'open_items' && !readiness.closed) {
         // Host still claims open items after our paged scan saw zero: retry boundedly, never spin.
-        const fallback = retryOrQuarantineFallback('open_items', attempts, input.now)
+        const fallback = retryOrQuarantineFallback('open_items', attempts, input.now, refusalReasonText)
         if (fallback.quarantined) {
           action = {
             action: 'quarantine',
@@ -1428,7 +1438,10 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
           const category: CloseRefusalCategory = refusalCategory ?? 'unknown'
           const next = decideTargetAction({
             readiness,
-            refusal: { category },
+            refusal: {
+              category,
+              ...(refusalReasonText !== undefined ? { reasonText: refusalReasonText } : {}),
+            },
             attempts,
             now: input.now,
             startedAt,
@@ -1438,27 +1451,27 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
             ...(cleanupSentAt !== undefined ? { cleanupSentAt } : {}),
           })
           if (next.action === 'close_now') {
-            const fallback = retryOrQuarantineFallback(category, attempts, input.now)
+            const fallback = retryOrQuarantineFallback(category, attempts, input.now, refusalReasonText)
             if (fallback.quarantined) {
               record.state = 'quarantined'
               record.quarantinedAt = input.now
               record.lastReasonKind = fallback.reasonKind
-              record.lastReasonText = sanitizeReasonText(fallback.reasonText, chatId)
+              record.lastReasonText = normalizeReasonText(fallback.reasonText)
               delete record.nextRetryAt
             } else {
               record.state = 'retrying'
               record.attempts = fallback.attempts
               record.nextRetryAt = fallback.nextRetryAt
               record.lastReasonKind = category
-              record.lastReasonText = sanitizeReasonText(fallback.reasonText, chatId)
+              record.lastReasonText = normalizeReasonText(fallback.reasonText)
               issues.push({
                 chatId,
                 kind: issueKindForCategory(category),
                 reason: '',
-                message: sanitizeReasonText(fallback.reasonText, chatId),
+                message: normalizeReasonText(fallback.reasonText),
                 retryable: true,
                 category,
-                reasonText: sanitizeReasonText(fallback.reasonText, chatId),
+                reasonText: normalizeReasonText(fallback.reasonText),
               })
             }
           } else {
@@ -1544,7 +1557,7 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
     }
 
     if (decision.blockedSafety) {
-      const message = sanitizeReasonText(decision.blockedReasons.join('；'))
+      const message = normalizeReasonText(decision.blockedReasons.join('；'))
       // Keep only blocking issues (a quarantined window is never red text).
       const blockingIssues = issues.filter((issue) => targets[issue.chatId]?.state === 'blocked_safety')
       return {
@@ -1568,16 +1581,15 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
     const retryCategory = retrying?.lastReasonKind
     let message = `等待 ${finalPending.length} 个下游会话回收`
     if (retrying) {
-      message = sanitizeReasonText(
+      message = normalizeReasonText(
         retrying.lastReasonText ??
           (retryCategory ? reasonTextForCategory(retryCategory as CloseRefusalCategory) : ''),
-        retrying.chatId,
       )
     }
     if (input.now - input.state.startedAt > CLEANING_HARD_TIMEOUT_MS) {
       const reasons = Object.values(targets)
         .filter((record) => record.state !== 'closed' && record.state !== 'quarantined')
-        .map((record) => sanitizeReasonText(record.lastReasonText ?? '尚未确认收尾完成', record.chatId))
+        .map((record) => normalizeReasonText(record.lastReasonText ?? '尚未确认收尾完成'))
       const unique = [...new Set(reasons)].filter((reason) => reason.length > 0)
       message = `收尾未完成：${unique.join('；') || '等待下游会话收敛'}；已降频后台复查`
     } else if (input.now - input.state.startedAt > CLEANING_TIMEOUT_MS) {
@@ -1648,7 +1660,7 @@ export function advanceCleanup(input: AdvanceInput): AdvanceResult {
   return {
     state: 'blocked',
     actions: ['blocked'],
-    message: sanitizeReasonText(`收尾后仍不干净，已停止自动清理：${reasons.join('；')}`),
+    message: normalizeReasonText(`收尾后仍不干净，已停止自动清理：${reasons.join('；')}`),
     pendingChatIds,
     issues: previousIssues,
     targets: synthesizeTargets(input.state),
@@ -1725,7 +1737,7 @@ function applyTargetAction(input: {
     record.attempts = action.attempts
     record.nextRetryAt = action.nextRetryAt
     record.lastReasonKind = action.category
-    record.lastReasonText = sanitizeReasonText(action.reasonText, chatId)
+    record.lastReasonText = normalizeReasonText(action.reasonText)
     if (itemsKnown) {
       if (openCount > 0) record.openItemIds = [...openIds]
       else delete record.openItemIds
@@ -1734,10 +1746,10 @@ function applyTargetAction(input: {
       chatId,
       kind: issueKindForCategory(action.category),
       reason: '',
-      message: sanitizeReasonText(action.reasonText, chatId),
+      message: normalizeReasonText(action.reasonText),
       retryable: true,
       category: action.category,
-      reasonText: sanitizeReasonText(action.reasonText, chatId),
+      reasonText: normalizeReasonText(action.reasonText),
     })
     return
   }
@@ -1746,7 +1758,7 @@ function applyTargetAction(input: {
     record.state = 'quarantined'
     record.quarantinedAt = now
     record.lastReasonKind = action.reasonKind
-    record.lastReasonText = sanitizeReasonText(action.reasonText, chatId)
+    record.lastReasonText = normalizeReasonText(action.reasonText)
     delete record.nextRetryAt
     delete record.openItemIds
     delete record.cleanupItemFingerprint
@@ -1755,7 +1767,7 @@ function applyTargetAction(input: {
   }
 
   // block_safety
-  const reasonText = sanitizeReasonText(action.reasonText, chatId)
+  const reasonText = normalizeReasonText(action.reasonText)
   const category: CloseRefusalCategory =
     readiness.activeWorkerCount > 0 ||
     readiness.runningOrWaitingAgent ||

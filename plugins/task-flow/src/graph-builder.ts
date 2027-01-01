@@ -1,7 +1,7 @@
 // The relation tree and the five-lane state machine, as pure functions over probe rows. Nothing
 // here touches the file system, the network or a clock it was not handed, so every rule below is
 // directly testable.
-import { sanitizeReasonText } from './cleanup-policy.ts'
+import { normalizeReasonText } from './cleanup-policy.ts'
 import {
   LANES,
   CLOSED_ITEM_STATUSES,
@@ -1420,7 +1420,7 @@ function cleanupProgressOf(
       ...(record.title ? { title: record.title } : {}),
       state,
       ...(record.lastReasonText
-        ? { reasonText: sanitizeReasonText(record.lastReasonText, record.chatId) }
+        ? { reasonText: normalizeReasonText(record.lastReasonText) }
         : {}),
       retryable: record.state !== 'closed' && record.state !== 'quarantined',
     }

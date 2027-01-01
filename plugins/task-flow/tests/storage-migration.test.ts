@@ -19,7 +19,7 @@ import {
   createWorkerRuntime,
   sanitizeBindings,
   sanitizeDecisions,
-  sanitizeSnapshotForLan,
+  mobileSnapshotWithHealth,
   trimBindings,
   trimDecisions,
   type RuntimeDeps,
@@ -1045,18 +1045,16 @@ test('v0.15.0 restart with migratedFromLegacyAt retries residual legacy cleanup 
   }
 })
 
-test('v0.15.0 LAN snapshot keeps a persistence warning even when its shard error is timeout-classified', () => {
+test('v0.15.0 mobile snapshot keeps diagnostics and attaches the three-field route health', () => {
   const rawWarning = '部分状态暂未写入本地存储（已保留内存状态，正在自动重试）：decisions 分片保存未完成（ETIMEDOUT）'
   const snapshot = {
     warnings: [rawWarning, 'orca bot list 失败：Command failed /Applications/Orca.app token=LEAK'],
     cliError: null,
   } as unknown as Snapshot
-  const sanitized = sanitizeSnapshotForLan(snapshot)
-  assert.equal(sanitized.warnings.length, 1, 'non-persistence diagnostic still drops; persistence warning survives')
-  assert.match(sanitized.warnings[0] ?? '', /本地存储/)
-  assert.match(sanitized.warnings[0] ?? '', /storage_error/)
-  assert.equal(sanitized.warnings[0]?.includes('ETIMEDOUT'), false)
-  assert.equal(sanitized.warnings[0]?.includes('LEAK'), false)
+  const out = mobileSnapshotWithHealth(snapshot, { ruleCount: 2, status: 'ok', warningCount: 0 })
+  assert.deepEqual(out.warnings, snapshot.warnings)
+  assert.equal(out.cliError, null)
+  assert.deepEqual(out.workerRouteHealth, { ruleCount: 2, status: 'ok', warningCount: 0 })
 })
 
 test('v0.15.0 trimDecisions terminates with pure open payloads over the 180KB budget and never drops open', () => {

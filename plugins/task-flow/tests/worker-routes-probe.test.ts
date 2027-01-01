@@ -329,26 +329,30 @@ test('agentInstalled preserves the Orca default flag the probe fallback relies o
 
 /* --- 返工回归（首审 P0#3 / P1#8）：原始错误不落告警/日志/返回；effortsKnown 与不完整目录 --- */
 
-test('a failed installed probe never leaks raw stderr into warnings, logs or the result', async () => {
+test('a failed installed probe logs bounded raw stderr while warnings and the result stay closed', async () => {
   const marker = 'SYNTHETIC_PRIVATE_INSTALL_MARKER'
+  const tail = 'SYNTHETIC_INSTALL_TAIL_BEYOND_BOUND'
   // Built at runtime so no real-looking home path literal sits in this public fixture.
   const privatePath = ['', 'synthetic', 'home', 'secret'].join('/')
   const warnings: string[] = []
   const logs: string[] = []
   const cli = createOrcaCli({
     orcaCli: 'orca',
-    execFile: async () => ({ stdout: '', stderr: `spawn orca ENOENT ${marker} ${privatePath}`, code: 1 }),
+    execFile: async () => ({ stdout: '', stderr: `spawn orca ENOENT ${marker} ${privatePath} ${'x'.repeat(400)} ${tail}`, code: 1 }),
     onWarning: (message) => warnings.push(message),
     onLog: (message) => logs.push(message),
   })
   const result = await cli.agentInstalledProbe!()
   assert.deepEqual(result, { ok: false, error: 'cli_missing' })
-  const haystack = [...warnings, ...logs, JSON.stringify(result)].join('\n')
-  assert.equal(haystack.includes(marker), false, 'no synthetic marker in warning/log/return')
-  assert.equal(haystack.includes(privatePath), false, 'no private path in warning/log/return')
   assert.equal(warnings.length, 0, 'the shared warning channel stays clean')
+  assert.ok(
+    logs.some((line) => line.includes(marker) && line.includes(privatePath)),
+    'the local log carries the bounded raw stderr/path',
+  )
+  assert.ok(logs.every((line) => line.length <= 400), 'the logged diagnostic is length-capped')
+  assert.equal(logs.some((line) => line.includes(tail)), false, 'text past the bound is not logged')
 
-  // The probe surfaces only the closed code too, never raw diagnostics.
+  // The probe result itself still carries only the closed code.
   const probe = createWorkerRoutesProbe(cli)
   const listed = await probe.listInstalledAgents()
   assert.equal(listed.probe.error, 'cli_missing')
@@ -358,24 +362,28 @@ test('a failed installed probe never leaks raw stderr into warnings, logs or the
   assert.equal(probeWire.includes(privatePath), false)
 })
 
-test('a failed models probe returns only a closed code (no raw diagnostics)', async () => {
+test('a failed models probe logs bounded raw stderr while the result stays a closed code', async () => {
   const marker = 'SYNTHETIC_MODELS_MARKER'
+  const tail = 'SYNTHETIC_MODELS_TAIL_BEYOND_BOUND'
   const privatePath = ['', 'synthetic', 'home', 'secret'].join('/')
   const warnings: string[] = []
   const logs: string[] = []
   const cli = createOrcaCli({
     orcaCli: 'orca',
-    execFile: async () => ({ stdout: '', stderr: `boom ${marker} ${privatePath}`, code: 1 }),
+    execFile: async () => ({ stdout: '', stderr: `boom ${marker} ${privatePath} ${'x'.repeat(400)} ${tail}`, code: 1 }),
     onWarning: (message) => warnings.push(message),
     onLog: (message) => logs.push(message),
   })
   const result = await cli.agentModels!({ agent: 'codex' })
   assert.equal(result.ok, false)
   if (!result.ok) assert.equal(result.error, 'unknown')
-  const haystack = [...warnings, ...logs, JSON.stringify(result)].join('\n')
-  assert.equal(haystack.includes(marker), false)
-  assert.equal(haystack.includes(privatePath), false)
   assert.equal(warnings.length, 0)
+  assert.ok(
+    logs.some((line) => line.includes(marker) && line.includes(privatePath)),
+    'the local log carries the bounded raw stderr/path',
+  )
+  assert.ok(logs.every((line) => line.length <= 400), 'the logged diagnostic is length-capped')
+  assert.equal(logs.some((line) => line.includes(tail)), false, 'text past the bound is not logged')
 })
 
 test('explicit effortsKnown:false is respected even with an efforts array (never flipped true)', async () => {

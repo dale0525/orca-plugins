@@ -12,7 +12,7 @@ import {
   legacyReasonKindForCategory,
   minimalCleanupFingerprint,
   reasonTextForCategory,
-  sanitizeReasonText,
+  normalizeReasonText,
   safetyRedlineReasons,
 } from '../src/cleanup-policy.ts'
 import {
@@ -430,7 +430,7 @@ test('busy 串按 readiness 区分：worker→safety；干净/未读→temporary
   assert.equal(classifyCloseRefusalV2(busy), 'safety')
 })
 
-test('分类与文案输出脱敏：不携带路径、英文裸错或 chatId', () => {
+test('分类文案保持纯中文且不携带路径、英文裸错或 chatId', () => {
   const categories = [
     'looking',
     'temporary',
@@ -451,9 +451,9 @@ test('分类与文案输出脱敏：不携带路径、英文裸错或 chatId', (
   assert.equal(result, 'unknown')
 })
 
-/* ---------------------------------------------------------------- 脱敏辅助 */
+/* ---------------------------------------------------------------- 原因文本规整 */
 
-test('sanitizeReasonText 剥离本机路径 / 英文裸错 / chatId 裸串，输出纯中文', () => {
+test('normalizeReasonText 只做空白规整与 160 字截断，保留真实错误/路径/chatId', () => {
   const chatId = 'orca_session_id:11111111-2222-3333-4444-555555555555'
   const samples = [
     'Command failed: /Applications/Orca.app/Contents/Resources/bin/orca bot chats close',
@@ -461,20 +461,16 @@ test('sanitizeReasonText 剥离本机路径 / 英文裸错 / chatId 裸串，输
     'ENOENT: no such file or directory, open /Volumes/LogicExt/repo',
     `会话 ${chatId} 拒绝关闭`,
     'C:\\Users\\alice\\orca\\bin\\orca.exe refused',
-    '   ',
   ]
   for (const sample of samples) {
-    const cleaned = sanitizeReasonText(sample, chatId)
-    assert.ok(cleaned.length > 0, sample)
-    assert.match(cleaned, /[\u4e00-\u9fff]/, sample)
-    assert.doesNotMatch(cleaned, /Command failed|\/Users\/|\/Applications\/|\/Volumes\/|C:\\\\|ENOENT/i, sample)
-    assert.doesNotMatch(cleaned, /11111111-2222-3333-4444-555555555555/, sample)
+    assert.equal(normalizeReasonText(sample), sample)
   }
-  assert.equal(sanitizeReasonText('标签页正被查看，切离后自动完成'), '标签页正被查看，切离后自动完成')
-
-  const bare = sanitizeReasonText('无法关闭 chat-abc_123、session_xyz 与 ctx-999 的窗口')
-  assert.match(bare, /[\u4e00-\u9fff]/)
-  assert.doesNotMatch(bare, /chat-abc_123|session_xyz|ctx-999/)
+  assert.equal(normalizeReasonText('  标签页   正被查看  '), '标签页 正被查看')
+  assert.equal(normalizeReasonText('：仍有 2 个未关闭 Item'), '仍有 2 个未关闭 Item')
+  assert.equal(normalizeReasonText('   '), 'Orca 拒绝关闭该会话')
+  const bounded = normalizeReasonText('长'.repeat(200))
+  assert.equal(bounded.length, 160)
+  assert.ok(bounded.endsWith('…'))
 })
 
 /* ---------------------------------------------------------------- 卡片级收敛与归档解耦 */
@@ -586,7 +582,10 @@ test('旧 blocked 卡片：安全红线已清且仅剩平台锁死窗口 → 自
   assert.equal(decision.convergedFromBlocked, true)
   assert.equal(decision.isolatedItems.length, 1)
   assert.deepEqual(decision.quarantineChatIds, ['chat-old-2'])
-  assert.doesNotMatch(decision.isolatedItems[0].reasonText, /Command failed|\/Applications\//)
+  assert.equal(
+    decision.isolatedItems[0].reasonText,
+    'Command failed: /Applications/Orca.app/bin/orca bot chats close',
+  )
 })
 
 test('旧 blocked 卡片若仍有安全红线或开放 Item 目标 → 不归档，回到阻断/继续推进', () => {

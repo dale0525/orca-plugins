@@ -66,7 +66,7 @@ export type WorkerRoutesGateway = {
   invalidateHealth(): void
 }
 
-/** 探针/服务不可用时的手机摘要：恒为合法三字段，绝不携带任何原始错误或路径。 */
+/** 探针/服务不可用时的手机摘要：恒为合法三字段，不携带原始探针错误。 */
 export const EMPTY_WORKER_ROUTE_HEALTH: WorkerRouteHealth = { ruleCount: 0, status: 'error', warningCount: 0 }
 const WORKER_ROUTE_UNAVAILABLE_WARNING: WorkerRouteWarning = {
   code: 'no_trusted_agent',
@@ -78,7 +78,7 @@ const INVALID_WORKTREE_WARNING: WorkerRouteWarning = {
 }
 const EMPTY_PROBE_STATE: WorkerRoutesProbeState = { source: 'none', stale: true, error: 'unknown' }
 
-/** 只放行手机三字段白名单：任何多余字段（模型 / 路径 / profile / 探针原文）在这里被丢弃。 */
+/** 三字段白名单契约：只放行 ruleCount/status/warningCount，丢弃其余字段。 */
 export function sanitizeWorkerRouteHealth(value: unknown): WorkerRouteHealth | null {
   if (!value || typeof value !== 'object') return null
   const record = value as Record<string, unknown>

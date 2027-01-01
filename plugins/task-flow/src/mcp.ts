@@ -1,7 +1,8 @@
 // The plugin's own loopback MCP endpoint: five deterministic orchestration tools plus the small
 // Streamable-HTTP host Orca's MCP bridge expects. Every tool validates its input strictly, never
-// runs an arbitrary shell command, and never leaks credentials or local paths.
+// runs an arbitrary shell command; inputs are persisted and forwarded verbatim without local redaction.
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { boundCliFailureText } from './orca-cli.ts'
 import {
   DECISION_TEXT_MAX_LENGTH,
   MAX_HANDOFF_BODY_CHARS,
@@ -208,7 +209,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'taskflow_close_downstream',
     description:
-      '只读核验（分页确认 0 开放 Item/0 needs-you/0 活跃 Worker/无运行等待 Agent/无入站未读）后 bot chats close，绑定置 released；探针失败 fail-safe 拒绝，原因仅脱敏中文。',
+      '只读核验（分页确认 0 开放 Item/0 needs-you/0 活跃 Worker/无运行等待 Agent/无入站未读）后 bot chats close，绑定置 released；探针失败 fail-safe 拒绝，原因保留真实错误信息。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -243,7 +244,7 @@ const TOOL_DEFINITIONS = [
       required: ['decisionId', 'reason'],
       properties: {
         decisionId: { type: 'string', minLength: 1, maxLength: 128 },
-        reason: { type: 'string', minLength: 1, maxLength: 500, description: '作废原因（脱敏截断）' },
+        reason: { type: 'string', minLength: 1, maxLength: 500, description: '作废原因（空白规整并截断至 500 字）' },
         sessionId: { type: 'string', maxLength: 128, description: '编排 chatId（校验）' },
         notifyDownstream: { type: 'boolean', description: '通知下游（默认 true）' },
       },
@@ -276,7 +277,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'taskflow_list_worker_routes',
     description:
-      '只读列出 Worker 路由规则（profile/agent/model/effort）、本机有效性、revision、warnings；worktree 按工作区隔离探测；确认 profile/规则可用；不派发、不写盘、不返回路径或原始探针错误。',
+      '只读列出 Worker 路由规则（profile/agent/model/effort）、本机有效性、revision、warnings；worktree 按工作区隔离探测；确认 profile/规则可用；不派发、不写盘。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -764,10 +765,11 @@ export function createMcpMessageHandler(input: {
             else {
               try {
                 result = await tools.resolveWorkerRoute(valid.value)
-              } catch {
-                // 原始异常可能带路径 / 探针原文：只回封闭文案，原文仅由插件内部日志记录。
-                input.log?.('Worker 路由查询失败')
-                result = { ok: false, error: 'Worker 路由查询失败' }
+              } catch (error) {
+                const detail = boundCliFailureText(error instanceof Error ? error.message : String(error))
+                const message = detail ? `Worker 路由查询失败：${detail}` : 'Worker 路由查询失败'
+                input.log?.(message)
+                result = { ok: false, error: message }
               }
             }
           } else {
@@ -777,9 +779,11 @@ export function createMcpMessageHandler(input: {
             else {
               try {
                 result = await tools.listWorkerRoutes(valid.value)
-              } catch {
-                input.log?.('Worker 路由列表失败')
-                result = { ok: false, error: 'Worker 路由列表失败' }
+              } catch (error) {
+                const detail = boundCliFailureText(error instanceof Error ? error.message : String(error))
+                const message = detail ? `Worker 路由列表失败：${detail}` : 'Worker 路由列表失败'
+                input.log?.(message)
+                result = { ok: false, error: message }
               }
             }
           }

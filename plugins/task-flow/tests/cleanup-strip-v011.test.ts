@@ -36,7 +36,7 @@ test('U2 mobile strip renders the same three states with an items-based x/y', ()
 test('U1 a safety-redline refusal is a plain Chinese toast, never a dialog', () => {
   for (const [name, src] of [['editor', editor], ['mobile', mobile]] as const) {
     assert.match(src, /requiresInspection/, `${name} still inspects the refusal flag`)
-    assert.ok(src.includes('sanitizeCleanupReasonText'), `${name} sanitizes the reason (strips paths/raw errors)`)
+    assert.ok(src.includes('normalizeCleanupReasonText'), `${name} normalizes the reason (whitespace/bound only)`)
     assert.ok(src.includes(BLOCK_GENERIC), `${name} falls back to「当前无法收尾，请稍后重试」`)
   }
 })

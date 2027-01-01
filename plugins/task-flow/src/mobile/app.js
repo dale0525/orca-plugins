@@ -1601,38 +1601,18 @@ function needsTimelineModel(exp) {
 /* --- v0.10.0 cleanup progress / archived notice (aligned with desktop board-logic) */
 
 const CLEANUP_GENERIC_ERROR = '清理异常'
-const LOCAL_PATH_PATTERN =
-  /(?:\/(?:Users|Applications|Volumes|private|home|tmp|var|opt|usr|etc)\/[^\s，。；;：:、）)]*)|(?:[A-Za-z]:\\[^\s，。；;：:、）)]*)|(?:\/[\w.@-]+(?:\/[\w.@-]+)+)/g
-const CHAT_HANDLE_PATTERN = /(?:orca_session_id:|session:|chat:)[A-Za-z0-9_-]*/gi
-const BARE_CHAT_ID_PATTERN = /\b(?:chat|session|ctx)[-_][A-Za-z0-9_-]+\b/gi
-const UUID_PATTERN = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi
-const RAW_COMMAND_ERROR_PATTERN = /Command failed|ENOENT|EACCES|spawn\s|execFile/i
-const CJK_PATTERN = /[\u4e00-\u9fff]/
 
-function stripSensitiveTokens(text, chatId) {
-  let cleaned = String(text ?? '').trim()
-  if (cleaned === '') return ''
-  if (chatId && String(chatId).trim() !== '') cleaned = cleaned.split(String(chatId).trim()).join('')
-  return cleaned
-    .replace(LOCAL_PATH_PATTERN, '')
-    .replace(CHAT_HANDLE_PATTERN, '')
-    .replace(BARE_CHAT_ID_PATTERN, '')
-    .replace(UUID_PATTERN, '')
+function normalizeCleanupReasonText(text) {
+  const cleaned = String(text ?? '')
     .replace(/\s+/g, ' ')
     .replace(/^[：:，,;；\-\s]+/, '')
     .trim()
-}
-
-function sanitizeCleanupReasonText(text, chatId) {
-  const cleaned = stripSensitiveTokens(text, chatId)
   if (cleaned === '') return ''
-  if (RAW_COMMAND_ERROR_PATTERN.test(cleaned)) return ''
-  if (!CJK_PATTERN.test(cleaned)) return ''
   return cleaned.length > 160 ? `${cleaned.slice(0, 159)}…` : cleaned
 }
 
-function safeCleanupMessage(message, chatId) {
-  return sanitizeCleanupReasonText(message, chatId) || CLEANUP_GENERIC_ERROR
+function cleanupMessageText(message) {
+  return normalizeCleanupReasonText(message) || CLEANUP_GENERIC_ERROR
 }
 
 /**
@@ -2360,10 +2340,9 @@ function cleanupStripHtml(card) {
     return `<div class="cleanup-strip is-done"><span class="cleanup-strip__text">${icon('check-circle', 13)} 已收尾</span></div>`
   }
   if (cleanupState === 'blocked') {
-    // Legacy snapshots may carry a raw cleanupMessage (paths / English Command failed / bare chatId):
-    // always sanitize and degrade to generic Chinese「清理异常」.
-    const safeReason = safeCleanupMessage(card.cleanupMessage, card.orchestratorChatId)
-    const reason = safeReason === CLEANUP_GENERIC_ERROR ? CLEANUP_GENERIC_ERROR : `清理异常：${safeReason}`
+    // 旧快照可能带原始 cleanupMessage：非空原因规整后展示，空原因回落到「清理异常」。
+    const reasonText = cleanupMessageText(card.cleanupMessage)
+    const reason = reasonText === CLEANUP_GENERIC_ERROR ? CLEANUP_GENERIC_ERROR : `清理异常：${reasonText}`
     const retryBtn = `<button class="cleanup-retry" type="button" data-action="retry-close" data-card-id="${esc(card.cardId)}" data-write="1"${writeDisabled()}${retrying ? ' disabled' : ''}>${retrying ? '重试中…' : '重试'}</button>`
     return `<div class="cleanup-strip is-error" data-cleanup-kind="blocked"><span class="cleanup-strip__text" title="${esc(reason)}">${esc(reason)}</span>${retryBtn}</div>`
   }
@@ -5665,7 +5644,7 @@ async function startFinishCard(cardId) {
       // never a multi-choice dialog, and never start any cleanup.
       const rawReasons = answer.inspection && Array.isArray(answer.inspection.reasons) ? answer.inspection.reasons : []
       const reasons = rawReasons
-        .map((reason) => sanitizeCleanupReasonText(String(reason == null ? '' : reason), card.orchestratorChatId))
+        .map((reason) => normalizeCleanupReasonText(String(reason == null ? '' : reason)))
         .filter((reason) => reason.length > 0)
       renderHeader()
       renderView()

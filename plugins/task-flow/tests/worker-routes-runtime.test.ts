@@ -13,7 +13,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import {
   createWorkerRoutesGateway,
   createWorkerRuntime,
-  sanitizeSnapshotForLan,
+  mobileSnapshotWithHealth,
   sanitizeWorkerRouteHealth,
   type RuntimeDeps,
   type WorkerRoutesProbeLike,
@@ -234,7 +234,7 @@ test('sanitizeWorkerRouteHealth enforces the finite status enum and clamps count
   assert.equal(sanitizeWorkerRouteHealth(null), null)
 })
 
-test('sanitizeSnapshotForLan keeps normal diagnostics and only redacts raw CLI/path leakage', () => {
+test('mobileSnapshotWithHealth keeps raw diagnostics/settings and attaches only the three health fields', () => {
   const bindingFilePath = join(ROOT, 'private', 'bindings.md')
   const orcaCli = '/Applications/Orca/bin/orca'
   const snapshot = {
@@ -247,26 +247,19 @@ test('sanitizeSnapshotForLan keeps normal diagnostics and only redacts raw CLI/p
     cliError: `/Applications/Orca raw ${SECRET}`,
     settings: { orchestratorBot: 'Orch', bindingFilePath, orcaCli },
   } as unknown as Snapshot
-  const out = sanitizeSnapshotForLan(snapshot, {
+  const out = mobileSnapshotWithHealth(snapshot, {
     ruleCount: 2,
     status: 'ok',
     warningCount: 0,
     agent: SECRET,
     model: 'provider/model',
   } as never)
-  // Normal board diagnostics stay; only the path/raw-CLI entry is dropped.
-  assert.deepEqual(out.warnings, ['普通告警：orca bot list 为空'])
-  // A raw CLI error detail becomes a safe status instead of null (existing API kept).
-  assert.equal(out.cliError, 'orca CLI 暂不可用')
+  assert.deepEqual(out.warnings, snapshot.warnings)
+  assert.equal(out.cliError, snapshot.cliError)
   assert.deepEqual(Object.keys(out.workerRouteHealth ?? {}).sort(), HEALTH_KEYS)
-  // Existing settings API is preserved (no indiscriminate blanking).
   assert.equal(out.settings.orchestratorBot, 'Orch')
   assert.equal(out.settings.bindingFilePath, bindingFilePath)
   assert.equal(out.settings.orcaCli, orcaCli)
-  // Route/raw leakage is gone from the diagnostic fields and the health summary.
-  assert.equal(out.warnings.join('|').includes(SECRET), false)
-  assert.equal(out.warnings.join('|').includes(ROOT), false)
-  assert.equal(out.cliError.includes(SECRET), false)
   assert.equal(JSON.stringify(out.workerRouteHealth).includes(SECRET), false)
   assert.equal(JSON.stringify(out.workerRouteHealth).includes('provider/model'), false)
 })
@@ -671,7 +664,7 @@ test('real production path: real runtime snapshot + real service health over a r
     handlers: {
       getSnapshot: async (input) => {
         const snapshot = (await harness.request('taskflow.getSnapshot', input)) as Snapshot
-        return sanitizeSnapshotForLan(snapshot, await gateway.health())
+        return mobileSnapshotWithHealth(snapshot, await gateway.health())
       },
     },
     version: 'test',
@@ -727,7 +720,7 @@ test('the real runtime snapshot keeps normal warnings for the phone and adds onl
       panel.warnings.some((warning) => warning.includes('MissingOrchestratorSynthetic')),
       'the real panel snapshot carries the normal board warning',
     )
-    const lan = sanitizeSnapshotForLan(panel, { ruleCount: 2, status: 'ok', warningCount: 0 })
+    const lan = mobileSnapshotWithHealth(panel, { ruleCount: 2, status: 'ok', warningCount: 0 })
     // A normal (non-path, non-raw-CLI) warning is a legitimate diagnostic and must survive.
     assert.ok(
       lan.warnings.some((warning) => warning.includes('MissingOrchestratorSynthetic')),

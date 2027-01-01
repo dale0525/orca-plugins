@@ -1,8 +1,8 @@
 // T2 (#52) UI tests: the Worker 路由 desktop tab's pure behaviour (health states, import gating,
 // stale-response guard, default protection, effort/model linkage, export shape), a full nine-rule
 // round-trip through the real T1 service (import → preview/save → read → export), revision/409
-// conflicts, cancel-without-write, the file/clipboard seams, and the mobile redacted health summary
-// (old-server compatibility, inspection counts, zero private leakage). All fixtures are synthetic.
+// conflicts, cancel-without-write, the file/clipboard seams, and the mobile health summary
+// (old-server compatibility, inspection counts, three-field whitelist). All fixtures are synthetic.
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -33,9 +33,9 @@ import {
   parseImportJson,
   readImportFile,
   ruleHealth,
-  safeFailureSummary,
-  safeIssueText,
-  safeWarningText,
+  failureSummaryText,
+  issueText,
+  warningText,
   type PreviewGuardToken,
 } from '../src/ui/worker-routes-panel.ts'
 import { copyText } from '../src/ui/drawer.ts'
@@ -43,7 +43,7 @@ import {
   createWorkerRoutesService,
   type WorkerRoutesProbe,
 } from '../src/worker-routes-service.ts'
-import { sanitizeSnapshotForLan, sanitizeWorkerRouteHealth } from '../src/runtime.ts'
+import { mobileSnapshotWithHealth, sanitizeWorkerRouteHealth } from '../src/runtime.ts'
 import type { PreviewWorkerRoutesResult, SaveWorkerRoutesResult, WorkerRouteListItem } from '../src/protocol.ts'
 
 /* ---------------------------------------------------------------- synthetic probe + fixtures */
@@ -226,7 +226,7 @@ test('buildImportRows maps diff kinds, keeps before→after on modified, and sta
 
 /* ---------------------------------------------------------------- save result / guard */
 
-test('describeSaveResult maps conflicts to a non-destructive message and never leaks raw errors', () => {
+test('describeSaveResult preserves the supplied message and falls back to code text when empty', () => {
   assert.equal(describeSaveResult({ ok: true }).kind, 'saved')
   const mismatch = describeSaveResult({ ok: false, conflict: 'revision_mismatch' })
   assert.equal(mismatch.kind, 'conflict')
@@ -235,37 +235,31 @@ test('describeSaveResult maps conflicts to a non-destructive message and never l
   assert.equal(describeSaveResult({ ok: false, conflict: 'corrupt_current' }).kind, 'conflict')
   const refused = describeSaveResult({ ok: false, message: '规则在本机确认无效' })
   assert.equal(refused.kind, 'refused')
-  assert.doesNotMatch(mismatch.message, /\/Users|\/private|ENOENT|stderr/)
-  // A poisoned RPC message is ignored: only the closed refusal code maps to local text.
+  assert.equal(refused.message, '规则在本机确认无效')
   const poisoned = '/srv/secret/route stderr: ENOENT SECRET_MARKER'
   const byCode = describeSaveResult({ ok: false, refusal: 'write_failed', message: poisoned })
   assert.equal(byCode.kind, 'refused')
-  assert.equal(byCode.message, '保存被拒绝：写入失败，草稿已保留。')
+  assert.equal(byCode.message, poisoned)
   const unknown = describeSaveResult({ ok: false, refusal: 'not_a_code' as never, message: poisoned })
-  assert.equal(unknown.message, '保存被拒绝，草稿已保留。')
-  for (const outcome of [byCode, unknown]) {
-    assert.equal(outcome.message.includes('SECRET_MARKER'), false)
-    assert.equal(outcome.message.includes('/srv/secret'), false)
-  }
+  assert.equal(unknown.message, poisoned)
+  assert.equal(describeSaveResult({ ok: false, refusal: 'write_failed' }).message, '保存被拒绝：写入失败，草稿已保留。')
+  assert.equal(describeSaveResult({ ok: false, refusal: 'not_a_code' as never }).message, '保存被拒绝，草稿已保留。')
+  assert.equal(
+    describeSaveResult({ ok: false, conflict: 'revision_mismatch', message: 'revision changed' }).message,
+    'revision changed',
+  )
 })
 
-test('warning and issue codes map to local Chinese text; RPC-supplied messages are never used', () => {
-  const poisoned = 'SECRET_MARKER /srv/secret/route stderr: ENOENT'
-  assert.equal(safeWarningText({ code: 'corrupt_fallback', message: poisoned }), '当前配置损坏，已按只读回退展示。')
-  assert.equal(safeWarningText({ code: 'unknown_code', message: poisoned }), '路由配置存在降级告警。')
-  assert.equal(safeWarningText(undefined), '路由配置存在降级告警。')
-  assert.equal(safeIssueText({ code: 'path', message: poisoned }), '字段不能是路径。')
-  assert.equal(safeIssueText({ code: 'unknown_code', message: poisoned }), '配置存在校验问题，请修正后再试。')
-  for (const text of [
-    safeWarningText({ code: 'corrupt_fallback', message: poisoned }),
-    safeWarningText({ code: 'unknown_code', message: poisoned }),
-    safeIssueText({ code: 'path', message: poisoned }),
-    safeIssueText({ code: 'unknown_code', message: poisoned }),
-  ]) {
-    assert.equal(text.includes('SECRET_MARKER'), false)
-    assert.equal(text.includes('/srv/secret'), false)
-    assert.equal(text.includes('stderr'), false)
-  }
+test('warning and issue text prefers the supplied message and falls back to code text', () => {
+  const raw = 'SECRET_MARKER /srv/secret/route stderr: ENOENT'
+  assert.equal(warningText({ code: 'corrupt_fallback', message: raw }), raw)
+  assert.equal(warningText({ code: 'unknown_code', message: raw }), raw)
+  assert.equal(warningText({ code: 'corrupt_fallback' }), '当前配置损坏，已按只读回退展示。')
+  assert.equal(warningText(undefined), '路由配置存在降级告警。')
+  assert.equal(issueText({ code: 'path', message: raw }), raw)
+  assert.equal(issueText({ code: 'unknown_code', message: raw }), raw)
+  assert.equal(issueText({ code: 'path' }), '字段不能是路径。')
+  assert.equal(issueText({ code: 'unknown_code' }), '配置存在校验问题，请修正后再试。')
 })
 
 test('the latest-response guard rejects an out-of-order agent/model response', () => {
@@ -373,7 +367,7 @@ test('an external revision change surfaces a 409-style conflict instead of overw
   assert.equal(describeSaveResult(save).kind, 'conflict')
 })
 
-/* ---------------------------------------------------------------- mobile redacted summary */
+/* ---------------------------------------------------------------- mobile health summary */
 
 type MobilePureApi = {
   workerRouteHealthView: (health: unknown) => { ruleCount: number; warningCount: number; status: string; label: string } | null
@@ -452,26 +446,24 @@ test('the mobile source keeps a permanent inspection entry with exactly three he
   assert.match(source, /workerRouteHealthCardHtml\(\)/)
 })
 
-test('runtime sanitizers keep the mobile snapshot to three route fields and drop path-bearing warnings', () => {
+test('mobile snapshot keeps warnings and attaches only the three route fields', () => {
   const health = sanitizeWorkerRouteHealth({ ruleCount: 3, status: 'error', warningCount: 2, model: 'x/y', profile: 'p' })
   assert.deepEqual(health, { ruleCount: 3, status: 'error', warningCount: 2 })
   const snapshot = {
     warnings: ['/srv/secret/route failed', '普通中文诊断保留'],
     cliError: null,
-    workerRouteHealth: { ruleCount: 1, status: 'ok', warningCount: 0, model: 'leak/model' },
-  } as unknown as Parameters<typeof sanitizeSnapshotForLan>[0]
-  const safe = sanitizeSnapshotForLan(snapshot, { ruleCount: 1, status: 'ok', warningCount: 0 })
-  assert.deepEqual(Object.keys(safe.workerRouteHealth ?? {}).sort(), ['ruleCount', 'status', 'warningCount'])
-  assert.equal(JSON.stringify(safe).includes('leak/model'), false)
-  assert.equal(JSON.stringify(safe).includes('/srv/secret/route'), false)
+  } as unknown as Parameters<typeof mobileSnapshotWithHealth>[0]
+  const out = mobileSnapshotWithHealth(snapshot, { ruleCount: 1, status: 'ok', warningCount: 0, model: 'leak/model' } as never)
+  assert.deepEqual(Object.keys(out.workerRouteHealth ?? {}).sort(), ['ruleCount', 'status', 'warningCount'])
+  assert.equal(JSON.stringify(out).includes('leak/model'), false)
+  assert.equal(JSON.stringify(out).includes('/srv/secret/route failed'), true)
+  assert.deepEqual(out.warnings, snapshot.warnings)
 })
 
-test('user-visible failure summaries are fixed Chinese and never expose raw exception text, paths or stderr', () => {
+test('failure summaries preserve raw exception text and fall back to fixed Chinese when empty', () => {
   const source = readFileSync(new URL('../src/ui/worker-routes-panel.ts', import.meta.url), 'utf8')
-  // No catch site interpolates the raw exception into user-visible state.
-  assert.equal(/failure\.message|String\(failure\)|instanceof Error/.test(source), false)
   for (const stage of ['read', 'save', 'preview', 'import-save']) {
-    assert.ok(source.includes(`safeFailureSummary('${stage}', failure)`), `stage ${stage} routes through safeFailureSummary`)
+    assert.ok(source.includes(`failureSummaryText('${stage}', failure)`), `stage ${stage} routes through failureSummaryText`)
   }
 
   const marker = 'SECRET_ROUTE_MARKER_9f3a'
@@ -480,21 +472,19 @@ test('user-visible failure summaries are fixed Chinese and never expose raw exce
   const nonError = `${marker} ${privatePath} Command failed: cli stderr`
   const stages = ['read', 'save', 'preview', 'import-save'] as const
   for (const stage of stages) {
-    const fromError = safeFailureSummary(stage, failure)
-    const fromString = safeFailureSummary(stage, nonError)
-    assert.equal(fromError, fromString, 'raw failure shape never changes the summary')
+    assert.equal(failureSummaryText(stage, failure), failure.message)
+    assert.equal(failureSummaryText(stage, nonError), nonError)
     assert.ok(
-      /^(读取 Worker 路由配置失败，请稍后重试。|保存失败，草稿已保留，请稍后重试。|预检失败，请稍后重试。|导入保存失败，请稍后重试。)$/.test(fromError),
-      'summary is a fixed whitelisted Chinese string',
+      /^(读取 Worker 路由配置失败，请稍后重试。|保存失败，草稿已保留，请稍后重试。|预检失败，请稍后重试。|导入保存失败，请稍后重试。)$/.test(
+        failureSummaryText(stage, ''),
+      ),
+      'empty failure falls back to a fixed Chinese string',
     )
-    for (const forbidden of [marker, '/srv/secret', privatePath, '/Applications', 'stderr', 'ENOENT', 'Command failed', 'Error']) {
-      assert.equal(fromError.includes(forbidden), false, `summary must not leak ${forbidden}`)
-    }
   }
-  assert.equal(safeFailureSummary('read', failure), '读取 Worker 路由配置失败，请稍后重试。')
-  assert.equal(safeFailureSummary('save', failure), '保存失败，草稿已保留，请稍后重试。')
-  assert.equal(safeFailureSummary('preview', failure), '预检失败，请稍后重试。')
-  assert.equal(safeFailureSummary('import-save', failure), '导入保存失败，请稍后重试。')
+  assert.equal(failureSummaryText('read', failure), failure.message)
+  assert.equal(failureSummaryText('save', ''), '保存失败，草稿已保留，请稍后重试。')
+  assert.equal(failureSummaryText('preview', undefined), '预检失败，请稍后重试。')
+  assert.equal(failureSummaryText('import-save', null), '导入保存失败，请稍后重试。')
 })
 
 test('import preview discards a late older response so the shown preview matches the current input', async () => {
@@ -660,7 +650,7 @@ function defaultHandlers(overrides: Record<string, Handler> = {}): Record<string
   }
 }
 
-test('panel DOM never renders poisoned RPC messages from success bodies (path/stderr/marker)', async () => {
+test('panel DOM renders raw warning and issue messages from RPC responses', async () => {
   const MARKER = 'SECRET_RPC_MARKER_R2'
   const ABS = '/srv/secret/route/worker-routes.json'
   const STDERR = 'stderr: ENOENT /Applications/Orca/private'
@@ -680,8 +670,7 @@ test('panel DOM never renders poisoned RPC messages from success bodies (path/st
   )
   await flush(20)
   const readHtml = readHarness.root.innerHTML
-  assert.ok(readHtml.includes('本机探测结果可能已过期。'))
-  for (const forbidden of [MARKER, ABS, STDERR, 'ENOENT']) assert.equal(readHtml.includes(forbidden), false)
+  assert.ok(readHtml.includes(poisoned))
   readHarness.panel.dispose()
 
   // 2) Read failure with a poisoned warning message.
@@ -696,8 +685,7 @@ test('panel DOM never renders poisoned RPC messages from success bodies (path/st
     }),
   )
   await flush(20)
-  assert.ok(failHarness.root.innerHTML.includes('当前配置损坏，已按只读回退展示。'))
-  for (const forbidden of [MARKER, ABS, STDERR]) assert.equal(failHarness.root.innerHTML.includes(forbidden), false)
+  assert.ok(failHarness.root.innerHTML.includes(poisoned))
   failHarness.panel.dispose()
 
   // 3) Preview body with a poisoned issue message.
@@ -714,8 +702,7 @@ test('panel DOM never renders poisoned RPC messages from success bodies (path/st
   typeImportText(issueHarness.root, '{"default":{"agent":"alpha"}}')
   await flush(420)
   const issueHtml = issueHarness.root.innerHTML
-  assert.ok(issueHtml.includes('配置存在校验问题，请修正后再试。'))
-  for (const forbidden of [MARKER, ABS, STDERR]) assert.equal(issueHtml.includes(forbidden), false)
+  assert.ok(issueHtml.includes(poisoned))
   issueHarness.panel.dispose()
 
   // 4) Save refusal with a poisoned message.
@@ -731,8 +718,7 @@ test('panel DOM never renders poisoned RPC messages from success bodies (path/st
   clickRole(saveHarness.root, 'import-confirm')
   await flush(30)
   const saveHtml = saveHarness.root.innerHTML
-  assert.ok(saveHtml.includes('保存被拒绝：写入失败，草稿已保留。'))
-  for (const forbidden of [MARKER, ABS, STDERR]) assert.equal(saveHtml.includes(forbidden), false)
+  assert.ok(saveHtml.includes(poisoned))
   saveHarness.panel.dispose()
 })
 
@@ -959,13 +945,13 @@ test('dark small-text overrides lift the diff removed, probing health and zero b
 /* ---------------------------------------------------------------- T3 #75 warnings & scope */
 
 test('new tool warnings map to gentle Chinese notices and custom models stay confirmable', () => {
-  assert.match(safeWarningText({ code: 'model_unverified' }), /自定义模型/)
-  assert.match(safeWarningText({ code: 'agent_chat_only' }), /Chat 模式/)
-  assert.match(safeWarningText({ code: 'agent_requires_worktree' }), /现有工作区/)
-  assert.match(safeWarningText({ code: 'agent_does_not_accept_model' }), /不支持指定模型/)
-  assert.match(safeWarningText({ code: 'agent_unconfigured' }), /尚未完成配置/)
-  assert.match(safeWarningText({ code: 'variant_effort_conflict' }), /#variant/)
-  assert.match(safeIssueText({ code: 'variant_effort_conflict' }), /#variant/)
+  assert.match(warningText({ code: 'model_unverified' }), /自定义模型/)
+  assert.match(warningText({ code: 'agent_chat_only' }), /Chat 模式/)
+  assert.match(warningText({ code: 'agent_requires_worktree' }), /现有工作区/)
+  assert.match(warningText({ code: 'agent_does_not_accept_model' }), /不支持指定模型/)
+  assert.match(warningText({ code: 'agent_unconfigured' }), /尚未完成配置/)
+  assert.match(warningText({ code: 'variant_effort_conflict' }), /#variant/)
+  assert.match(issueText({ code: 'variant_effort_conflict' }), /#variant/)
 
   const custom = previewResult({
     checks: [check('x', { verified: false, warnings: ['model_unverified'] })],
@@ -1130,7 +1116,7 @@ test('saveable custom-model warnings use neutral chrome, never the danger-red bl
   harness.panel.dispose()
 })
 
-test('preview ok=false with empty checks renders safe issue text and disables confirm', async () => {
+test('preview ok=false with empty checks renders raw issue text and disables confirm', async () => {
   const POISON = 'SECRET_SERVER_ISSUE_MESSAGE'
   const conflictPreview = {
     ok: false,
@@ -1158,10 +1144,9 @@ test('preview ok=false with empty checks renders safe issue text and disables co
   await flush(420)
   const html = harness.root.innerHTML
   assert.ok(html.includes('data-role="import-issues"'))
-  assert.ok(html.includes(safeIssueText({ code: 'variant_effort_conflict' })))
+  assert.ok(html.includes(POISON))
   assert.ok(html.includes('预检未通过，无法导入。'))
   assert.ok(html.includes('data-role="import-confirm" disabled'))
-  assert.equal(html.includes(POISON), false, 'raw server issue message is never rendered')
   harness.panel.dispose()
 
   const emptyPreview = {

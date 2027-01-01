@@ -510,19 +510,19 @@ test('v0.15.0 normalizeStoredDecision preserves dismissed status and dismissal m
   assert.equal(normalized.dismissReason, '已被 owner 新消息替代')
   assert.equal(normalized.dismissNotified, true)
 
-  const sensitive = normalizeStoredDecision({
+  const rawPassword = normalizeStoredDecision({
     ...stored,
     dismissReason: '密码：SYNTHETIC_PASSWORD_VALUE',
   })
-  assert.equal(sensitive.status, 'dismissed')
-  assert.equal(sensitive.dismissReason, '原因含敏感信息，已脱敏')
-  assert.equal(sensitive.dismissedAt, 123)
-  assert.equal(sensitive.dismissNotified, true)
+  assert.equal(rawPassword.status, 'dismissed')
+  assert.equal(rawPassword.dismissReason, '密码：SYNTHETIC_PASSWORD_VALUE')
+  assert.equal(rawPassword.dismissedAt, 123)
+  assert.equal(rawPassword.dismissNotified, true)
   const plainToken = normalizeStoredDecision({
     ...stored,
     dismissReason: 'token=SYNTHETIC_PLAIN_TOKEN',
   })
-  assert.equal(plainToken.dismissReason, '原因含敏感信息，已脱敏')
+  assert.equal(plainToken.dismissReason, 'token=SYNTHETIC_PLAIN_TOKEN')
   const quoted = 'synSecret123'
   const jwtA = ['eyJ', 'headerAAA'].join('') + '.payloadAAA123.signatureAAA123'
   const jwtB = ['eyJ', 'headerBBB'].join('') + '.payloadBBB123.signatureBBB123'
@@ -534,22 +534,22 @@ test('v0.15.0 normalizeStoredDecision preserves dismissed status and dismissal m
   ]) {
     assert.equal(
       normalizeStoredDecision({ ...stored, dismissReason: reason }).dismissReason,
-      '原因含敏感信息，已脱敏',
+      reason,
     )
   }
-  const redactedFields = normalizeStoredDecision({
+  const rawFields = normalizeStoredDecision({
     ...stored,
     ask: `按开发/测试/上线顺序执行，不得跳过测试。 token="${quoted}"`,
     options: [{ label: `选项 token="${quoted}"`, detail: `路径：/Users/alice/private` }],
     context: `Authorization: Bearer ${quoted}`,
     answer: `文件=/Users/foo/bar.json`,
   })
-  assert.match(redactedFields.ask, /按开发\/测试\/上线顺序执行，不得跳过测试。/)
-  assert.equal(redactedFields.ask.includes(quoted), false)
-  assert.equal(redactedFields.options[0]?.label.includes(quoted), false)
-  assert.equal(redactedFields.options[0]?.detail?.includes('/Users/alice/private'), false)
-  assert.equal(redactedFields.context?.includes(quoted), false)
-  assert.equal(redactedFields.answer?.includes('/Users/foo/bar.json'), false)
+  assert.match(rawFields.ask, /按开发\/测试\/上线顺序执行，不得跳过测试。/)
+  assert.equal(rawFields.ask.includes(quoted), true)
+  assert.equal(rawFields.options[0]?.label.includes(quoted), true)
+  assert.equal(rawFields.options[0]?.detail?.includes('/Users/alice/private'), true)
+  assert.equal(rawFields.context?.includes(quoted), true)
+  assert.equal(rawFields.answer?.includes('/Users/foo/bar.json'), true)
 
   const open = normalizeStoredDecision({ ...stored, status: 'open' })
   assert.equal(open.status, 'open')

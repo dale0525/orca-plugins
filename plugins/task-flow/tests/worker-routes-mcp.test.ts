@@ -237,16 +237,17 @@ test('an unwired route tool answers a clear error instead of a silent success', 
   }
 })
 
-test('a route-service throw is answered with a closed message and never echoed into the response or log', async () => {
+test('a route-service throw is answered with bounded raw error text and logged', async () => {
   // The marker plays the role of a private path / raw probe diagnostic an exception could carry.
   const marker = 'SYNTHETIC_PRIVATE_ROUTE_SENTINEL'
+  const tail = 'SYNTHETIC_ROUTE_TAIL_BEYOND_BOUND'
   const logs: string[] = []
   const tools = recordingTools({
     async resolveWorkerRoute() {
-      throw new Error(`probe exploded at /Users/${marker}/worker-routes.json`)
+      throw new Error(`probe exploded at /Users/${marker}/worker-routes.json ${'x'.repeat(400)} ${tail}`)
     },
     async listWorkerRoutes() {
-      throw new Error(`cannot read ${marker}`)
+      throw new Error(`cannot read ${marker} ${'y'.repeat(400)} ${tail}`)
     },
   })
   const handle = createMcpMessageHandler({ tools, log: (message: string) => logs.push(message) })
@@ -254,21 +255,24 @@ test('a route-service throw is answered with a closed message and never echoed i
   const resolved = await call(handle, 'taskflow_resolve_worker_route', { profile: 'default' })
   assert.equal(resolved.result?.isError, true)
   const resolveText = JSON.stringify(resolved)
-  assert.equal(resolveText.includes(marker), false, 'the response never echoes the raw exception')
-  assert.equal(resolveText.includes('/Users/'), false, 'no path leaks either')
+  assert.equal(resolveText.includes(marker), true, 'the response carries the raw exception text')
+  assert.equal(resolveText.includes('/Users/'), true, 'the raw path is preserved')
+  assert.equal(resolveText.includes(tail), false, 'the error text is length-capped')
   assert.match(payload(resolved).error as string, /路由查询失败/)
 
   const listed = await call(handle, 'taskflow_list_worker_routes')
   assert.equal(listed.result?.isError, true)
-  assert.equal(JSON.stringify(listed).includes(marker), false)
+  assert.equal(JSON.stringify(listed).includes(marker), true)
+  assert.equal(JSON.stringify(listed).includes(tail), false)
   assert.match(payload(listed).error as string, /路由列表失败/)
 
   assert.ok(logs.length >= 2, 'both failures are logged inside the plugin')
-  assert.equal(
-    logs.some((line) => line.includes(marker) || line.includes('/Users/')),
-    false,
-    'the closed log line carries no raw diagnostic',
+  assert.ok(
+    logs.some((line) => line.includes(marker) && line.includes('/Users/')),
+    'the local log carries the bounded raw diagnostic',
   )
+  assert.ok(logs.every((line) => line.length <= 400), 'logged diagnostics are length-capped')
+  assert.equal(logs.some((line) => line.includes(tail)), false, 'text past the bound is not logged')
 })
 
 function probeState(overrides: Partial<WorkerRoutesProbeState> = {}): WorkerRoutesProbeState {
