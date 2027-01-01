@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import { TASK_FLOW_VERSION } from '../src/protocol.ts'
 
 // The plugin manifest is the contract Orca installs and authorises. These assertions lock the
 // capability the middle-bar jump needs, the settings 0.5.x ships, and the 0.5.2 decision to keep one
@@ -21,8 +22,9 @@ const manifest = JSON.parse(readFileSync(new URL('../orca-plugin.json', import.m
   }
 }
 
-test('the manifest is 0.18.4 and declares workspace:write so terminal.focus can work', () => {
-  assert.equal(manifest.version, '0.18.4')
+test('the manifest version matches TASK_FLOW_VERSION and declares workspace:write so terminal.focus can work', () => {
+  assert.equal(manifest.version, TASK_FLOW_VERSION)
+  assert.equal(manifest.version, '0.20.0')
   assert.ok(
     manifest.capabilities.some((capability) => capability.kind === 'workspace:write'),
     'without workspace:write the host denies terminal.focus / workspace.open',

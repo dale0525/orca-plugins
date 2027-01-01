@@ -300,7 +300,7 @@
     {
       "name": "等待部分提交进入等待态",
       "action": "wait",
-      "ms": 800,
+      "ms": 150,
       "screenshot": "none"
     },
     {
@@ -411,18 +411,18 @@
       "screenshot": "none"
     },
     {
-      "name": "全部闭环后恢复正常详情最近对话",
+      "name": "全部闭环后进入态 B 交付总结层（不再内嵌最近对话）",
       "action": "assert",
       "expect": {
-        "visible": "#chat-section"
+        "visible": "[data-detail-state=\"summary\"]"
       },
       "screenshot": "none"
     },
     {
-      "name": "普通详情最近对话标题恢复",
+      "name": "态 B 吸底显示进入原对话按钮",
       "action": "assert",
       "expect": {
-        "text": "最近对话"
+        "text": "进入原对话 ↗"
       },
       "screenshot": "none"
     },

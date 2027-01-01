@@ -35,9 +35,16 @@ const FLOW_STATUS_LABEL = {
   done: '已交付',
   failed: '失败',
 }
+const DETAIL_STATUS_LABEL = {
+  needs_confirm: '已交付·待收尾',
+  in_progress: '推进中',
+  blocked: '异常阻塞',
+  done: '已完成',
+}
 const THEME_KEY = 'taskflow.mobile.theme'
 const RECONNECT_DELAYS = [2000, 4000, 8000, 10000]
 const DECISION_WAIT_TIMEOUT_MS = 32000
+const DECISION_WAIT_FIRST_POLL_MS = 500
 /** Multilevel delegation: mobile bot rows indent up to this depth; deeper levels clamp here. */
 const CAP_MOBILE = 3
 
@@ -178,7 +185,6 @@ const state = {
   lane: 'in_progress',
   view: 'board',
   openCardId: null,
-  detailPushed: false,
   expandedWorkers: new Set(),
   chat: null,
   worker: null,
@@ -188,6 +194,9 @@ const state = {
   archivingCards: new Set(),
   detail: null,
   decisionSessions: new Map(),
+  chatDrafts: new Map(),
+  chatDraftVersions: new Map(),
+  chatDraftSeq: 0,
   watchdog: {
     open: false,
     loading: false,
@@ -297,6 +306,62 @@ function toneFor(seed) {
   let hash = 0
   for (let i = 0; i < value.length; i += 1) hash = (hash * 31 + value.charCodeAt(i)) % 997
   return `tone-${hash % 8}`
+}
+
+function deleteChatDraft(chatId) {
+  const id = String(chatId || '')
+  if (!id) return
+  if (state.chatDrafts instanceof Map) state.chatDrafts.delete(id)
+  if (state.chatDraftVersions instanceof Map) state.chatDraftVersions.delete(id)
+}
+
+function chatDraftVersionOf(chatId) {
+  const id = String(chatId || '')
+  if (!id || !(state.chatDraftVersions instanceof Map)) return 0
+  return Number(state.chatDraftVersions.get(id)) || 0
+}
+
+function pruneChatDrafts() {
+  const limit = DECISION_SESSION_LIMIT
+  if (!(state.chatDrafts instanceof Map)) state.chatDrafts = new Map()
+  if (state.chatDrafts.size <= limit) return
+  // Prefer evicting old empty/cleared entries before any unsent non-empty draft.
+  for (const [id, draft] of Array.from(state.chatDrafts.entries())) {
+    if (state.chatDrafts.size <= limit) return
+    const text = draft && typeof draft.text === 'string' ? draft.text : ''
+    const now = Boolean(draft && draft.now)
+    if (text.trim().length === 0 && !now) {
+      state.chatDrafts.delete(id)
+      if (state.chatDraftVersions instanceof Map) state.chatDraftVersions.delete(id)
+    }
+  }
+  while (state.chatDrafts.size > limit) {
+    const oldest = state.chatDrafts.keys().next().value
+    if (oldest === undefined) break
+    state.chatDrafts.delete(oldest)
+    if (state.chatDraftVersions instanceof Map) state.chatDraftVersions.delete(oldest)
+  }
+}
+
+function saveChatDraft(chatId, patch = {}) {
+  const id = String(chatId || '')
+  if (!id) return
+  if (!(state.chatDrafts instanceof Map)) state.chatDrafts = new Map()
+  if (!(state.chatDraftVersions instanceof Map)) state.chatDraftVersions = new Map()
+  const previous = state.chatDrafts.get(id) || { text: '', now: false }
+  const next = {
+    text: typeof patch.text === 'string' ? patch.text : previous.text,
+    now: patch.now === undefined ? Boolean(previous.now) : patch.now === true,
+  }
+  state.chatDrafts.delete(id)
+  if (next.text.length > 0 || next.now) {
+    state.chatDraftSeq = (Number(state.chatDraftSeq) || 0) + 1
+    state.chatDraftVersions.set(id, state.chatDraftSeq)
+    state.chatDrafts.set(id, next)
+    pruneChatDrafts()
+  } else {
+    if (state.chatDraftVersions instanceof Map) state.chatDraftVersions.delete(id)
+  }
 }
 
 /* ------------------------------------------------------------------ pure helpers (unit-test seam) */
@@ -1658,7 +1723,10 @@ function workerRouteHealthView(health) {
 
 function isNeedsReviewState(card, decision) {
   if (!card) return false
-  const dec = decision
+  const dec =
+    decision && typeof decision === 'object' && decision.decision && typeof decision.decision === 'object'
+      ? decision.decision
+      : decision
   if (!dec) return card.lane === 'needs_confirm'
   if (dec.loaded && !dec.error) return decisionFormsModel(dec.data).length > 0
   if (dec.error) return card.lane === 'needs_confirm' || decisionFormsModel(dec.data).length > 0
@@ -1825,6 +1893,8 @@ function isWriteAction(action) {
     action === 'watchdog-ignore-permanent' ||
     action === 'watchdog-restore-all' ||
     action === 'todo-submit' ||
+    action === 'deny-approval' ||
+    action === 'worker-deny' ||
     action === 'confirm-ok'
   )
 }
@@ -1941,6 +2011,7 @@ function exitDisconnected() {
     clearTimeout(state.reconnectTimer)
     state.reconnectTimer = null
   }
+  invalidateDetailApprovalCache()
   renderApp()
   renderDrawer()
 }
@@ -1986,11 +2057,32 @@ async function attemptReconnect() {
     exitDisconnected()
     renderApp()
     showToast('已重新连接电脑 Orca')
+    if (state.view === 'detail' && state.detail) void loadDetailData()
+    else if (state.view === 'chat' && state.chat) void loadChatMessages({ autoScroll: false })
     startHeartbeat()
   } catch {
     state.reconnectAttempt = Math.min(state.reconnectAttempt + 1, RECONNECT_DELAYS.length - 1)
     scheduleReconnect()
   }
+}
+
+function detailHeartbeatSignature(card, detail) {
+  if (!card || !detail) return ''
+  const dec = detail.decision
+  const decisionSig = dec
+    ? JSON.stringify({
+        data: dec.data || null,
+        waiting: Object.keys(dec.waitingByKey || {}),
+        stale: Object.keys(dec.staleForms || {}),
+        conflicts: Object.keys(dec.conflicts || {}),
+        error: dec.error ? '1' : '0',
+      })
+    : ''
+  return JSON.stringify({
+    card,
+    decisionSig,
+    needsReview: detail.needsReviewRendered === true ? 'A' : 'B',
+  })
 }
 
 async function heartbeatTick() {
@@ -2009,6 +2101,13 @@ async function heartbeatTick() {
     noteSuccess()
     const signature = heartbeat && typeof heartbeat.signature === 'string' ? heartbeat.signature : null
     if (state.lastSignature === null || signature !== state.lastSignature) {
+      const detailBefore =
+        state.view === 'detail' && state.detail && state.openCardId
+          ? {
+              detail: state.detail,
+              signature: detailHeartbeatSignature(findCard(state.openCardId), state.detail),
+            }
+          : null
       try {
         const snapshot = await api('/api/snapshot', { timeout: 4000 })
         state.snapshot = snapshot
@@ -2016,6 +2115,24 @@ async function heartbeatTick() {
         state.error = null
         state.lastSignature = signature
         renderApp()
+        if (state.view === 'detail' && state.detail && state.openCardId) {
+          const detail = state.detail
+          const beforeSig = detailBefore && detailBefore.detail === detail ? detailBefore.signature : ''
+          const card = findCard(detail.cardId)
+          if (card && detail.decision && !detail.decision.submitting) {
+            await loadDecision({ silent: true, preserveOnError: true })
+          }
+          if (state.view === 'detail' && state.detail === detail) {
+            const cardAfter = findCard(detail.cardId)
+            const afterSig = detailHeartbeatSignature(cardAfter, detail)
+            const changed = Boolean(cardAfter) && beforeSig !== afterSig
+            const needsNow = isNeedsReviewState(cardAfter, detail)
+            const brief = detail.orchestratorBrief
+            if (!needsNow && changed && brief && !brief.error && !brief.loading) {
+              await loadOrchestratorBrief({ silent: true })
+            }
+          }
+        }
       } catch (error) {
         if (error.status === 0) noteFailure()
         else if (!state.snapshot) {
@@ -2200,10 +2317,10 @@ function renderHeader() {
   if (state.view === 'detail') {
     const card = findCard(state.openCardId)
     if (!card) {
-      header.innerHTML = `<button class="detail-back" type="button" data-action="back" aria-label="返回看板">${icon('arrow-left', 18)}<span>返回</span></button><div class="detail-head-main"><h1 class="detail-title">任务详情</h1></div>`
+      header.innerHTML = `<button class="detail-back" type="button" data-action="back" aria-label="返回看板">${icon('chevron-left', 20)}<span>返回</span></button><div class="detail-head-main"><h1 class="detail-title">任务详情</h1></div>`
       return
     }
-    if (isNeedsReviewState(card, state.detail && state.detail.decision)) {
+    if (isNeedsReviewState(card, state.detail)) {
       const dec = state.detail && state.detail.decision
       const forms = visibleDecisionForms(card, dec)
       const waiting = new Set(Object.keys((dec && dec.waitingByKey) || {}))
@@ -2228,19 +2345,13 @@ function renderHeader() {
       `
       return
     }
-    const isDone = card.lane === 'done'
-    const finishing = state.finishingCards.has(card.cardId)
+    const statusLabel = DETAIL_STATUS_LABEL[card.lane] || LANE_TITLES[card.lane] || card.lane || ''
     header.innerHTML = `
-      <button class="detail-back" type="button" data-action="back" aria-label="返回看板">${icon('arrow-left', 18)}<span>返回</span></button>
+      <button class="detail-back" type="button" data-action="back" aria-label="返回看板">${icon('chevron-left', 20)}<span>返回</span></button>
       <div class="detail-head-main">
         <h1 class="detail-title" title="${esc(card.title)}">${esc(card.title)}</h1>
-        <span class="status-chip ${LANE_CHIP[card.lane] || ''}">${esc(LANE_TITLES[card.lane] || card.lane)}</span>
+        <span class="status-chip ${LANE_CHIP[card.lane] || ''}" data-role="detail-status-chip">${esc(statusLabel)}</span>
       </div>
-      ${
-        isDone
-          ? `<button class="detail-finish" type="button" data-action="archive-card" data-card-id="${esc(card.cardId)}" data-archived="${card.archived ? '1' : '0'}" data-write="1"${writeDisabled()}${state.archivingCards.has(card.cardId) ? ' disabled' : ''}>${card.archived ? '取消归档' : '归档'}</button>`
-          : `<button class="detail-finish" type="button" data-action="finish-card" data-card-id="${esc(card.cardId)}" data-write="1"${writeDisabled()}${finishing ? ' disabled' : ''}>${finishing ? '预检中…' : '收尾'}</button>`
-      }
     `
     return
   }
@@ -2551,6 +2662,7 @@ function createDecisionSession(chatId) {
       requestSeq: 0,
       activeSubmit: null,
       pollTimer: null,
+      pollFirstTimer: null,
       timeoutTimer: null,
       pollGeneration: 0,
       pollBusy: false,
@@ -2654,18 +2766,13 @@ function createDetailState(card) {
   return {
     cardId: card.cardId,
     chatId: card.orchestratorChatId || '',
-    downstreamOpen: true,
-    followupText: '',
-    followupNow: false,
-    sending: false,
-    messages: { loading: false, loaded: false, error: null, data: null },
-    messagesSeq: 0,
-    expandedTools: new Set(),
+    downstreamOpen: false,
     decision: session.decision,
     needsContext: session.needsContext,
     orchestratorBrief: session.orchestratorBrief,
+    approvals: { entries: new Map() },
     needsReviewRendered: card.lane === 'needs_confirm',
-    autoScrollPending: card.lane !== 'needs_confirm',
+    autoScrollPending: false,
   }
 }
 
@@ -2675,6 +2782,10 @@ function stopDecisionPollForDecision(dec) {
   if (dec.pollTimer) {
     clearInterval(dec.pollTimer)
     dec.pollTimer = null
+  }
+  if (dec.pollFirstTimer) {
+    clearTimeout(dec.pollFirstTimer)
+    dec.pollFirstTimer = null
   }
   if (dec.timeoutTimer) {
     clearTimeout(dec.timeoutTimer)
@@ -2759,12 +2870,15 @@ function decisionDetailClosed(detail) {
       break
     }
   }
-  return resolveDetailClosedModel(
+  const resolved = resolveDetailClosedModel(
     d.decision && d.decision.data,
     nc.data,
     d.messages && d.messages.data,
     sourceClosed,
   )
+  if (resolved) return true
+  const briefData = d.orchestratorBrief && d.orchestratorBrief.data
+  return Boolean(briefData && briefData.closed === true)
 }
 
 function decisionStatusPillHtml(status) {
@@ -2957,19 +3071,30 @@ function renderNeedsContext() {
   zone.innerHTML = needsSourcePanelHtml()
 }
 
+function orchestratorBriefTitleModel(card, detail, needsReview, data) {
+  const botName = orchestratorBriefBotName(data)
+  if (needsReview) return { botName, title: `${botName}最新说明`, isDelivery: false, mode: 'review' }
+  if (card && card.lane === 'needs_confirm') {
+    return { botName, title: '交付总结', isDelivery: true, mode: 'delivery' }
+  }
+  return { botName, title: `${botName}最新说明`, isDelivery: false, mode: 'summary' }
+}
+
 function orchestratorBriefHtml() {
   const detail = state.detail
   const brief = detail && detail.orchestratorBrief
   if (!brief) return ''
   const card = state.openCardId ? findCard(state.openCardId) : null
+  const needsReview = isNeedsReviewState(card, detail)
   const data = brief.data
   const botName = orchestratorBriefBotName(data)
+  const titleModel = orchestratorBriefTitleModel(card, detail, needsReview, data)
   const chatId = (detail && detail.chatId) || (card && card.orchestratorChatId) || ''
   const originAttrs = `data-action="open-origin-chat" data-chat-id="${esc(chatId)}"`
   const refreshLabel = brief.loading ? '刷新中…' : '刷新'
   const refreshDisabled = brief.loading ? ' disabled' : ''
   const entries = data ? orchestratorBriefLatestEntries(data) : []
-  const loadError = data && typeof data.loadError === 'string' ? data.loadError.trim() : ''
+  const loadError = brief.error || (data && typeof data.loadError === 'string' ? data.loadError.trim() : '')
   const countHtml =
     data && entries.length > 0
       ? `<span class="orchestrator-brief__count">${entries.length} 条消息</span>`
@@ -2982,53 +3107,71 @@ function orchestratorBriefHtml() {
   const earlierButton = showEarlierToggle
     ? `<button class="orchestrator-brief__action" type="button" data-action="toggle-orchestrator-earlier" aria-expanded="${brief.earlierOpen ? 'true' : 'false'}">${brief.earlierOpen ? '收起更早对话' : '查看更早对话'}</button>`
     : ''
+  const titleHtml = titleModel.isDelivery
+    ? `<h2 class="orchestrator-brief__title">交付总结</h2><span class="orchestrator-brief__bot-badge" data-role="orchestrator-brief-bot-badge">${esc(botName)}</span>`
+    : `<h2 class="orchestrator-brief__title">${esc(titleModel.title)}</h2>`
   const head = `<div class="orchestrator-brief__head">
       <div class="orchestrator-brief__identity">
         <span class="orchestrator-brief__avatar" aria-hidden="true">${esc(botName.slice(0, 1) || '编')}</span>
-        <h2 class="orchestrator-brief__title">${esc(botName)}最新说明</h2>
+        ${titleHtml}
         ${countHtml}
       </div>
       <div class="orchestrator-brief__actions">${earlierButton}</div>
     </div>`
+  const ariaLabel = titleModel.isDelivery ? `交付总结 · ${botName}` : titleModel.title
+  const sectionAttrs = `class="panel orchestrator-brief" data-role="orchestrator-brief" data-brief-mode="${esc(titleModel.mode)}" aria-label="${esc(ariaLabel)}"`
+  const closed = decisionDetailClosed(detail)
+  const readonlyHtml = closed
+    ? `<div class="orchestrator-brief__readonly" role="status" data-role="orchestrator-brief-readonly">${icon('lock', 14)}<span>该会话已关闭，仅支持查看历史</span></div>`
+    : ''
+  const originButton = `<button class="orchestrator-brief__action" type="button" ${originAttrs}>去原对话 ↗</button>`
+  const errorHtml = loadError
+    ? `<div class="orchestrator-brief__error" role="alert" data-role="orchestrator-brief-error">${icon('warning', 14)}<span>读取最新说明失败：${esc(loadError)}</span><button class="orchestrator-brief__action" type="button" data-action="retry-orchestrator-brief">重试</button></div>`
+    : ''
 
   if (!data) {
-    const stateHtml = brief.error
-      ? `<div class="orchestrator-brief__error" role="alert" data-role="orchestrator-brief-error">${icon('warning', 14)}<span>读取最新说明失败：${esc(brief.error)}</span></div>
-        <div class="orchestrator-brief__state-actions">
-          <button class="orchestrator-brief__action" type="button" data-action="retry-orchestrator-brief">重试</button>
-          <button class="orchestrator-brief__action" type="button" ${originAttrs}>去原对话 ↗</button>
-        </div>`
+    const stateHtml = loadError
+      ? `${errorHtml}${needsReview ? `<div class="orchestrator-brief__state-actions">${originButton}</div>` : ''}`
       : `<div class="orchestrator-brief__state" aria-busy="true">${icon('refresh', 16, 'tf-spin')}<span>正在读取最新说明…</span></div>`
-    return `<section class="panel orchestrator-brief" data-role="orchestrator-brief" aria-label="${esc(botName)}最新说明">
-      ${head}
-      ${stateHtml}
+    return `<section ${sectionAttrs}>
+      ${head}${readonlyHtml}${stateHtml}
     </section>`
   }
 
   const waiting = data.waitingForReply === true
+  const waitingUser = typeof data.latestUserMarkdown === 'string' ? data.latestUserMarkdown.trim() : ''
   const waitingHtml = waiting
     ? `<div class="orchestrator-brief__waiting" role="status" data-role="orchestrator-brief-waiting">
-        ${icon('refresh', 14, 'tf-spin')}
-        <span>已发送最新消息，等待 ${esc(botName)} 回复…</span>
-        <button class="orchestrator-brief__action" type="button" data-action="refresh-orchestrator-brief"${refreshDisabled}>${esc(refreshLabel)}</button>
+        <div class="orchestrator-brief__waiting-row">
+          ${icon('refresh', 14, 'tf-spin')}
+          <span>已发送最新消息，等待 ${esc(botName)} 回复…</span>
+          <button class="orchestrator-brief__action" type="button" data-action="refresh-orchestrator-brief"${refreshDisabled}>${esc(refreshLabel)}</button>
+        </div>
+        ${
+          waitingUser
+            ? `<div class="orchestrator-brief__waiting-quote" data-role="orchestrator-brief-waiting-user">
+                <span class="orchestrator-brief__waiting-label">你的最新发言</span>
+                <div class="md-body needs-source-entry__md">${renderMarkdown(waitingUser)}</div>
+              </div>`
+            : ''
+        }
       </div>`
-    : ''
-  const errorText = brief.error || loadError
-  const errorHtml = errorText
-    ? `<div class="orchestrator-brief__error" role="alert" data-role="orchestrator-brief-error">${icon('warning', 14)}<span>读取最新说明失败：${esc(errorText)}</span><button class="orchestrator-brief__action" type="button" data-action="retry-orchestrator-brief">重试</button></div>`
     : ''
 
   let contentHtml = ''
   if (entries.length === 0 && !loadError) {
+    const emptyText = needsReview
+      ? '暂无可读的回复记录，可刷新重试或去原对话查看。'
+      : `${botName} 暂未输出任务总结，可点击下方进入原对话查看实时消息`
     contentHtml = `<div class="orchestrator-brief__empty" data-role="orchestrator-brief-empty">
-        <p class="orchestrator-brief__empty-text">暂无可读的回复记录，可刷新重试或去原对话查看。</p>
+        <p class="orchestrator-brief__empty-text">${esc(emptyText)}</p>
         <div class="orchestrator-brief__state-actions">
           <button class="orchestrator-brief__action" type="button" data-action="refresh-orchestrator-brief"${refreshDisabled}>${esc(refreshLabel)}</button>
-          <button class="orchestrator-brief__action" type="button" ${originAttrs}>去原对话 ↗</button>
+          ${needsReview ? originButton : ''}
         </div>
       </div>`
   } else if (entries.length > 0) {
-    const collapsed = !brief.expanded
+    const collapsed = needsReview && !brief.expanded
     const entryHtml = entries
       .map(
         (entry) =>
@@ -3039,9 +3182,10 @@ function orchestratorBriefHtml() {
       collapsed && brief.overflowing
         ? `<div class="orchestrator-brief__fade" data-role="orchestrator-brief-fade" aria-hidden="true"></div>`
         : ''
-    const toggleHtml = brief.overflowing
-      ? `<button class="orchestrator-brief__toggle" type="button" data-action="toggle-orchestrator-brief" aria-expanded="${brief.expanded ? 'true' : 'false'}">${brief.expanded ? '收起 ▴' : '展开全文 ▾'}</button>`
-      : ''
+    const toggleHtml =
+      needsReview && brief.overflowing
+        ? `<button class="orchestrator-brief__toggle" type="button" data-action="toggle-orchestrator-brief" aria-expanded="${brief.expanded ? 'true' : 'false'}">${brief.expanded ? '收起 ▴' : '展开全文 ▾'}</button>`
+        : ''
     contentHtml = `<div class="orchestrator-brief__body-wrap">
         <div class="orchestrator-brief__body${collapsed ? ' is-collapsed' : ''}" id="orchestrator-brief-body">${entryHtml}</div>
         ${fadeHtml}
@@ -3080,9 +3224,8 @@ function orchestratorBriefHtml() {
       </div>`
   }
 
-  return `<section class="panel orchestrator-brief" data-role="orchestrator-brief" aria-label="${esc(botName)}最新说明">
-    ${head}
-    ${waitingHtml}${errorHtml}${contentHtml}${earlierHtml}
+  return `<section ${sectionAttrs}>
+    ${head}${readonlyHtml}${waitingHtml}${errorHtml}${contentHtml}${earlierHtml}
   </section>`
 }
 
@@ -3125,8 +3268,11 @@ function orchestratorBriefResizeDebounced() {
 function syncOrchestratorBriefResizeObserver() {
   const detail = state.detail
   const brief = detail && detail.orchestratorBrief
+  const card = detail ? findCard(detail.cardId) : null
+  const needsReview = isNeedsReviewState(card, detail)
   const shouldObserve = Boolean(
     state.view === 'detail' &&
+      needsReview &&
       brief &&
       brief.data &&
       !brief.expanded &&
@@ -3177,15 +3323,34 @@ function renderOrchestratorBrief() {
     zone.innerHTML = ''
     return
   }
+  const previousBody = document.getElementById('orchestrator-brief-body')
+  const previousScrollTop = previousBody ? previousBody.scrollTop : null
+  const previousDetailScroll = document.getElementById('detail-scroll')
+  const previousDetailScrollTop = previousDetailScroll ? previousDetailScroll.scrollTop : null
   zone.innerHTML = orchestratorBriefHtml()
   syncOrchestratorBriefOverflow()
   syncOrchestratorBriefResizeObserver()
+  if (previousScrollTop !== null) {
+    const nextBody = document.getElementById('orchestrator-brief-body')
+    if (nextBody) nextBody.scrollTop = previousScrollTop
+  }
+  if (previousDetailScrollTop !== null) {
+    const nextDetailScroll = document.getElementById('detail-scroll')
+    if (nextDetailScroll) nextDetailScroll.scrollTop = previousDetailScrollTop
+  }
 }
 
 function syncOrchestratorBriefOverflow() {
   const detail = state.detail
   const brief = detail && detail.orchestratorBrief
-  if (!brief || !brief.data || brief.expanded) {
+  const card = detail ? findCard(detail.cardId) : null
+  const needsReview = isNeedsReviewState(card, detail)
+  if (!brief || !brief.data || !needsReview) {
+    if (brief && brief.overflowing) brief.overflowing = false
+    syncOrchestratorBriefResizeObserver()
+    return
+  }
+  if (brief.expanded) {
     syncOrchestratorBriefResizeObserver()
     return
   }
@@ -3226,9 +3391,10 @@ function decisionZoneHtml(card) {
     dec.error && dec.data
       ? `<div class="decision-banner is-error" role="alert" data-role="decision-load-error">${icon('warning', 14)}<span>读取待确认问题失败：${esc(dec.error)}</span><button class="decision-conflict-refresh" type="button" data-action="refresh-decision"${writeDisabled()}>重试</button></div>`
       : ''
-  const closedBanner = decisionDetailClosed(state.detail)
-    ? `<div class="decision-banner is-error" role="status" data-role="decision-closed-banner">${icon('warning', 14)}<span>该会话已关闭，仅支持查看历史</span></div>`
-    : ''
+  const closedBanner =
+    decisionDetailClosed(state.detail) && isNeedsReviewState(card, state.detail)
+      ? `<div class="decision-banner is-error" role="status" data-role="decision-closed-banner">${icon('warning', 14)}<span>该会话已关闭，仅支持查看历史</span></div>`
+      : ''
   if (forms.length === 0) return confirmedBanner + cachedErrorBanner + closedBanner
   const hasConflicts = Object.keys(dec.conflicts || {}).length > 0
   const batchRefresh =
@@ -3253,9 +3419,18 @@ function renderDecisionZone() {
   if (!zone) return
   const card = findCard(state.openCardId)
   if (!card) return
+  if (isImeCompositionActive()) {
+    imeComposition.pendingDecision = true
+    return
+  }
+  imeComposition.pendingDecision = false
+  const captured = captureScrollAndFocus()
   zone.innerHTML = decisionZoneHtml(card)
   renderHeader()
   renderFooter()
+  renderNeedsApprovalZone()
+  if (state.detail && isNeedsReviewState(card, state.detail)) scheduleDetailApprovals(state.detail, card)
+  restoreScrollAndFocus(captured, { chat: false })
 }
 
 function formatMessageText(text) {
@@ -3266,7 +3441,7 @@ function messageEntriesHtml(messages, options = {}) {
   if (!messages) return `<div class="state-inline">正在等待对话数据…</div>`
   const keyPrefix = options.keyPrefix || 'chat'
   const expandedTools = options.expandedTools || new Set()
-  const retryAction = options.retryAction || 'refresh-messages'
+  const retryAction = options.retryAction || 'chat-refresh'
   if (messages.loading && !messages.loaded) {
     return `<div class="state-inline">${icon('refresh', 16, 'tf-spin')} 正在加载最近对话…</div>`
   }
@@ -3320,23 +3495,487 @@ function messageEntriesHtml(messages, options = {}) {
   return `${limitedHtml}${closedBanner}${rows}`
 }
 
-function chatListHtml() {
+const imeComposition = {
+  composing: false,
+  target: null,
+  pendingFooter: false,
+  pendingDetail: false,
+  pendingDecision: false,
+  flushing: false,
+}
+
+function isImeComposing() {
+  return imeComposition.composing === true
+}
+
+function isImeCompositionActive() {
+  if (imeComposition.flushing) return false
+  if (isImeComposing()) return true
+  const active = activeTextInputElement()
+  return Boolean(
+    active &&
+      (active.isComposing === true || (active.dataset && active.dataset.composing === '1')),
+  )
+}
+
+function activeTextInputElement() {
+  const active = typeof document.activeElement !== 'undefined' ? document.activeElement : null
+  if (!active || typeof active !== 'object') return null
+  const tag = typeof active.tagName === 'string' ? active.tagName.toLowerCase() : ''
+  if (tag !== 'input' && tag !== 'textarea') return null
+  return active
+}
+
+function activeInputInElement(container, active) {
+  if (!container || !active) return false
+  if (typeof container.contains === 'function') {
+    try {
+      if (container.contains(active)) return true
+    } catch (error) {
+      // Fall back to HTML/id matching for mock or detached elements.
+    }
+  }
+  const html = typeof container.innerHTML === 'string' ? container.innerHTML : ''
+  if (!html) return false
+  if (typeof active.id === 'string' && active.id && html.includes(`id="${active.id}"`)) return true
+  const role = active.dataset && active.dataset.role ? String(active.dataset.role) : ''
+  if (role && html.includes(`data-role="${role}"`)) return true
+  return false
+}
+
+function shouldDeferImeRebuild(container) {
+  if (!isImeComposing()) return false
+  const active = activeTextInputElement()
+  if (!active) return false
+  return activeInputInElement(container, active)
+}
+
+function handleCompositionStart(event) {
+  const target = event && event.target && typeof event.target === 'object' ? event.target : activeTextInputElement()
+  imeComposition.composing = true
+  imeComposition.target = target || null
+  if (target && target.dataset) target.dataset.composing = '1'
+}
+
+function flushImeCompositionPending() {
+  const pendingDetail = imeComposition.pendingDetail
+  const pendingDecision = imeComposition.pendingDecision
+  const pendingFooter = imeComposition.pendingFooter
+  imeComposition.pendingDetail = false
+  imeComposition.pendingDecision = false
+  imeComposition.pendingFooter = false
+  if (pendingDetail) renderApp()
+  else if (pendingDecision) renderDecisionZone()
+  else if (pendingFooter) renderFooter()
+}
+
+function resetImeComposition({ flush = true } = {}) {
+  const target = imeComposition.target
+  imeComposition.composing = false
+  imeComposition.target = null
+  if (target && target.dataset && target.dataset.composing) {
+    try {
+      delete target.dataset.composing
+    } catch (error) {
+      target.dataset.composing = ''
+    }
+  }
+  if (flush) {
+    imeComposition.flushing = true
+    try {
+      flushImeCompositionPending()
+    } finally {
+      imeComposition.flushing = false
+    }
+  } else {
+    imeComposition.pendingFooter = false
+    imeComposition.pendingDetail = false
+    imeComposition.pendingDecision = false
+  }
+}
+
+function handleCompositionEnd() {
+  if (
+    !imeComposition.composing &&
+    !imeComposition.pendingFooter &&
+    !imeComposition.pendingDetail &&
+    !imeComposition.pendingDecision
+  ) {
+    return
+  }
+  resetImeComposition({ flush: true })
+}
+
+function handleImeFocusIn(event) {
+  if (!imeComposition.composing) return
+  const target = event && event.target && typeof event.target === 'object' ? event.target : null
+  if (target && target === imeComposition.target) return
+  resetImeComposition({ flush: true })
+}
+
+function handleImeBlur() {
+  if (!imeComposition.composing) return
+  resetImeComposition({ flush: true })
+}
+
+function handleImePageUnload() {
+  resetImeComposition({ flush: false })
+}
+
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('compositionstart', handleCompositionStart, true)
+  document.addEventListener('compositionend', handleCompositionEnd, true)
+  document.addEventListener('focusin', handleImeFocusIn, true)
+  document.addEventListener('blur', handleImeBlur, true)
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('pagehide', handleImePageUnload)
+  window.addEventListener('beforeunload', handleImePageUnload)
+}
+
+function captureScrollAndFocus() {
+  const active = typeof document.activeElement !== 'undefined' ? document.activeElement : null
+  let focus = null
+  if (active && typeof active === 'object') {
+    const tag = typeof active.tagName === 'string' ? active.tagName.toLowerCase() : ''
+    if (tag === 'input' || tag === 'textarea') {
+      const isComposing =
+        !imeComposition.flushing &&
+        (active.isComposing === true || isImeComposing() || (active.dataset && active.dataset.composing === '1'))
+      const id = typeof active.id === 'string' ? active.id : ''
+      let selector = ''
+      if (!id && active.dataset && active.dataset.role) {
+        selector = `[data-role="${String(active.dataset.role)}"]`
+        if (active.dataset.formKey) selector += `[data-form-key="${String(active.dataset.formKey)}"]`
+        if (active.dataset.q !== undefined && active.dataset.q !== '') selector += `[data-q="${String(active.dataset.q)}"]`
+      }
+      focus = {
+        id,
+        selector,
+        selectionStart: typeof active.selectionStart === 'number' ? active.selectionStart : null,
+        selectionEnd: typeof active.selectionEnd === 'number' ? active.selectionEnd : null,
+        value: typeof active.value === 'string' ? active.value : '',
+        isComposing,
+      }
+    }
+  }
+  const detailScroller = document.getElementById('detail-scroll')
+  const briefBody = document.getElementById('orchestrator-brief-body')
+  const chatScroller = document.getElementById('chat-scroll')
+  return {
+    detailScrollTop: detailScroller ? detailScroller.scrollTop : null,
+    briefScrollTop: briefBody ? briefBody.scrollTop : null,
+    chatScrollTop: chatScroller ? chatScroller.scrollTop : null,
+    focus,
+  }
+}
+
+function restoreScrollAndFocus(captured, options = {}) {
+  if (!captured) return
+  if (options.detail !== false) {
+    const detailScroller = document.getElementById('detail-scroll')
+    if (detailScroller) {
+      if (options.detailAutoScroll === true) detailScroller.scrollTop = detailScroller.scrollHeight
+      else if (typeof captured.detailScrollTop === 'number') detailScroller.scrollTop = captured.detailScrollTop
+    }
+    const briefBody = document.getElementById('orchestrator-brief-body')
+    if (briefBody && typeof captured.briefScrollTop === 'number') {
+      briefBody.scrollTop = captured.briefScrollTop
+    }
+  }
+  if (options.chat !== false) {
+    const chatScroller = document.getElementById('chat-scroll')
+    if (chatScroller) {
+      if (options.chatAutoScroll === true) chatScroller.scrollTop = chatScroller.scrollHeight
+      else if (typeof captured.chatScrollTop === 'number') chatScroller.scrollTop = captured.chatScrollTop
+    }
+  }
+  const focus = captured.focus
+  if (!focus || options.focus === false) return
+  if (focus.isComposing || isImeComposing()) return
+  let el = null
+  if (focus.id && typeof document.getElementById === 'function') el = document.getElementById(focus.id)
+  else if (focus.selector && typeof document.querySelector === 'function') {
+    try {
+      el = document.querySelector(focus.selector)
+    } catch (error) {
+      el = null
+    }
+  }
+  if (!el || typeof el.focus !== 'function') return
+  if (
+    typeof focus.value === 'string' &&
+    typeof el.value === 'string' &&
+    options.restoreValue !== false &&
+    el.value !== focus.value
+  ) {
+    el.value = focus.value
+  }
+  el.focus()
+  if (
+    typeof el.setSelectionRange === 'function' &&
+    typeof focus.selectionStart === 'number' &&
+    typeof focus.selectionEnd === 'number'
+  ) {
+    try {
+      el.setSelectionRange(focus.selectionStart, focus.selectionEnd)
+    } catch (error) {
+      // Ignore selection restore on input types that do not support it.
+    }
+  }
+}
+
+function detailApprovalCandidates(card) {
+  const out = []
+  const seen = new Set()
+  const add = (raw, participant) => {
+    if (!raw) return
+    const dispatchId = String(raw.dispatchId || raw.nodeId || '')
+      .trim()
+      .replace(/^worker:/, '')
+    if (!dispatchId || seen.has(dispatchId)) return
+    const rawState = String(raw.state || raw.status || '')
+      .trim()
+      .toLowerCase()
+    if (rawState !== 'waiting' && rawState !== 'blocked') return
+    seen.add(dispatchId)
+    const participantName = participant && participant.botName ? participant.botName : ''
+    const rawRevision =
+      raw.revision !== undefined && raw.revision !== null
+        ? raw.revision
+        : raw.updatedAt !== undefined && raw.updatedAt !== null
+          ? raw.updatedAt
+          : raw.lastActivityAt !== undefined && raw.lastActivityAt !== null
+            ? raw.lastActivityAt
+            : ''
+    out.push({
+      dispatchId,
+      state: rawState,
+      title: String(raw.title || raw.agent || participantName || dispatchId),
+      ownerBotName: String(raw.ownerBotName || participantName || ''),
+      revision: String(rawRevision),
+    })
+  }
+  const participants = Array.isArray(card && card.participants) ? card.participants : []
+  for (const participant of participants) {
+    for (const worker of participantDirectWorkers(card, participant)) add(worker, participant)
+    for (const worker of Array.isArray(participant.activeWorkers) ? participant.activeWorkers : []) {
+      add(worker, participant)
+    }
+  }
+  for (const entry of Array.isArray(card && card.embeddedNodes) ? card.embeddedNodes : []) {
+    if (!entry || entry.kind !== 'worker') continue
+    add(
+      {
+        dispatchId: entry.nodeId,
+        state: entry.status,
+        title: entry.title || entry.botName || entry.agent,
+        ownerBotName: entry.botName || '',
+        revision: entry.revision !== undefined ? entry.revision : entry.updatedAt,
+      },
+      null,
+    )
+  }
+  for (const worker of Array.isArray(card && card.workers) ? card.workers : []) add(worker, null)
+  return out
+}
+
+function detailApprovalSignature(candidate, card) {
+  const cardRevision =
+    card && typeof card === 'object'
+      ? card.revision !== undefined && card.revision !== null
+        ? card.revision
+        : card.updatedAt !== undefined && card.updatedAt !== null
+          ? card.updatedAt
+          : ''
+      : ''
+  const snapshotRevision =
+    state.snapshot && typeof state.snapshot === 'object'
+      ? state.snapshot.revision !== undefined && state.snapshot.revision !== null
+        ? state.snapshot.revision
+        : state.snapshot.snapshotRevision !== undefined && state.snapshot.snapshotRevision !== null
+          ? state.snapshot.snapshotRevision
+          : ''
+      : ''
+  return JSON.stringify({
+    dispatchId: candidate.dispatchId,
+    state: candidate.state,
+    title: candidate.title,
+    ownerBotName: candidate.ownerBotName,
+    revision: candidate.revision || '',
+    cardRevision,
+    snapshotRevision,
+  })
+}
+
+function invalidateDetailApprovalCache(dispatchId = '') {
   const detail = state.detail
-  if (!detail) return ''
-  return messageEntriesHtml(detail.messages, { keyPrefix: detail.cardId, expandedTools: detail.expandedTools, retryAction: 'refresh-messages' })
+  if (!detail || !detail.approvals || !(detail.approvals.entries instanceof Map)) return
+  const id = String(dispatchId || '')
+  if (id) detail.approvals.entries.delete(id)
+  else detail.approvals.entries.clear()
 }
 
-function renderChatSection() {
-  const list = document.getElementById('chat-list')
-  if (!list) return
-  list.innerHTML = chatListHtml()
-  updateFooterState()
+function refetchDetailApprovals() {
+  const detail = state.detail
+  if (!detail || !detail.approvals) return
+  if (state.view !== 'detail' || state.disconnected || decisionDetailClosed(detail)) return
+  const card = findCard(detail.cardId)
+  if (card) scheduleDetailApprovals(detail, card)
 }
 
-function scrollDetailToBottom() {
-  const scroller = document.getElementById('detail-scroll')
-  if (scroller) scroller.scrollTop = scroller.scrollHeight
-  if (state.detail) state.detail.autoScrollPending = false
+function needsApprovalZoneHtml(card) {
+  const detail = state.detail
+  if (!detail || !detail.approvals) return ''
+  const candidates = detailApprovalCandidates(card)
+  if (candidates.length === 0) return ''
+  const approvalWriteDisabled = decisionDetailClosed(detail) || state.disconnected ? ' disabled' : ''
+  const rows = []
+  for (const candidate of candidates) {
+    const entry = detail.approvals.entries.get(candidate.dispatchId)
+    if (!entry || entry.loading || !entry.loaded) continue
+    if (entry.approvalId) {
+      rows.push(`<div class="needs-approval-row" data-dispatch-id="${esc(candidate.dispatchId)}">
+        <span>${esc(entry.title || candidate.title)}：权限请求待处理</span>
+        <button class="btn danger chat-approval-deny" type="button" data-action="deny-approval" data-approval-id="${esc(entry.approvalId)}" data-dispatch-id="${esc(candidate.dispatchId)}" data-worker-title="${esc(entry.title || candidate.title)}" data-write="1"${approvalWriteDisabled}>拒绝并说明原因</button>
+      </div>`)
+    } else {
+      rows.push(`<div class="needs-approval-row" data-dispatch-id="${esc(candidate.dispatchId)}"><span>${esc(entry.title || candidate.title)}：前往 Orca 窗口处理</span></div>`)
+    }
+  }
+  if (rows.length === 0) return ''
+  return `<section class="needs-approvals panel" data-role="needs-approvals" role="status" aria-label="待处理审批">${rows.join('')}</section>`
+}
+
+function renderNeedsApprovalZone() {
+  const zone = document.getElementById('needs-approval-zone')
+  if (!zone) return
+  const card = findCard(state.openCardId)
+  if (!card || !state.detail || !isNeedsReviewState(card, state.detail)) {
+    zone.innerHTML = ''
+    return
+  }
+  const candidates = detailApprovalCandidates(card)
+  const candidateIds = new Set(candidates.map((candidate) => candidate.dispatchId))
+  const candidatesKey = Array.from(candidateIds).sort().join('\u0000')
+  if (state.detail.approvals && state.detail.approvals.entries instanceof Map) {
+    const approvals = state.detail.approvals
+    const entries = approvals.entries
+    if (typeof approvals.candidatesKey === 'string' && approvals.candidatesKey !== candidatesKey) {
+      entries.clear()
+    }
+    approvals.candidatesKey = candidatesKey
+    for (const dispatchId of Array.from(entries.keys())) {
+      if (!candidateIds.has(dispatchId)) entries.delete(dispatchId)
+    }
+    for (const candidate of candidates) {
+      const entry = entries.get(candidate.dispatchId)
+      if (
+        entry &&
+        typeof entry.signature === 'string' &&
+        entry.signature !== detailApprovalSignature(candidate, card)
+      ) {
+        entries.delete(candidate.dispatchId)
+      }
+    }
+  }
+  zone.innerHTML = needsApprovalZoneHtml(card)
+}
+
+function scheduleDetailApprovals(detail, card) {
+  if (!detail || !detail.approvals || state.disconnected) return
+  if (state.view !== 'detail' || state.detail !== detail || !card) return
+  if (!isNeedsReviewState(card, detail) || decisionDetailClosed(detail)) return
+  if (typeof queueMicrotask === 'function') {
+    queueMicrotask(() => ensureDetailApprovals(detail, card))
+  } else {
+    void Promise.resolve().then(() => ensureDetailApprovals(detail, card))
+  }
+}
+
+function ensureDetailApprovals(detail, card) {
+  if (!detail || !detail.approvals || state.disconnected) return
+  if (state.view !== 'detail' || state.detail !== detail || !card) return
+  if (!isNeedsReviewState(card, detail) || decisionDetailClosed(detail)) return
+  const candidates = detailApprovalCandidates(card)
+  const candidateIds = new Set(candidates.map((candidate) => candidate.dispatchId))
+  const candidatesKey = Array.from(candidateIds).sort().join('\u0000')
+  if (
+    typeof detail.approvals.candidatesKey === 'string' &&
+    detail.approvals.candidatesKey !== candidatesKey
+  ) {
+    detail.approvals.entries.clear()
+  }
+  detail.approvals.candidatesKey = candidatesKey
+  for (const dispatchId of Array.from(detail.approvals.entries.keys())) {
+    if (!candidateIds.has(dispatchId)) detail.approvals.entries.delete(dispatchId)
+  }
+  for (const candidate of candidates) {
+    const signature = detailApprovalSignature(candidate, card)
+    const existing = detail.approvals.entries.get(candidate.dispatchId)
+    if (existing && existing.signature === signature) {
+      existing.title = candidate.title
+      existing.state = candidate.state
+      if (existing.loading || existing.loaded) continue
+    }
+    const entry = {
+      dispatchId: candidate.dispatchId,
+      title: candidate.title,
+      state: candidate.state,
+      signature,
+      approvalId: null,
+      loading: true,
+      loaded: false,
+      error: null,
+    }
+    detail.approvals.entries.set(candidate.dispatchId, entry)
+    void (async () => {
+      try {
+        const data = await api(`/api/worker/${encodeURIComponent(candidate.dispatchId)}/approval`, {
+          timeout: 10000,
+        })
+        if (state.view !== 'detail' || state.detail !== detail) return
+        if (detail.approvals.entries.get(candidate.dispatchId) !== entry) return
+        const approvalId =
+          data && data.ok && typeof data.approvalId === 'string' ? data.approvalId.trim() : ''
+        entry.approvalId = approvalId || null
+        entry.loading = false
+        entry.loaded = true
+        entry.error = null
+      } catch (error) {
+        if (state.view !== 'detail' || state.detail !== detail) return
+        if (detail.approvals.entries.get(candidate.dispatchId) !== entry) return
+        entry.approvalId = null
+        entry.loading = false
+        entry.loaded = true
+        entry.error = (error && error.message) || '读取权限请求失败'
+        if (error && error.status === 0) noteFailure()
+      }
+      if (state.view !== 'detail' || state.detail !== detail) return
+      renderDetailMain({ preserveScroll: true })
+      renderNeedsApprovalZone()
+    })()
+  }
+}
+
+function detailMetaStripHtml(card) {
+  const items = []
+  if (card.archived) items.push('<span class="detail-meta__item">已归档</span>')
+  const time = waitLabel(card)
+  if (time) items.push(`<span class="detail-meta__item">${esc(time)}</span>`)
+  if (card.lane === 'blocked') {
+    const reason =
+      (typeof card.activityText === 'string' && card.activityText.trim()) ||
+      (typeof card.subStatus === 'string' && card.subStatus.trim() && card.subStatus.trim() !== '异常阻塞'
+        ? card.subStatus.trim()
+        : '')
+    if (reason) {
+      items.push(`<span class="detail-meta__item is-blocked">${icon('warning', 13)}<span>${esc(reason)}</span></span>`)
+    }
+  }
+  const cleanup = cleanupStripHtml(card)
+  if (items.length === 0 && !cleanup) return ''
+  return `<div class="detail-meta-strip" data-role="detail-meta-strip">${items.join('')}${cleanup}</div>`
 }
 
 function renderDetailMain({ preserveScroll = true } = {}) {
@@ -3353,47 +3992,20 @@ function renderDetailMain({ preserveScroll = true } = {}) {
     return
   }
   const detail = state.detail
+  const captured = captureScrollAndFocus()
   const participants = Array.isArray(card.participants) ? card.participants : []
   const project = (card.projects || [])[0]
+  const activeDownstream = activeParticipants(participants)
+  const workerCount =
+    Number(card.activeWorkerCount) ||
+    participants.reduce((sum, p) => sum + participantDirectWorkerCount(card, p), 0)
+  const downstreamSummary =
+    activeDownstream.length > 0
+      ? `${activeDownstream.length} 个活跃${workerCount > 0 ? ` · ${workerCount} Worker` : ''}`
+      : '暂无活跃'
   const downstreamRows =
     participants.length > 0
-      ? participants
-          .map((p) => {
-            const status = String(p.status || 'idle')
-            const needsYou = isNeedsYouStatusModel(status)
-            const tone =
-              status === 'working'
-                ? 'is-working'
-                : needsYou
-                  ? 'is-confirm'
-                  : status === 'blocked' || status === 'failed'
-                    ? 'is-blocked'
-                    : status === 'done'
-                      ? 'is-done'
-                      : ''
-            const dotClass =
-              status === 'working'
-                ? 'dot-working'
-                : needsYou
-                  ? 'dot-confirm'
-                  : status === 'blocked' || status === 'failed'
-                    ? 'dot-blocked'
-                    : status === 'done'
-                      ? 'dot-success'
-                      : 'dot-idle'
-            const directCount = participantDirectWorkerCount(card, p)
-            const statusText = `${FLOW_STATUS_LABEL[status] || (needsYou ? FLOW_STATUS_LABEL.needs_you : status)}${directCount > 0 ? ` · ${directCount} Worker` : ''}`
-            return `<div class="downstream-item" data-action="open-bot-chat" data-card-id="${esc(card.cardId)}" data-chat-id="${esc(p.chatId || '')}" data-bot-id="${esc(p.botId || '')}" data-bot-name="${esc(p.botName || '下游 Bot')}" role="button" tabindex="0" title="${esc(p.activityText || '')}">
-              <div class="downstream-item__main">
-                <span class="dot dot--sm ${dotClass}"></span>
-                ${avatarHtml(p.avatar, p.botName, 'tf-avatar--sm')}
-                <span class="downstream-item__name">${esc(p.botName || '下游 Bot')}</span>
-              </div>
-              <span class="downstream-item__status ${tone}">${esc(statusText)}</span>
-              <span class="downstream-item__go">${icon('chevron-right', 14)}</span>
-            </div>`
-          })
-          .join('')
+      ? participants.map((p) => botBranchHtml(card, p)).join('')
       : `<div class="empty-inline">暂无下游 Bot</div>`
 
   const metaHtml = `<div class="card__meta">
@@ -3402,48 +4014,55 @@ function renderDetailMain({ preserveScroll = true } = {}) {
     <span class="card__time${card.lane === 'needs_confirm' ? ' is-confirm' : ''}">${esc(waitLabel(card))}</span>
   </div>`
 
-  const needsReview = isNeedsReviewState(card, state.detail && state.detail.decision)
+  const needsReview = isNeedsReviewState(card, state.detail)
   const hasDecisionUi = needsReview || hasDecisionForms(card)
   detail.needsReviewRendered = needsReview
-  const chatSectionHtml = needsReview
-    ? ''
-    : `<section class="chat-section" id="chat-section">
-      <div class="chat-head"><h3>最近对话</h3></div>
-      <div id="chat-list" class="chat-list">${chatListHtml()}</div>
-    </section>`
-  const html = `<div class="detail-scroll tf-scroll${hasDecisionUi ? ' has-decision' : ''}" id="detail-scroll">
-    <p class="detail-title-text">${esc(card.title)}</p>
-    ${metaHtml}
-    ${cleanupStripHtml(card)}
-    <section class="panel">
-      <button class="panel__head" type="button" data-action="toggle-downstream" aria-expanded="${detail.downstreamOpen ? 'true' : 'false'}">
-        <span>关联下游 (${participants.length})</span>
-        ${icon('chevron-right', 15)}
-      </button>
-      <div class="downstream-list" id="downstream-list"${detail.downstreamOpen ? '' : ' hidden'}>${downstreamRows}</div>
-    </section>
-    <div id="needs-context-zone">${needsSourcePanelHtml()}</div>
-    ${needsReview ? `<div id="orchestrator-brief-zone">${orchestratorBriefHtml()}</div>` : ''}
-    <div id="decision-zone">${decisionZoneHtml(card)}</div>
-    ${chatSectionHtml}
+  const summaryZoneHtml = `<div id="orchestrator-brief-zone">${orchestratorBriefHtml()}</div>`
+  const decisionZoneStr = `<div id="decision-zone">${decisionZoneHtml(card)}</div>`
+  const needsContextStr = `<div id="needs-context-zone">${needsSourcePanelHtml()}</div>`
+  const approvalZoneStr = `<div id="needs-approval-zone">${needsReview ? needsApprovalZoneHtml(card) : ''}</div>`
+  const downstreamPanel = `<section class="panel downstream-panel">
+    <button class="panel__head" type="button" data-action="toggle-downstream" aria-expanded="${detail.downstreamOpen ? 'true' : 'false'}">
+      <span class="panel__head-main">关联下游 (${participants.length})</span>
+      <span class="downstream-panel__summary" data-role="downstream-summary">${esc(downstreamSummary)}</span>
+      ${icon('chevron-right', 15)}
+    </button>
+    <div class="downstream-list" id="downstream-list"${detail.downstreamOpen ? '' : ' hidden'}>${downstreamRows}</div>
+  </section>`
+  const html = `<div class="detail-scroll tf-scroll${hasDecisionUi ? ' has-decision' : ''}" id="detail-scroll" data-detail-state="${needsReview ? 'review' : 'summary'}">
     ${
-      card.lane === 'done'
-        ? `<div class="detail-actions"><button class="btn secondary" type="button" data-action="${card.archived ? 'unarchive-card' : 'archive-card'}" data-card-id="${esc(card.cardId)}" data-archived="${card.archived ? '1' : '0'}" data-write="1"${writeDisabled()}${state.archivingCards.has(card.cardId) ? ' disabled' : ''}>${state.archivingCards.has(card.cardId) ? '处理中…' : card.archived ? '取消归档' : '归档此任务'}</button><button class="btn secondary" type="button" data-action="back">返回看板</button></div>`
-        : `<div class="detail-actions"><button class="btn secondary" type="button" data-action="finish-card" data-card-id="${esc(card.cardId)}" data-write="1"${writeDisabled()}${state.finishingCards.has(card.cardId) ? ' disabled' : ''}>${state.finishingCards.has(card.cardId) ? '预检中…' : '✓ 完成收尾'}</button><button class="btn secondary" type="button" data-action="back">返回看板</button></div>`
+      needsReview
+        ? `<p class="detail-title-text">${esc(card.title)}</p>${metaHtml}${cleanupStripHtml(card)}`
+        : detailMetaStripHtml(card)
+    }
+    ${summaryZoneHtml}
+    ${
+      needsReview
+        ? `${needsContextStr}${decisionZoneStr}${approvalZoneStr}${downstreamPanel}`
+        : `${downstreamPanel}${decisionZoneStr}${needsContextStr}`
     }
   </div>`
 
-  const previous = preserveScroll ? document.getElementById('detail-scroll') : null
-  const previousScroll = previous ? previous.scrollTop : 0
-  root.innerHTML = html
-  const next = document.getElementById('detail-scroll')
-  if (next) {
-    if (detail.autoScrollPending) next.scrollTop = next.scrollHeight
-    else next.scrollTop = previousScroll
+  if (shouldDeferImeRebuild(root)) {
+    imeComposition.pendingDetail = true
+    return
   }
-  detail.autoScrollPending = false
+  root.innerHTML = html
   syncOrchestratorBriefOverflow()
   syncOrchestratorBriefResizeObserver()
+  restoreScrollAndFocus(captured, {
+    chat: false,
+    detail: preserveScroll,
+    detailAutoScroll: Boolean(detail.autoScrollPending),
+  })
+  detail.autoScrollPending = false
+  if (needsReview) scheduleDetailApprovals(detail, card)
+}
+
+function deferImeFooterRebuild(footer) {
+  if (!shouldDeferImeRebuild(footer)) return false
+  imeComposition.pendingFooter = true
+  return true
 }
 
 function renderFooter() {
@@ -3455,7 +4074,7 @@ function renderFooter() {
     const dec = detail && detail.decision
     const decisionScroller = document.getElementById('detail-scroll')
     const forms = visibleDecisionForms(card, dec)
-    if (isNeedsReviewState(card, state.detail && state.detail.decision) || forms.length > 0) {
+    if (isNeedsReviewState(card, state.detail) || forms.length > 0) {
       const waitingKeys = new Set(Object.keys((dec && dec.waitingByKey) || {}))
       const staleKeys = new Set(Object.keys((dec && dec.staleForms) || {}))
       const closed = decisionDetailClosed(detail)
@@ -3477,6 +4096,8 @@ function renderFooter() {
       if (footer.dataset.signature === signature && footer.querySelector('.decision-submit')) {
         return
       }
+      if (deferImeFooterRebuild(footer)) return
+      const captured = captureScrollAndFocus()
       footer.dataset.signature = signature
       footer.innerHTML = `<div class="decision-footer">
         <p class="decision-footer__hint">可仅提交已填项，其余保留待确认</p>
@@ -3484,6 +4105,7 @@ function renderFooter() {
         <button class="btn primary decision-submit" type="button" data-action="submit-decision" data-write="1"${footerState.disabled ? ' disabled' : ''}>${esc(footerState.label)}</button>
       </div>`
       updateFooterState()
+      restoreScrollAndFocus(captured, { detail: false, chat: false })
       return
     }
     if (decisionScroller) decisionScroller.classList.remove('has-decision')
@@ -3494,19 +4116,40 @@ function renderFooter() {
       footer.dataset.signature = ''
       return
     }
-    const signature = `detail:${card.cardId}:${chatId}`
-    if (footer.dataset.signature === signature && footer.innerHTML) {
+    const closed = decisionDetailClosed(detail)
+    if (card.lane === 'done') {
+      const signature = `detail-done:${card.cardId}:${chatId}:${closed ? '1' : '0'}:${state.disconnected ? '1' : '0'}:${card.archived ? '1' : '0'}`
+      if (footer.dataset.signature === signature && footer.querySelector('.detail-footer-actions')) {
+        updateFooterState()
+        return
+      }
+      if (deferImeFooterRebuild(footer)) return
+      const captured = captureScrollAndFocus()
+      footer.hidden = false
+      footer.dataset.signature = signature
+      footer.innerHTML = `<div class="detail-footer-actions is-single">
+        <button class="btn primary detail-enter-chat" type="button" data-action="open-origin-chat" data-chat-id="${esc(chatId)}" data-role="detail-enter-chat">进入原对话 ↗</button>
+      </div>`
+      updateFooterState()
+      restoreScrollAndFocus(captured, { detail: false, chat: false })
+      return
+    }
+    const finishing = state.finishingCards.has(card.cardId)
+    const signature = `detail-summary:${card.cardId}:${chatId}:${card.lane}:${finishing ? '1' : '0'}:${closed ? '1' : '0'}:${state.disconnected ? '1' : '0'}:${card.archived ? '1' : '0'}`
+    if (footer.dataset.signature === signature && footer.querySelector('.detail-footer-actions')) {
       updateFooterState()
       return
     }
+    if (deferImeFooterRebuild(footer)) return
+    const captured = captureScrollAndFocus()
     footer.hidden = false
     footer.dataset.signature = signature
-    footer.innerHTML = `<form class="followup-form" id="followup-form" autocomplete="off">
-      <input class="followup-input" id="followup-input" type="text" placeholder="给编排助手发追问或指令…" value="${esc(state.detail.followupText || '')}" aria-label="给编排助手发追问或指令">
-      <button class="followup-send" type="submit" data-write="1">发送</button>
-      <label class="followup-now"><input type="checkbox" id="followup-now" data-role="followup-now"${state.detail.followupNow ? ' checked' : ''}><span class="followup-now__text">立即插队<span class="followup-now__hint">不等待当前回合结束，立刻插入发送</span></span></label>
-    </form>`
+    footer.innerHTML = `<div class="detail-footer-actions">
+      <button class="btn primary detail-enter-chat" type="button" data-action="open-origin-chat" data-chat-id="${esc(chatId)}" data-role="detail-enter-chat">进入原对话 ↗</button>
+      <button class="btn secondary detail-finish" type="button" data-action="finish-card" data-card-id="${esc(card.cardId)}" data-write="1" data-role="detail-finish"${writeDisabled()}${finishing ? ' disabled' : ''}>${finishing ? '预检中…' : '✓ 完成收尾'}</button>
+    </div>`
     updateFooterState()
+    restoreScrollAndFocus(captured, { detail: false, chat: false })
     return
   }
   if (state.view === 'chat' && state.chat && state.chat.chatId) {
@@ -3516,6 +4159,8 @@ function renderFooter() {
       updateFooterState()
       return
     }
+    if (deferImeFooterRebuild(footer)) return
+    const captured = captureScrollAndFocus()
     footer.hidden = false
     footer.dataset.signature = signature
     footer.innerHTML = `<form class="followup-form" id="followup-form" autocomplete="off">
@@ -3524,12 +4169,14 @@ function renderFooter() {
       <label class="followup-now"><input type="checkbox" id="followup-now" data-role="followup-now"${chat.followupNow ? ' checked' : ''}><span class="followup-now__text">立即插队<span class="followup-now__hint">不等待当前回合结束，立刻插入发送</span></span></label>
     </form>`
     updateFooterState()
+    restoreScrollAndFocus(captured, { detail: false, chat: false })
     return
   }
   if (state.view === 'worker' && state.worker) {
     const worker = state.worker
     const signature = `worker:${worker.dispatchId}:${worker.ownerChatId}:${worker.ownerBotName}`
     if (footer.dataset.signature !== signature || !footer.querySelector('.worker-jump')) {
+      if (deferImeFooterRebuild(footer)) return
       footer.hidden = false
       footer.dataset.signature = signature
       const owner = worker.ownerBotName ? `（${worker.ownerBotName}）` : ''
@@ -3617,6 +4264,7 @@ function renderChatView() {
     root.innerHTML = `<div class="state-panel"><span class="state-panel__icon">${icon('warning', 20)}</span><h2 class="state-panel__title">对话不存在</h2><button class="btn primary" type="button" data-action="back">返回看板</button></div>`
     return
   }
+  const captured = captureScrollAndFocus()
   const card = findCard(chat.cardId)
   const switcher = sessionSwitcherHtml(card, { kind: 'bot', chatId: chat.chatId })
   root.innerHTML = `<div class="chat-page tf-scroll" id="chat-scroll">
@@ -3627,9 +4275,11 @@ function renderChatView() {
     </div>
     <div class="chat-list" id="chat-list">${messageEntriesHtml(chat.messages, { keyPrefix: chat.chatId, expandedTools: chat.expandedTools, retryAction: 'chat-refresh' })}</div>
   </div>`
-  const scroller = document.getElementById('chat-scroll')
   hydrateAvatarImages(root)
-  if (scroller && chat.autoScrollPending) scroller.scrollTop = scroller.scrollHeight
+  restoreScrollAndFocus(captured, {
+    detail: false,
+    chatAutoScroll: Boolean(chat.autoScrollPending),
+  })
   chat.autoScrollPending = false
   updateFooterState()
 }
@@ -3637,7 +4287,12 @@ function renderChatView() {
 function renderChatMessages() {
   const list = document.getElementById('chat-list')
   if (!list || !state.chat) return
+  const captured = captureScrollAndFocus()
   list.innerHTML = messageEntriesHtml(state.chat.messages, { keyPrefix: state.chat.chatId, expandedTools: state.chat.expandedTools, retryAction: 'chat-refresh' })
+  restoreScrollAndFocus(captured, {
+    detail: false,
+    chatAutoScroll: Boolean(state.chat.autoScrollPending),
+  })
   updateFooterState()
 }
 
@@ -3998,7 +4653,7 @@ function renderApp() {
 
 /* ------------------------------------------------------------------ routing */
 
-function updateUrl({ push = false } = {}) {
+function updateUrl({ push = false, pushedFrom = undefined } = {}) {
   const url = new URL(location.href)
   url.searchParams.delete('open')
   for (const key of ['card', 'chat', 'dispatch', 'worker-owner-chat', 'worker-owner-bot', 'worker-title']) {
@@ -4017,47 +4672,95 @@ function updateUrl({ push = false } = {}) {
   if (state.lane) url.searchParams.set('lane', state.lane)
   const next = url.pathname + url.search
   const current = location.pathname + location.search
-  if (next === current && !push) return
-  const payload = { tfRoute: { view: state.view, cardId: state.openCardId, lane: state.lane } }
+  let cardId = null
+  let chatId = null
+  if (state.view === 'detail') {
+    cardId = state.openCardId || null
+    chatId = (state.detail && state.detail.chatId) || null
+  } else if (state.view === 'chat' && state.chat) {
+    cardId = state.chat.cardId || null
+    chatId = state.chat.chatId || null
+  } else if (state.view === 'worker' && state.worker) {
+    cardId = state.worker.cardId || null
+    chatId = state.worker.ownerChatId || null
+  }
+  const existing = history.state && typeof history.state === 'object' ? history.state : null
+  let nextPushedFrom
+  if (pushedFrom === 'board' || pushedFrom === 'detail' || pushedFrom === null) {
+    nextPushedFrom = pushedFrom
+  } else if (push) {
+    nextPushedFrom = null
+  } else {
+    nextPushedFrom =
+      existing && (existing.pushedFrom === 'board' || existing.pushedFrom === 'detail')
+        ? existing.pushedFrom
+        : null
+  }
+  const payload = {
+    tfView: state.view,
+    cardId,
+    chatId,
+    pushedFrom: nextPushedFrom,
+    tfRoute: { view: state.view, cardId: state.openCardId, chatId, lane: state.lane },
+  }
+  if (next === current && !push) {
+    if (
+      existing &&
+      existing.tfView === payload.tfView &&
+      existing.cardId === payload.cardId &&
+      existing.chatId === payload.chatId &&
+      existing.pushedFrom === payload.pushedFrom
+    ) {
+      return
+    }
+    history.replaceState(payload, '', next)
+    return
+  }
   if (push) history.pushState(payload, '', next)
   else history.replaceState(payload, '', next)
 }
 
-function showBoard({ updateUrl: update = true } = {}) {
+function showBoard({ updateUrl: update = true, pushedFrom = null } = {}) {
   stopDecisionPoll()
   disconnectOrchestratorBriefResizeObserver()
   clearDecisionTransientLoading(state.detail)
   state.view = 'board'
   state.openCardId = null
-  state.detailPushed = false
   state.detail = null
   state.chat = null
   state.worker = null
   pruneDecisionSessions()
   renderApp()
-  if (update) updateUrl({ push: false })
+  if (update) updateUrl({ push: false, pushedFrom })
 }
 
-function showDetail(cardId, { push = false, initial = false } = {}) {
+function showDetail(cardId, { push = false, initial = false, pushedFrom = undefined } = {}) {
   const card = findCard(cardId)
   if (!card || card.todo) {
     showToast('找不到该任务')
     return
   }
+  const previousView = state.view
+  const entryPushedFrom =
+    pushedFrom === 'board' || pushedFrom === 'detail' || pushedFrom === null
+      ? pushedFrom
+      : push
+        ? previousView === 'board'
+          ? 'board'
+          : 'detail'
+        : null
   stopDecisionPoll()
   disconnectOrchestratorBriefResizeObserver()
   clearDecisionTransientLoading(state.detail)
   state.view = 'detail'
   state.openCardId = cardId
   state.detail = createDetailState(card)
-  state.detail.followupNow = false
   if (state.detail.decision) state.detail.decision.now = false
   state.chat = null
   state.worker = null
-  state.detailPushed = !initial
   renderApp()
-  if (push) updateUrl({ push: true })
-  else updateUrl({ push: false })
+  if (push) updateUrl({ push: true, pushedFrom: entryPushedFrom || 'board' })
+  else updateUrl({ push: false, pushedFrom: entryPushedFrom })
   void loadDetailData()
 }
 
@@ -4077,7 +4780,7 @@ async function openIssueChat(chatId) {
   showToast('处理中的编排会话尚未出现在看板，请稍后刷新查看')
 }
 
-function showBotChat(cardId, chatId, botName, botId, { push = false, from = null, closed = false } = {}) {
+function showBotChat(cardId, chatId, botName, botId, { push = false, from = null, closed = false, pushedFrom = undefined } = {}) {
   const card = findCard(cardId)
   if (!card) {
     showToast('找不到该任务')
@@ -4087,10 +4790,27 @@ function showBotChat(cardId, chatId, botName, botId, { push = false, from = null
     showToast('该 Bot 暂无可用会话')
     return
   }
-  const fromView = from || (state.view === 'detail' ? 'detail' : 'board')
+  const previousView = state.view
+  const previousChat = previousView === 'chat' ? state.chat : null
+  const fromView =
+    from ||
+    (previousChat && previousChat.cardId === cardId
+      ? previousChat.from
+      : previousView === 'detail' || previousView === 'worker'
+        ? 'detail'
+        : 'board')
+  const entryPushedFrom =
+    pushedFrom === 'board' || pushedFrom === 'detail' || pushedFrom === null
+      ? pushedFrom
+      : push
+        ? fromView === 'detail'
+          ? 'detail'
+          : 'board'
+        : undefined
   stopDecisionPoll()
   disconnectOrchestratorBriefResizeObserver()
-  clearDecisionTransientLoading(state.detail)
+  if (previousView !== 'chat') clearDecisionTransientLoading(state.detail)
+  const draft = state.chatDrafts instanceof Map ? state.chatDrafts.get(String(chatId)) : null
   state.view = 'chat'
   state.openCardId = cardId
   state.worker = null
@@ -4102,8 +4822,8 @@ function showBotChat(cardId, chatId, botName, botId, { push = false, from = null
     title: '',
     closed: Boolean(closed),
     from: fromView,
-    followupText: '',
-    followupNow: false,
+    followupText: draft && typeof draft.text === 'string' ? draft.text : '',
+    followupNow: draft ? draft.now === true : false,
     sending: false,
     messages: { loading: false, loaded: false, error: null, data: null },
     messagesSeq: 0,
@@ -4111,12 +4831,12 @@ function showBotChat(cardId, chatId, botName, botId, { push = false, from = null
     autoScrollPending: true,
   }
   renderApp()
-  if (push) updateUrl({ push: true })
-  else updateUrl({ push: false })
-  void loadChatMessages({ autoScroll: true })
+  if (push) updateUrl({ push: true, pushedFrom: entryPushedFrom || 'board' })
+  else updateUrl({ push: false, pushedFrom: entryPushedFrom })
+  void loadChatMessages({ autoScroll: true, forceAutoScroll: true })
 }
 
-function showWorker(dispatchId, { cardId, ownerChatId = '', ownerBotName = '', title = '', push = false } = {}) {
+function showWorker(dispatchId, { cardId, ownerChatId = '', ownerBotName = '', title = '', push = false, pushedFrom = undefined } = {}) {
   const card = findCard(cardId)
   if (!card) {
     showToast('找不到所属任务')
@@ -4126,6 +4846,15 @@ function showWorker(dispatchId, { cardId, ownerChatId = '', ownerBotName = '', t
     showToast('找不到该 Worker')
     return
   }
+  const previousView = state.view
+  const entryPushedFrom =
+    pushedFrom === 'board' || pushedFrom === 'detail' || pushedFrom === null
+      ? pushedFrom
+      : push
+        ? previousView === 'board'
+          ? 'board'
+          : 'detail'
+        : undefined
   disconnectOrchestratorBriefResizeObserver()
   state.view = 'worker'
   state.openCardId = cardId
@@ -4146,54 +4875,73 @@ function showWorker(dispatchId, { cardId, ownerChatId = '', ownerBotName = '', t
     approval: { approvalId: null, loading: false, loaded: false, error: null, state: null, seq: 0 },
   }
   renderApp()
-  if (push) updateUrl({ push: true })
-  else updateUrl({ push: false })
+  if (push) updateUrl({ push: true, pushedFrom: entryPushedFrom || 'board' })
+  else updateUrl({ push: false, pushedFrom: entryPushedFrom })
   void loadWorkerTranscript({ forceApproval: true })
 }
 
 function goBack() {
   stopDecisionPoll()
-  if (state.view === 'chat' && state.chat && state.chat.from === 'detail') {
-    showDetail(state.chat.cardId, { push: false, initial: true })
-    return
-  }
-  if (state.view === 'worker') {
-    const card = state.worker ? findCard(state.worker.cardId) : null
-    if (card) {
-      showDetail(card.cardId, { push: false, initial: true })
-      return
-    }
-  }
-  if (state.view !== 'detail') {
-    showBoard({ updateUrl: true })
-    return
-  }
-  if (state.detailPushed) {
+  const hist = history.state && typeof history.state === 'object' ? history.state : null
+  if (hist && (hist.pushedFrom === 'board' || hist.pushedFrom === 'detail') && typeof history.back === 'function') {
     history.back()
     return
   }
-  showBoard({ updateUrl: true })
+  if (state.view === 'chat') {
+    const cardId = state.chat ? state.chat.cardId : state.openCardId
+    if (cardId && findCard(cardId)) {
+      showDetail(cardId, { push: false, initial: true, pushedFrom: null })
+    } else {
+      showBoard({ updateUrl: true, pushedFrom: null })
+    }
+    return
+  }
+  if (state.view === 'worker') {
+    const cardId = state.worker ? state.worker.cardId : state.openCardId
+    if (cardId && findCard(cardId)) {
+      showDetail(cardId, { push: false, initial: true, pushedFrom: null })
+    } else {
+      showBoard({ updateUrl: true, pushedFrom: null })
+    }
+    return
+  }
+  showBoard({ updateUrl: true, pushedFrom: null })
 }
 
-window.addEventListener('popstate', () => {
+window.addEventListener('popstate', (event) => {
   const params = new URLSearchParams(location.search)
   const lane = params.get('lane')
   if (LANES.includes(lane)) state.lane = lane
   const cardId = params.get('card')
   const chatId = params.get('chat')
   const dispatchId = params.get('dispatch')
+  const hs =
+    event && event.state && typeof event.state === 'object'
+      ? event.state
+      : history.state && typeof history.state === 'object'
+        ? history.state
+        : null
+  const pushedFrom = hs && (hs.pushedFrom === 'board' || hs.pushedFrom === 'detail') ? hs.pushedFrom : null
   if (cardId && chatId) {
-    showBotChat(cardId, chatId, '', '', { from: 'board' })
+    const card = findCard(cardId)
+    const participant = card ? activeParticipants(card.participants).find((entry) => entry.chatId === chatId) : null
+    const botName =
+      (participant && participant.botName) ||
+      (card && card.orchestratorChatId === chatId ? '编排主对话' : '')
+    const botId = participant ? participant.botId : card ? card.orchestratorBotId : null
+    showBotChat(cardId, chatId, botName, botId, { push: false, from: pushedFrom || undefined, pushedFrom })
   } else if (cardId && dispatchId) {
     showWorker(dispatchId, {
       cardId,
       ownerChatId: params.get('worker-owner-chat') || '',
       ownerBotName: params.get('worker-owner-bot') || '',
+      push: false,
+      pushedFrom,
     })
   } else if (cardId && findCard(cardId)) {
-    showDetail(cardId, { push: false, initial: true })
+    showDetail(cardId, { push: false, initial: true, pushedFrom })
   } else {
-    showBoard({ updateUrl: false })
+    showBoard({ updateUrl: true, pushedFrom: null })
   }
 })
 
@@ -4204,16 +4952,15 @@ async function loadDetailData() {
   const card = findCard(state.detail.cardId)
   if (!card) return
   const detail = state.detail
-  await loadDecision({ silent: card.lane !== 'needs_confirm' })
+  await Promise.allSettled([
+    loadDecision({ silent: card.lane !== 'needs_confirm' }),
+    loadOrchestratorBrief(),
+  ])
   if (state.view !== 'detail' || state.detail !== detail) return
   renderHeader()
-  const needsNow = isNeedsReviewState(findCard(detail.cardId), state.detail && state.detail.decision)
+  const latestCard = findCard(detail.cardId)
+  const needsNow = isNeedsReviewState(latestCard, state.detail)
   detail.needsReviewRendered = needsNow
-  if (needsNow) {
-    void loadOrchestratorBrief()
-  } else {
-    await loadMessages({ autoScroll: card.lane !== 'needs_confirm' })
-  }
 }
 
 function applyDecisionData(detail, data, options) {
@@ -4361,12 +5108,14 @@ function applyDecisionData(detail, data, options) {
   if (!card) return false
   if (sourceBindingChanged) renderNeedsContext()
   if (changedKeys.size > 0) showToast('待确认项内容已更新，请重新确认')
-  const needsNow = isNeedsReviewState(card, state.detail && state.detail.decision)
+  const previousNeedsReview = detail.needsReviewRendered === true
+  const needsNow = isNeedsReviewState(card, state.detail)
   if (detail.needsReviewRendered !== needsNow) {
     detail.needsReviewRendered = needsNow
     renderDetailMain({ preserveScroll: true })
     renderHeader()
     renderFooter()
+    if (needsNow && !previousNeedsReview) prefetchOpenFormSourceContexts(detail, card)
   } else {
     detail.needsReviewRendered = needsNow
     renderDecisionZone()
@@ -4379,7 +5128,84 @@ async function loadNeedsContext() {
   renderNeedsContext()
 }
 
-async function loadChatMessages({ autoScroll = false } = {}) {
+function prefetchOpenFormSourceContexts(detail, card) {
+  if (!detail || !detail.decision || !detail.needsContext || !card) return
+  if (state.disconnected) return
+  const dec = detail.decision
+  const nc = detail.needsContext
+  if (!nc.sourceData || typeof nc.sourceData !== 'object') nc.sourceData = {}
+  if (!nc.sourceSeqByKey || typeof nc.sourceSeqByKey !== 'object') nc.sourceSeqByKey = {}
+  for (const form of visibleDecisionForms(card, dec)) {
+    if (!form.downstreamChatId) continue
+    if (nc.sourceData[form.key]) continue
+    if (nc.sourceLoadingKey === form.key) continue
+    if (nc.sourceError && nc.sourceError.key === form.key) continue
+    const formKey = form.key
+    const query = decisionSourceContextQueryModel(form)
+    const requestBindingKey = sourceBindingKey(form)
+    const sourceSeq = (Number(nc.sourceSeqByKey[formKey]) || 0) + 1
+    nc.sourceSeqByKey[formKey] = sourceSeq
+    const sourceEpoch = Number(nc.sourceSeq) || 0
+    void (async () => {
+      try {
+        const data = await api(needsYouContextPath(detail.chatId, query), { timeout: 10000 })
+        if (state.view !== 'detail' || state.detail !== detail) return
+        if (sourceSeq !== (Number(nc.sourceSeqByKey[formKey]) || 0)) return
+        if (sourceEpoch !== (Number(nc.sourceSeq) || 0)) return
+        const latestCard = findCard(detail.cardId)
+        const latestForm = latestCard
+          ? visibleDecisionForms(latestCard, detail.decision).find((entry) => entry.key === formKey)
+          : null
+        if (!latestForm || sourceBindingKey(latestForm) !== requestBindingKey) return
+        nc.sourceData[formKey] = data
+        if (nc.sourceOpenKey === formKey) renderNeedsContext()
+      } catch (error) {
+        // Silent prefetch failure stays non-blocking; the explicit source quote action retries on demand.
+      }
+    })()
+  }
+}
+
+function chatAutoScrollSafe(chatId) {
+  const id = String(chatId || '')
+  if (!id || state.view !== 'chat' || !state.chat || state.chat.chatId !== id) return false
+  const draftEntry = state.chatDrafts instanceof Map ? state.chatDrafts.get(id) : null
+  const draftText = draftEntry && typeof draftEntry.text === 'string' ? draftEntry.text : ''
+  const chatText = typeof state.chat.followupText === 'string' ? state.chat.followupText : ''
+  const inputEl = document.getElementById('followup-input')
+  const inputText = inputEl && typeof inputEl.value === 'string' ? inputEl.value : ''
+  if ([draftText, chatText, inputText].some((text) => text.trim().length > 0)) return false
+  const active = typeof document.activeElement !== 'undefined' ? document.activeElement : null
+  const activeTag = active && typeof active.tagName === 'string' ? active.tagName.toLowerCase() : ''
+  if (
+    isImeComposing() ||
+    Boolean(
+      active &&
+        (active.id === 'followup-input' ||
+          (active.dataset && active.dataset.role === 'followup-input') ||
+          activeTag === 'input' ||
+          activeTag === 'textarea'),
+    )
+  ) {
+    return false
+  }
+  const scroller = document.getElementById('chat-scroll')
+  const scrollTop = scroller ? Number(scroller.scrollTop) || 0 : 0
+  const scrollHeight = scroller ? Number(scroller.scrollHeight) || 0 : 0
+  const clientHeight = scroller ? Number(scroller.clientHeight) || 0 : 0
+  if (
+    scroller &&
+    scrollHeight > 0 &&
+    (clientHeight > 0
+      ? scrollHeight > clientHeight + 8 && scrollTop + clientHeight < scrollHeight - 8
+      : scrollTop > 0 && scrollTop < scrollHeight - 8)
+  ) {
+    return false
+  }
+  return true
+}
+
+async function loadChatMessages({ autoScroll = false, forceAutoScroll = false } = {}) {
   if (state.view !== 'chat' || !state.chat) return
   const chat = state.chat
   const seq = ++chat.messagesSeq
@@ -4396,10 +5222,18 @@ async function loadChatMessages({ autoScroll = false } = {}) {
     renderChatMessages()
     renderHeader()
     if (autoScroll) {
-      chat.autoScrollPending = true
-      const scroller = document.getElementById('chat-scroll')
-      if (scroller) scroller.scrollTop = scroller.scrollHeight
-      chat.autoScrollPending = false
+      const canAutoScroll =
+        forceAutoScroll ||
+        (state.view === 'chat' &&
+          state.chat === chat &&
+          state.chat.chatId === chat.chatId &&
+          chatAutoScrollSafe(chat.chatId))
+      if (canAutoScroll) {
+        chat.autoScrollPending = true
+        const scroller = document.getElementById('chat-scroll')
+        if (scroller) scroller.scrollTop = scroller.scrollHeight
+        chat.autoScrollPending = false
+      }
     }
   } catch (error) {
     if (state.view !== 'chat' || state.chat !== chat || seq !== chat.messagesSeq) return
@@ -4425,37 +5259,75 @@ async function sendChatFollowup() {
     showToast('该会话已关闭，仅支持查看历史')
     return
   }
+  const sentChat = chat
+  const sentChatId = String(chat.chatId || '')
+  const sentDraftNow = chat.followupNow === true
+  const sentDraftVersion = chatDraftVersionOf(sentChatId)
+  const sentDraftEntry = state.chatDrafts instanceof Map ? state.chatDrafts.get(sentChatId) : null
+  const sentDraftSnapshot = sentDraftEntry
+    ? `${typeof sentDraftEntry.text === 'string' ? sentDraftEntry.text : ''}\u0000${sentDraftEntry.now ? '1' : '0'}`
+    : ''
   chat.sending = true
   updateFooterState()
   const clientRequestId = `mobile-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   try {
-    await api(`/api/chat/${encodeURIComponent(chat.chatId)}/send`, {
+    const answer = await api(`/api/chat/${encodeURIComponent(sentChatId)}/send`, {
       method: 'POST',
-      body: { text, clientRequestId, ...(chat.followupNow ? { now: true } : {}) },
+      body: { text, clientRequestId, ...(sentDraftNow ? { now: true } : {}) },
       timeout: 20000,
     })
+    if (answer && answer.ok === false) {
+      throw new Error(answer.message || answer.error || '发送失败')
+    }
     noteSuccess()
-    chat.sending = false
-    chat.followupText = ''
-    chat.followupNow = false
-    const input = document.getElementById('followup-input')
-    if (input) input.value = ''
-    updateFooterState()
-    showToast('已发送追问')
-    await loadChatMessages({ autoScroll: true })
-    setTimeout(() => {
-      if (state.view === 'chat' && state.chat === chat) void loadChatMessages({ autoScroll: true })
-    }, 1200)
+    const currentVersion = chatDraftVersionOf(sentChatId)
+    const currentEntry = state.chatDrafts instanceof Map ? state.chatDrafts.get(sentChatId) : null
+    const currentSnapshot = currentEntry
+      ? `${typeof currentEntry.text === 'string' ? currentEntry.text : ''}\u0000${currentEntry.now ? '1' : '0'}`
+      : ''
+    const sentStillMatches = currentVersion === sentDraftVersion && currentSnapshot === sentDraftSnapshot
+    const sentSameChat =
+      state.view === 'chat' && Boolean(state.chat) && state.chat.chatId === sentChatId
+    if (sentStillMatches) deleteChatDraft(sentChatId)
+    sentChat.sending = false
+    if (sentSameChat) {
+      if (sentStillMatches) {
+        const currentChat = state.chat
+        currentChat.followupText = ''
+        currentChat.followupNow = false
+        sentChat.followupText = ''
+        sentChat.followupNow = false
+        const input = document.getElementById('followup-input')
+        if (input) input.value = ''
+        updateFooterState()
+        showToast('已发送追问')
+        await loadChatMessages({ autoScroll: true, forceAutoScroll: true })
+      } else {
+        updateFooterState()
+        showToast('已发送追问')
+      }
+      setTimeout(() => {
+        if (state.view !== 'chat' || !state.chat || state.chat.chatId !== sentChatId) return
+        void loadChatMessages({ autoScroll: chatAutoScrollSafe(sentChatId) })
+      }, 1200)
+    } else if (sentStillMatches) {
+      sentChat.followupText = ''
+      sentChat.followupNow = false
+    }
   } catch (error) {
-    chat.sending = false
-    updateFooterState()
+    sentChat.sending = false
+    const isActiveSameChat =
+      state.view === 'chat' && state.chat === sentChat && state.chat.chatId === sentChatId
+    if (isActiveSameChat) updateFooterState()
     if (error.status === 0) noteFailure()
     if (error.status === 409 && error.code === 'chat_closed') {
-      chat.closed = true
-      if (chat.messages.data) chat.messages.data.closed = true
-      renderHeader()
-      updateFooterState()
-      renderChatMessages()
+      sentChat.closed = true
+      if (sentChat.messages.data) sentChat.messages.data.closed = true
+      if (isActiveSameChat) {
+        renderHeader()
+        updateFooterState()
+        renderChatMessages()
+      }
       showToast('该会话已关闭，仅支持查看历史')
     } else if (error.status === 409 && error.code === 'send_in_flight') {
       showToast('上一条消息仍在发送中，请稍候')
@@ -4540,37 +5412,7 @@ async function loadWorkerTranscript({ more = false, forceApproval = false } = {}
   }
 }
 
-async function loadMessages({ autoScroll = false } = {}) {
-  if (state.view !== 'detail' || !state.detail) return
-  const detail = state.detail
-  const chatId = detail.chatId
-  if (!chatId) {
-    detail.messages = { loading: false, loaded: true, error: null, data: { chatId: '', closed: true, entries: [] } }
-    renderChatSection()
-    return
-  }
-  const seq = ++detail.messagesSeq
-  detail.messages.loading = true
-  detail.messages.error = null
-  renderChatSection()
-  try {
-    const data = await api(`/api/chat/${encodeURIComponent(chatId)}/messages?limit=50`, { timeout: 10000 })
-    if (state.view !== 'detail' || state.detail !== detail || seq !== detail.messagesSeq) return
-    detail.messages = { loading: false, loaded: true, error: null, data }
-    renderChatSection()
-    if (autoScroll) {
-      detail.autoScrollPending = true
-      requestAnimationFrame(() => scrollDetailToBottom())
-    }
-  } catch (error) {
-    if (state.view !== 'detail' || state.detail !== detail || seq !== detail.messagesSeq) return
-    detail.messages = { loading: false, loaded: true, error: error.message, data: null }
-    renderChatSection()
-    if (error.status === 0) noteFailure()
-  }
-}
-
-async function loadDecision({ silent = false } = {}) {
+async function loadDecision({ silent = false, preserveOnError = false } = {}) {
   if (state.view !== 'detail' || !state.detail) return
   const detail = state.detail
   const card = findCard(detail.cardId)
@@ -4596,10 +5438,17 @@ async function loadDecision({ silent = false } = {}) {
     if (decisionDataVersionRegressedModel(dec.appliedVersions, data)) return
     // Full refresh/return restores server truth per card, while applyDecisionData keeps local
     // drafts and only clears option selections whose card fingerprint actually changed.
+    const wasClosed = decisionDetailClosed(detail)
     applyDecisionData(detail, data, { replace: true })
+    if (decisionDetailClosed(detail) !== wasClosed) renderOrchestratorBrief()
   } catch (error) {
     if (state.view !== 'detail' || state.detail !== detail) return
     if (requestSeq < dec.lastAppliedFetchSeq) return
+    if (preserveOnError && dec.loaded && dec.data) {
+      dec.loading = false
+      if (error.status === 0) noteFailure()
+      return
+    }
     dec.loading = false
     dec.loaded = true
     dec.error = error.message
@@ -4616,23 +5465,24 @@ async function loadDecision({ silent = false } = {}) {
   }
 }
 
-async function loadOrchestratorBrief() {
+async function loadOrchestratorBrief({ force = false, silent = false } = {}) {
   if (state.view !== 'detail' || !state.detail) return
   const detail = state.detail
   const card = findCard(detail.cardId)
   if (!card || !detail.orchestratorBrief) return
-  if (!isNeedsReviewState(card, detail.decision)) return
   const brief = detail.orchestratorBrief
   const seq = ++brief.seq
-  // A main-brief refresh invalidates in-flight earlier pages and resets their pages/cursor.
-  brief.earlierSeq = (Number(brief.earlierSeq) || 0) + 1
-  brief.earlierEntries = []
-  brief.earlierCursor = null
-  brief.earlierOpen = false
-  brief.earlierLoading = false
-  brief.earlierError = null
+  if (!silent) {
+    // Explicit refresh / task switch resets earlier pagination; silent heartbeat refresh preserves it.
+    brief.earlierSeq = (Number(brief.earlierSeq) || 0) + 1
+    brief.earlierEntries = []
+    brief.earlierCursor = null
+    brief.earlierOpen = false
+    brief.earlierLoading = false
+    brief.earlierError = null
+    brief.error = null
+  }
   brief.loading = true
-  brief.error = null
   if (!detail.chatId) {
     brief.loaded = true
     brief.loading = false
@@ -4640,7 +5490,7 @@ async function loadOrchestratorBrief() {
     renderOrchestratorBrief()
     return
   }
-  renderOrchestratorBrief()
+  if (!silent || !brief.data) renderOrchestratorBrief()
   try {
     const data = await api(
       needsYouContextPath(detail.chatId, {
@@ -4662,12 +5512,22 @@ async function loadOrchestratorBrief() {
       renderOrchestratorBrief()
       return
     }
+    const payloadError = typeof payload.loadError === 'string' ? payload.loadError.trim() : ''
+    if (payloadError) {
+      brief.loaded = true
+      brief.loading = false
+      brief.error = payloadError
+      renderOrchestratorBrief()
+      return
+    }
     brief.data = payload
     brief.loaded = true
     brief.loading = false
     brief.error = null
-    brief.hasMoreEarlier = payload.hasMoreEarlier === true
-    brief.windowLimited = payload.windowLimited === true
+    if (!silent) {
+      brief.hasMoreEarlier = payload.hasMoreEarlier === true
+      brief.windowLimited = payload.windowLimited === true
+    }
     renderOrchestratorBrief()
   } catch (error) {
     if (state.view !== 'detail' || state.detail !== detail || seq !== brief.seq) return
@@ -4749,62 +5609,6 @@ async function loadOrchestratorEarlier({ beforeIndex = null, beforeAnchor = null
     brief.earlierError = (error && error.message) || '请稍后重试'
     renderOrchestratorBrief()
     if (error && error.status === 0) noteFailure()
-  }
-}
-
-async function sendFollowup() {
-  if (state.disconnected) {
-    showToast('与电脑 Orca 连接中断，正在重连…')
-    return
-  }
-  const detail = state.detail
-  if (!detail || detail.sending) return
-  const text = (detail.followupText || '').trim()
-  if (!text) {
-    showToast('请输入追问内容')
-    return
-  }
-  if (decisionDetailClosed(detail)) {
-    showToast('该会话已关闭，仅支持查看历史')
-    return
-  }
-  detail.sending = true
-  updateFooterState()
-  const clientRequestId = `mobile-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-  try {
-    await api(`/api/chat/${encodeURIComponent(detail.chatId)}/send`, {
-      method: 'POST',
-      body: { text, clientRequestId, ...(detail.followupNow ? { now: true } : {}) },
-      timeout: 20000,
-    })
-    noteSuccess()
-    detail.sending = false
-    detail.followupText = ''
-    detail.followupNow = false
-    const input = document.getElementById('followup-input')
-    if (input) input.value = ''
-    updateFooterState()
-    showToast('已发送追问')
-    await loadMessages({ autoScroll: true })
-    setTimeout(() => {
-      if (state.view === 'detail' && state.detail === detail) void loadMessages({ autoScroll: true })
-    }, 1200)
-  } catch (error) {
-    detail.sending = false
-    updateFooterState()
-    if (error.status === 0) noteFailure()
-    if (error.status === 409 && error.code === 'chat_closed') {
-      if (detail.decision.data) detail.decision.data.closed = true
-      if (detail.needsContext.data) detail.needsContext.data.closed = true
-      if (detail.messages.data) detail.messages.data.closed = true
-      updateFooterState()
-      renderChatSection()
-      showToast('该会话已关闭，仅支持查看历史')
-    } else if (error.status === 409 && error.code === 'send_in_flight') {
-      showToast('上一条消息仍在发送中，请稍候')
-    } else {
-      showToast(`发送失败：${error.message}`)
-    }
   }
 }
 
@@ -5034,7 +5838,6 @@ async function submitDecision(target = {}) {
     } else if (error.status === 409 && error.code === 'chat_closed') {
       if (dec.data) dec.data.closed = true
       if (detail.needsContext && detail.needsContext.data) detail.needsContext.data.closed = true
-      if (detail.messages && detail.messages.data) detail.messages.data.closed = true
       dec.batchError = '该会话已关闭，仅支持查看历史'
       dec.batchErrorRefresh = false
     } else {
@@ -5193,7 +5996,6 @@ function startDecisionWait(chatId, detail) {
       if (remaining.length === 0 || remaining.every((entry) => entry.timedOut)) clearOwnedTimers()
       if (isCurrentView()) {
         renderDecisionZone()
-        if (!needsNow) void loadMessages({ autoScroll: true })
         showToast('编排 Bot 已确认同步')
       }
       void refreshSnapshot({ silent: true }).catch(() => {})
@@ -5217,9 +6019,23 @@ function startDecisionWait(chatId, detail) {
     return
   }
   if (timedOutChanged && isCurrentView()) renderDecisionZone()
-  dec.pollTimer = setInterval(() => {
+  const armPollInterval = () => {
+    if (dec.pollTimer) {
+      clearInterval(dec.pollTimer)
+      dec.pollTimer = null
+    }
+    if (dec.pollGeneration !== generation) return
+    dec.pollTimer = setInterval(() => {
+      void tick()
+    }, 2000)
+  }
+  armPollInterval()
+  dec.pollFirstTimer = setTimeout(() => {
+    if (dec.pollGeneration !== generation) return
+    dec.pollFirstTimer = null
+    armPollInterval()
     void tick()
-  }, 2000)
+  }, DECISION_WAIT_FIRST_POLL_MS)
   scheduleTimeout()
 }
 
@@ -5284,9 +6100,6 @@ async function refreshDecisionItem(formKey, options) {
     const needsNow = applyDecisionData(state.detail, data, { dropKeys: targetExists ? [] : [formKey] })
     renderNeedsContext()
     showToast('已刷新该项，草稿已保留')
-    if (!needsNow && state.view === 'detail' && state.detail.decision === dec) {
-      void loadMessages({ autoScroll: true })
-    }
   } catch (error) {
     const ownsRefresh = dec.refreshingRequestSeq === requestSeq
     if (ownsRefresh) {
@@ -5404,13 +6217,163 @@ async function viewSourceQuote(formKey) {
 
 /* ------------------------------------------------------------------ actions: todos & cards */
 
+const DENY_CONFIRM_STALE_MESSAGE = '会话状态或审批项已变更，请关闭弹窗后重试'
+
+function denyModalOriginSnapshot(approvalId, dispatchId) {
+  let cardId = ''
+  let chatId = ''
+  if (state.view === 'detail') {
+    cardId = (state.detail && state.detail.cardId) || state.openCardId || ''
+    chatId = (state.detail && state.detail.chatId) || ''
+  } else if (state.view === 'chat') {
+    cardId = (state.chat && state.chat.cardId) || state.openCardId || ''
+    chatId = (state.chat && state.chat.chatId) || ''
+  } else if (state.view === 'worker') {
+    cardId = (state.worker && state.worker.cardId) || state.openCardId || ''
+    chatId = (state.worker && state.worker.ownerChatId) || ''
+  } else {
+    cardId = state.openCardId || ''
+  }
+  return {
+    cardId: String(cardId || ''),
+    chatId: String(chatId || ''),
+    dispatchId: String(dispatchId || '').trim(),
+    approvalId: String(approvalId || '').trim(),
+  }
+}
+
+function denyModalContextStillValid(origin, originView) {
+  if (state.disconnected) return false
+  if (!origin || !origin.cardId || !origin.approvalId) return false
+  if (state.view !== originView) return false
+  if (state.openCardId && String(state.openCardId) !== origin.cardId) return false
+  if (!findCard(origin.cardId)) return false
+  if (originView === 'detail') {
+    const detail = state.detail
+    if (!detail || detail.cardId !== origin.cardId) return false
+    if (origin.chatId && String(detail.chatId || '') !== origin.chatId) return false
+    const liveCard = findCard(origin.cardId)
+    if (!liveCard || String(liveCard.orchestratorChatId || '') !== origin.chatId) return false
+    if (decisionDetailClosed(detail)) return false
+    return true
+  }
+  if (originView === 'worker') {
+    const worker = state.worker
+    if (!worker || worker.cardId !== origin.cardId) return false
+    if (origin.chatId && String(worker.ownerChatId || '') !== origin.chatId) return false
+    if (origin.dispatchId && String(worker.dispatchId || '') !== origin.dispatchId) return false
+    return true
+  }
+  if (originView === 'chat') {
+    const chat = state.chat
+    if (!chat || chat.cardId !== origin.cardId) return false
+    if (origin.chatId && String(chat.chatId || '') !== origin.chatId) return false
+    if (chat.closed) return false
+    if (chat.messages && chat.messages.data && chat.messages.data.closed) return false
+    return true
+  }
+  return true
+}
+
+function denyModalApprovalStillValid(origin, originView) {
+  if (!origin || !origin.approvalId) return false
+  if (originView === 'detail') {
+    const detail = state.detail
+    if (!detail || !detail.approvals || !(detail.approvals.entries instanceof Map)) return false
+    if (!origin.dispatchId) return false
+    const entry = detail.approvals.entries.get(origin.dispatchId)
+    if (!entry || entry.loading || !entry.loaded || entry.error) return false
+    if (typeof entry.approvalId !== 'string' || entry.approvalId.trim().length === 0) return false
+    if (entry.approvalId.trim() !== origin.approvalId) return false
+    const card = findCard(origin.cardId)
+    if (!card) return false
+    const candidate = detailApprovalCandidates(card).find((item) => item.dispatchId === origin.dispatchId)
+    if (!candidate) return false
+    if (
+      typeof entry.signature === 'string' &&
+      entry.signature !== detailApprovalSignature(candidate, card)
+    ) {
+      return false
+    }
+    return true
+  }
+  if (originView === 'worker') {
+    const worker = state.worker
+    if (!worker || String(worker.dispatchId || '') !== origin.dispatchId) return false
+    const approval = worker.approval
+    if (!approval || approval.loading || !approval.loaded || approval.error) return false
+    if (typeof approval.approvalId !== 'string' || approval.approvalId.trim().length === 0) return false
+    return approval.approvalId.trim() === origin.approvalId
+  }
+  if (originView === 'chat') {
+    const chat = state.chat
+    const entries =
+      chat && chat.messages && chat.messages.data && Array.isArray(chat.messages.data.entries)
+        ? chat.messages.data.entries
+        : []
+    return entries.some(
+      (entry) =>
+        entry &&
+        entry.kind === 'approval' &&
+        entry.pending !== false &&
+        typeof entry.approvalId === 'string' &&
+        entry.approvalId.trim() === origin.approvalId,
+    )
+  }
+  return false
+}
+
+function refreshApprovalCacheAfterDenyMismatch(origin) {
+  if (!origin) return
+  if (state.view === 'chat' && state.chat && origin.chatId && state.chat.chatId === origin.chatId) {
+    if (!state.disconnected) void loadChatMessages({ autoScroll: false })
+    return
+  }
+  if (!origin.dispatchId) return
+  if (state.view === 'detail' && state.detail && state.detail.cardId === origin.cardId) {
+    invalidateDetailApprovalCache(origin.dispatchId)
+    renderNeedsApprovalZone()
+    refetchDetailApprovals()
+    return
+  }
+  if (state.view === 'worker' && state.worker && state.worker.dispatchId === origin.dispatchId) {
+    const worker = state.worker
+    worker.approval.seq += 1
+    worker.approval = { approvalId: null, loading: false, loaded: false, error: null, state: null, seq: worker.approval.seq }
+    renderWorkerView()
+    if (!state.disconnected) void loadWorkerApproval(worker)
+  }
+}
+
+function failClosedDenyConfirm(message = DENY_CONFIRM_STALE_MESSAGE) {
+  if (state.modal && state.modal.variant === 'deny') {
+    state.modal.error = message
+    renderModal()
+  }
+  throw new Error(message)
+}
+
 function openApprovalDenyModal({ approvalId, dispatchId = '', title = '' }) {
   if (!approvalId) return
+  if (state.disconnected) {
+    showToast('与电脑 Orca 连接中断，正在重连…')
+    return
+  }
+  if (state.view === 'detail' && decisionDetailClosed(state.detail)) {
+    showToast('该会话已关闭，仅支持查看历史')
+    return
+  }
+  const origin = denyModalOriginSnapshot(approvalId, dispatchId)
+  const originView = state.view
   state.modal = {
     type: 'confirm',
     variant: 'deny',
-    approvalId,
-    dispatchId,
+    approvalId: origin.approvalId,
+    dispatchId: origin.dispatchId,
+    cardId: origin.cardId,
+    chatId: origin.chatId,
+    origin,
+    originView,
     reason: '',
     title: title ? `拒绝权限请求 · ${title}` : '拒绝权限请求',
     message: '仅本次拒绝并带原因续跑，不会停止 Worker',
@@ -5419,32 +6382,69 @@ function openApprovalDenyModal({ approvalId, dispatchId = '', title = '' }) {
     busy: false,
     error: null,
     onConfirm: async () => {
+      const modal = state.modal
+      const recorded =
+        modal && modal.origin
+          ? modal.origin
+          : {
+              cardId: String((modal && modal.cardId) || ''),
+              chatId: String((modal && modal.chatId) || ''),
+              dispatchId: String((modal && modal.dispatchId) || dispatchId || '').trim(),
+              approvalId: String((modal && modal.approvalId) || approvalId || '').trim(),
+            }
+      const recordedView = modal && modal.originView ? modal.originView : originView
+      const contextOk = denyModalContextStillValid(recorded, recordedView)
+      const approvalOk = contextOk && denyModalApprovalStillValid(recorded, recordedView)
+      if (!contextOk || !approvalOk) {
+        refreshApprovalCacheAfterDenyMismatch(recorded)
+        failClosedDenyConfirm()
+      }
       const reason = String((state.modal && state.modal.reason) || '').trim()
       if (!reason) throw new Error('请填写拒绝原因')
-      const endpoint = dispatchId
-        ? `/api/worker/${encodeURIComponent(dispatchId)}/deny`
+      const endpoint = recorded.dispatchId
+        ? `/api/worker/${encodeURIComponent(recorded.dispatchId)}/deny`
         : '/api/approval/deny'
-      const answer = await api(endpoint, {
-        method: 'POST',
-        body: { approvalId, ...(dispatchId ? { dispatchId } : {}), reason },
-        timeout: 20000,
-      })
-      if (answer && answer.ok === false) {
-        throw new Error(answer.message || answer.error || '拒绝权限请求失败')
+      try {
+        const answer = await api(endpoint, {
+          method: 'POST',
+          body: {
+            approvalId: recorded.approvalId,
+            ...(recorded.dispatchId ? { dispatchId: recorded.dispatchId } : {}),
+            reason,
+          },
+          timeout: 20000,
+        })
+        if (answer && answer.ok === false) {
+          throw new Error(answer.message || answer.error || '拒绝权限请求失败')
+        }
+        if (
+          state.view === 'worker' &&
+          state.worker &&
+          state.worker.dispatchId === recorded.dispatchId
+        ) {
+          const worker = state.worker
+          worker.approval.seq += 1
+          worker.approval = { approvalId: null, loading: false, loaded: false, error: null, state: null, seq: worker.approval.seq }
+          renderWorkerView()
+          void loadWorkerTranscript({ forceApproval: true })
+        } else if (state.view === 'detail') {
+          invalidateDetailApprovalCache(recorded.dispatchId)
+          renderNeedsApprovalZone()
+          renderDetailMain({ preserveScroll: true })
+          refetchDetailApprovals()
+          void loadDecision({ silent: true, preserveOnError: true })
+        } else if (state.view === 'chat') {
+          void loadChatMessages({ autoScroll: false })
+        }
+        return { message: (answer && answer.message) || '已拒绝本次权限请求并带原因续跑，Worker 未停止' }
+      } catch (error) {
+        if (state.view === 'detail') {
+          invalidateDetailApprovalCache(recorded.dispatchId)
+          renderNeedsApprovalZone()
+          refetchDetailApprovals()
+        }
+        throw error
       }
-      if (state.view === 'worker' && state.worker && state.worker.dispatchId === dispatchId) {
-        const worker = state.worker
-        worker.approval.seq += 1
-        worker.approval = { approvalId: null, loading: false, loaded: false, error: null, state: null, seq: worker.approval.seq }
-        renderWorkerView()
-        void loadWorkerTranscript({ forceApproval: true })
-      } else if (state.view === 'detail') {
-        void loadMessages({ autoScroll: false })
-        void loadDecision({ silent: true })
-      } else if (state.view === 'chat') {
-        void loadChatMessages({ autoScroll: false })
-      }
-      return { message: (answer && answer.message) || '已拒绝本次权限请求并带原因续跑，Worker 未停止' }
     },
   }
   renderModal()
@@ -5589,6 +6589,20 @@ async function runConfirm() {
   const modal = state.modal
   if (!modal || modal.type !== 'confirm' || modal.busy) return
   if (state.disconnected) {
+    if (modal.variant === 'deny') {
+      const recorded =
+        modal.origin || {
+          cardId: String(modal.cardId || ''),
+          chatId: String(modal.chatId || ''),
+          dispatchId: String(modal.dispatchId || '').trim(),
+          approvalId: String(modal.approvalId || '').trim(),
+        }
+      refreshApprovalCacheAfterDenyMismatch(recorded)
+      modal.error = DENY_CONFIRM_STALE_MESSAGE
+      renderModal()
+      showToast(DENY_CONFIRM_STALE_MESSAGE)
+      return
+    }
     showToast('与电脑 Orca 连接中断，正在重连…')
     return
   }
@@ -5631,6 +6645,7 @@ async function startFinishCard(cardId) {
   state.finishingCards.add(cardId)
   renderHeader()
   renderView()
+  renderFooter()
   try {
     const answer = await api(`/api/card/${encodeURIComponent(cardId)}/move`, {
       method: 'POST',
@@ -5648,17 +6663,20 @@ async function startFinishCard(cardId) {
         .filter((reason) => reason.length > 0)
       renderHeader()
       renderView()
+      renderFooter()
       showToast(reasons.length > 0 ? reasons.join('；') : '当前无法收尾，请稍后重试')
       return
     }
     renderHeader()
     renderView()
+    renderFooter()
     showToast((answer && answer.message) || '已开始收尾')
     await refreshSnapshot({ silent: true })
   } catch (error) {
     state.finishingCards.delete(cardId)
     renderHeader()
     renderView()
+    renderFooter()
     if (error.status === 0) noteFailure()
     showToast(`完成收尾失败：${error.message}`)
   }
@@ -5901,7 +6919,13 @@ function handleClick(event) {
       const chatId = actionEl.dataset.chatId
       const botName = actionEl.dataset.botName || ''
       const botId = actionEl.dataset.botId || null
-      if (cardId && chatId) showBotChat(cardId, chatId, botName, botId, { push: true })
+      if (cardId && chatId) {
+        const inChat = state.view === 'chat'
+        showBotChat(cardId, chatId, botName, botId, {
+          push: !inChat,
+          from: inChat && state.chat ? state.chat.from : undefined,
+        })
+      }
       return
     }
     case 'toggle-workers': {
@@ -5911,10 +6935,13 @@ function handleClick(event) {
       const key = `${cardId}:${chatId}`
       if (state.expandedWorkers.has(key)) state.expandedWorkers.delete(key)
       else state.expandedWorkers.add(key)
-      const scroller = document.getElementById('board-scroll')
+      const boardScroller = document.getElementById('board-scroll')
+      const detailScroller = document.getElementById('detail-scroll')
+      const scroller = state.view === 'detail' ? detailScroller : boardScroller
       const scrollTop = scroller ? scroller.scrollTop : 0
       renderView()
-      const nextScroller = document.getElementById('board-scroll')
+      const nextScroller =
+        state.view === 'detail' ? document.getElementById('detail-scroll') : document.getElementById('board-scroll')
       if (nextScroller) nextScroller.scrollTop = scrollTop
       return
     }
@@ -5982,7 +7009,7 @@ function handleClick(event) {
     }
     case 'refresh-orchestrator-brief':
     case 'retry-orchestrator-brief':
-      void loadOrchestratorBrief()
+      void loadOrchestratorBrief({ force: true })
       return
     case 'toggle-orchestrator-earlier': {
       if (!state.detail || !state.detail.orchestratorBrief) return
@@ -6181,9 +7208,6 @@ function handleClick(event) {
       showToast('已清空旧草稿，请重新填写')
       return
     }
-    case 'refresh-messages':
-      void loadMessages({ autoScroll: true })
-      return
     case 'toggle-tools': {
       const holder = state.view === 'chat' ? state.chat : state.detail
       if (!holder || !holder.expandedTools) return
@@ -6206,6 +7230,14 @@ function handleClick(event) {
       void runConfirm()
       return
     case 'deny-approval':
+      if (state.disconnected) {
+        showToast('与电脑 Orca 连接中断，正在重连…')
+        return
+      }
+      if (state.view === 'detail' && decisionDetailClosed(state.detail)) {
+        showToast('该会话已关闭，仅支持查看历史')
+        return
+      }
       openApprovalDenyModal({
         approvalId: actionEl.dataset.approvalId || '',
         dispatchId: actionEl.dataset.dispatchId || '',
@@ -6243,8 +7275,13 @@ function handleChange(event) {
   const target = event.target
   if (!(target instanceof HTMLElement)) return
   if (target instanceof HTMLInputElement && target.id === 'followup-now') {
-    const holder = state.view === 'chat' ? state.chat : state.view === 'detail' ? state.detail : null
-    if (holder) holder.followupNow = target.checked === true
+    if (state.view === 'chat' && state.chat) {
+      state.chat.followupNow = target.checked === true
+      saveChatDraft(state.chat.chatId, {
+        text: state.chat.followupText || '',
+        now: state.chat.followupNow === true,
+      })
+    }
     return
   }
   if (target instanceof HTMLInputElement && target.id === 'decision-now') {
@@ -6319,8 +7356,13 @@ function handleInput(event) {
     return
   }
   if (target.id === 'followup-input' && target instanceof HTMLInputElement) {
-    if (state.view === 'chat' && state.chat) state.chat.followupText = target.value
-    else if (state.detail) state.detail.followupText = target.value
+    if (state.view === 'chat' && state.chat) {
+      state.chat.followupText = target.value
+      saveChatDraft(state.chat.chatId, {
+        text: target.value,
+        now: state.chat.followupNow === true,
+      })
+    }
     return
   }
   if (target.dataset.modalField && state.modal && state.modal.type === 'todo') {
@@ -6346,7 +7388,6 @@ function handleSubmit(event) {
   if (form.id === 'followup-form') {
     event.preventDefault()
     if (state.view === 'chat') void sendChatFollowup()
-    else void sendFollowup()
   }
 }
 
@@ -6405,6 +7446,19 @@ function pickCardForOpen(lane) {
   return cards.find((card) => card.lane === 'in_progress') || cards[0] || null
 }
 
+function preservedInitialPushedFrom({ tfView, cardId, chatId = null }) {
+  const historyObj =
+    (typeof window !== 'undefined' && window.history) ||
+    (typeof history !== 'undefined' && history ? history : null)
+  const hs =
+    historyObj && historyObj.state && typeof historyObj.state === 'object' ? historyObj.state : null
+  if (!hs) return null
+  if (hs.tfView !== tfView) return null
+  if (String(hs.cardId || '') !== String(cardId || '')) return null
+  if (String(hs.chatId || '') !== String(chatId || '')) return null
+  return hs.pushedFrom === 'board' || hs.pushedFrom === 'detail' ? hs.pushedFrom : null
+}
+
 function handleInitialOpen() {
   if (!state.snapshot) return
   const params = new URLSearchParams(location.search)
@@ -6413,7 +7467,44 @@ function handleInitialOpen() {
   if (!open && cardParam) {
     const card = findCard(cardParam)
     if (card && !card.todo) {
-      showDetail(card.cardId, { push: false, initial: true })
+      const chatParam = params.get('chat')
+      const dispatchParam = params.get('dispatch')
+      if (chatParam) {
+        const participant = activeParticipants(card.participants).find((entry) => entry.chatId === chatParam) || null
+        const botName =
+          (participant && participant.botName) ||
+          (card.orchestratorChatId === chatParam ? '编排主对话' : '下游 Bot')
+        const botId = participant ? participant.botId : card.orchestratorBotId
+        showBotChat(card.cardId, chatParam, botName, botId, {
+          push: false,
+          from: 'detail',
+          pushedFrom: preservedInitialPushedFrom({ tfView: 'chat', cardId: card.cardId, chatId: chatParam }),
+        })
+      } else if (dispatchParam) {
+        const ownerChatId = params.get('worker-owner-chat') || ''
+        showWorker(dispatchParam, {
+          cardId: card.cardId,
+          ownerChatId,
+          ownerBotName: params.get('worker-owner-bot') || '',
+          title: params.get('worker-title') || '',
+          push: false,
+          pushedFrom: preservedInitialPushedFrom({
+            tfView: 'worker',
+            cardId: card.cardId,
+            chatId: ownerChatId || null,
+          }),
+        })
+      } else {
+        showDetail(card.cardId, {
+          push: false,
+          initial: true,
+          pushedFrom: preservedInitialPushedFrom({
+            tfView: 'detail',
+            cardId: card.cardId,
+            chatId: card.orchestratorChatId || null,
+          }),
+        })
+      }
       return
     }
   }
@@ -6498,9 +7589,13 @@ function handleInitialOpen() {
     renderApp()
   }
   // Remove the transient preview open param while keeping theme/scenario/lane/card.
-  const url = new URL(location.href)
-  url.searchParams.delete('open')
-  history.replaceState(history.state, '', url.pathname + url.search)
+  if (state.view === 'board') {
+    updateUrl({ push: false, pushedFrom: null })
+  } else {
+    const url = new URL(location.href)
+    url.searchParams.delete('open')
+    history.replaceState(history.state, '', url.pathname + url.search)
+  }
 }
 
 async function bootstrap() {

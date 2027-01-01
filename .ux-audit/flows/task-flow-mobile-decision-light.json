@@ -172,7 +172,7 @@
     {
       "name": "等待进入等待同步态",
       "action": "wait",
-      "ms": 700,
+      "ms": 150,
       "screenshot": "none"
     },
     {
@@ -214,10 +214,10 @@
       "screenshot": "none"
     },
     {
-      "name": "全部确认后退出待确认态并恢复最近对话",
+      "name": "全部确认后退出待确认态并恢复态 B 交付总结层",
       "action": "assert",
       "expect": {
-        "visible": "#chat-section"
+        "visible": "[data-detail-state=\"summary\"]"
       },
       "screenshot": "none"
     },
@@ -315,7 +315,7 @@
     {
       "name": "等待 stored-only 进入等待态",
       "action": "wait",
-      "ms": 700,
+      "ms": 150,
       "screenshot": "none"
     },
     {
@@ -341,10 +341,10 @@
       "screenshot": "none"
     },
     {
-      "name": "stored-only 成功后退出待确认态显示最近对话",
+      "name": "stored-only 成功后退出待确认态显示态 B 交付总结层",
       "action": "assert",
       "expect": {
-        "visible": "#chat-section"
+        "visible": "[data-detail-state=\"summary\"]"
       },
       "screenshot": "none"
     },
@@ -557,7 +557,7 @@
     {
       "name": "等待部分提交进入等待态",
       "action": "wait",
-      "ms": 700,
+      "ms": 150,
       "screenshot": "none"
     },
     {
@@ -639,10 +639,10 @@
       "screenshot": "none"
     },
     {
-      "name": "全部确认后恢复正常详情最近对话",
+      "name": "全部确认后恢复正常详情态 B 交付总结层",
       "action": "assert",
       "expect": {
-        "visible": "#chat-section"
+        "visible": "[data-detail-state=\"summary\"]"
       },
       "screenshot": "none"
     },
