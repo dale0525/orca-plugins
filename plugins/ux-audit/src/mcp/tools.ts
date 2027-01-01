@@ -531,6 +531,14 @@ function slug(name: string): string {
   return (cleaned === '' ? 'step' : cleaned).slice(0, 32)
 }
 
+/** True only for cancellation, so a real failure is never swallowed as a partial result. */
+function isCancellationError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted === true) return true
+  if (error instanceof UxAuditError && error.code === 'ABORTED') return true
+  return typeof error === 'object' && error !== null
+    && 'name' in error && (error as { name?: unknown }).name === 'AbortError'
+}
+
 function shotMeta(shot: SavedShot): ShotMeta {
   return {
     path: shot.path,
@@ -933,10 +941,6 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     const saved = await Promise.all(
       captured.shots.map((shot, index) => saveShot(run, shot, `${seq}-${label}-${index + 1}`)),
     )
-    const first = saved[0]
-    // Only a plain viewport capture establishes the coordinate frame; a full-page band is a
-    // different geometry and must not move it.
-    if (first !== undefined && !fullPage) run.driver.syncShotFrame?.(first.width, first.height)
     return saved
   }
 
@@ -945,18 +949,45 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
    * and build a JPEG preview for Android/iOS inline images while leaving disk originals intact.
    */
   async function prepareShots(
-    run: { readonly kind: TargetKind; readonly inlineHashes: Set<string>; readonly driver?: AuditDriver },
+    run: {
+      readonly runId?: string
+      readonly kind: TargetKind
+      readonly inlineHashes: Set<string>
+      readonly driver?: AuditDriver
+      /** False for an auto-closed flow run, which has no live session state to mutate. */
+      readonly live?: boolean
+    },
     saved: readonly SavedShot[],
     options: {
       readonly inlineRequested: boolean
       readonly maxInline: number
       readonly dedup: boolean
       readonly signal?: AbortSignal
+      /** Only a plain viewport capture may update the displayed coordinate frame. */
+      readonly updateFrame?: boolean
     },
   ): Promise<{ shots: ShotMeta[]; inline: InlineImage[]; note: string }> {
     if (saved.length === 0) return { shots: [], inline: [], note: '' }
     const metas: ShotMeta[] = saved.map((shot) => shotMeta(shot))
     const paths = saved.map((shot) => shot.path).join(', ')
+
+    // Commit frame changes and hash registration under the run's serial lock, rechecking the
+    // signal so a cancellation that raced the build can never pollute the run state.
+    const commitState = async (
+      frame: { readonly width: number; readonly height: number } | undefined,
+      hashes: readonly SavedShot[],
+    ): Promise<boolean> => {
+      if (run.live === false || run.runId === undefined) {
+        return options.signal?.aborted !== true
+      }
+      return session.exclusive(run.runId, async (active) => {
+        if (options.signal?.aborted === true) return false
+        if (frame !== undefined) active.driver.syncShotFrame?.(frame.width, frame.height)
+        for (const shot of hashes) active.inlineHashes.add(shot.hash)
+        return true
+      })
+    }
+
     if (!options.inlineRequested) {
       return { shots: metas, inline: [], note: `截图已落盘：${paths}` }
     }
@@ -992,15 +1023,16 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       inline.push(image)
       built.push(shot)
     }
-    // The caller addresses coordinates against the image block it actually received. Mobile
-    // previews are downscaled, so sync the driver frame to the displayed preview dimensions;
-    // Web/CDP previews are the captured bytes themselves, so captureRun's frame already matches.
-    if (mobile && inline[0] !== undefined) {
-      run.driver?.syncShotFrame?.(inline[0].width, inline[0].height)
+    // The caller addresses coordinates against the image block it actually received. Update the
+    // displayed frame only for an image that will really be returned (a deduped shot with no new
+    // inline block keeps the previous frame); Web/CDP previews are the captured bytes themselves.
+    const shouldUpdateFrame = options.updateFrame === true && inline[0] !== undefined
+    if (built.length > 0 || shouldUpdateFrame) {
+      const committed = await commitState(shouldUpdateFrame ? inline[0] : undefined, built)
+      if (!committed) {
+        return { shots: metas, inline: [], note: `已取消，未内联；截图已落盘：${paths}` }
+      }
     }
-    // Register hashes only after every inline image has actually been built and is about to be
-    // returned, so a failed/aborted preview can be retried instead of being misread as deduped.
-    for (const shot of built) run.inlineHashes.add(shot.hash)
     const deduped = metas.filter((meta) => meta.deduped === true).length
     let note: string
     if (inline.length === 0) {
@@ -1087,12 +1119,17 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
           }
           return captureRun(active, 'open', call, screenshot === 'full')
         })
-        const routed = await prepareShots({ kind: run.driver.kind, inlineHashes: run.inlineHashes, driver: run.driver }, saved, {
-          inlineRequested: inlineImages,
-          maxInline: screenshot === 'full' ? 1 : MAX_INLINE_IMAGES,
-          dedup: false,
-          signal,
-        })
+        const routed = await prepareShots(
+          { runId: run.runId, kind: run.driver.kind, inlineHashes: run.inlineHashes, driver: run.driver, live: true },
+          saved,
+          {
+            inlineRequested: inlineImages,
+            maxInline: screenshot === 'full' ? 1 : MAX_INLINE_IMAGES,
+            dedup: false,
+            signal,
+            updateFrame: screenshot === 'viewport',
+          },
+        )
         const descriptor = run.target
         const value = {
           runId: run.runId,
@@ -1110,7 +1147,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
           ...(profileName === undefined ? {} : { profileName }),
           networkMode,
           ...(harPath === undefined ? {} : { harPath }),
-          elements: run.elements,
+          elements: run.driver.projectElements?.(run.elements) ?? run.elements,
           elementsTruncated: run.tree.truncated,
           ...(run.tree.stale === undefined ? {} : { stale: run.tree.stale }),
           ...(run.tree.dumpMs === undefined ? {} : { dumpMs: run.tree.dumpMs }),
@@ -1175,21 +1212,20 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         const shots = await Promise.all(
           result.shots.map((shot, index) => saveShot(active, shot, `${seq}-shot-${index + 1}`)),
         )
-        const first = shots[0]
-        // A clip or full-page shot is a different geometry; only a plain viewport capture may move
-        // the coordinate frame (see the driver's syncShotFrame contract).
-        if (first !== undefined && fullPage !== true && clip === undefined) {
-          active.driver.syncShotFrame?.(first.width, first.height)
-        }
         return { captured: result, saved: shots, run: active }
       })
 
-      const routed = await prepareShots({ kind: run.driver.kind, inlineHashes: run.inlineHashes, driver: run.driver }, saved, {
-        inlineRequested: inlineImages,
-        maxInline: maxInlineImages ?? (fullPage ? 1 : MAX_INLINE_IMAGES),
-        dedup: true,
-        signal,
-      })
+      const routed = await prepareShots(
+        { runId: run.runId, kind: run.driver.kind, inlineHashes: run.inlineHashes, driver: run.driver, live: true },
+        saved,
+        {
+          inlineRequested: inlineImages,
+          maxInline: maxInlineImages ?? (fullPage ? 1 : MAX_INLINE_IMAGES),
+          dedup: true,
+          signal,
+          updateFrame: fullPage !== true && clip === undefined,
+        },
+      )
       const bands = fullPage ? bandsOf(captured) : undefined
       const value = {
         pageWidth: captured.pageWidth,
@@ -1383,18 +1419,23 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         const shots = screenshot === 'none' ? [] : await captureRun(active, `act-${action}`, call, screenshot === 'full')
         return { result: outcome, run: active, saved: shots }
       })
-      const routed = await prepareShots({ kind: run.driver.kind, inlineHashes: run.inlineHashes, driver: run.driver }, saved, {
-        inlineRequested: inlineImages,
-        maxInline: screenshot === 'full' ? 1 : MAX_INLINE_IMAGES,
-        dedup: false,
-        signal,
-      })
+      const routed = await prepareShots(
+        { runId: run.runId, kind: run.driver.kind, inlineHashes: run.inlineHashes, driver: run.driver, live: true },
+        saved,
+        {
+          inlineRequested: inlineImages,
+          maxInline: screenshot === 'full' ? 1 : MAX_INLINE_IMAGES,
+          dedup: false,
+          signal,
+          updateFrame: screenshot === 'viewport',
+        },
+      )
       const value = {
         runId: run.runId,
         target: result?.target ?? '',
         changed: result?.changed ?? true,
         url: run.target.url,
-        elements: includeElements ? run.elements : [],
+        elements: includeElements ? (run.driver.projectElements?.(run.elements) ?? run.elements) : [],
         elementsTruncated: includeElements ? run.tree.truncated : false,
         ...(includeElements ? {} : { elementsOmitted: true, truncated: false }),
         ...(result?.observation === undefined ? {} : { observation: result.observation }),
@@ -1434,12 +1475,17 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       const shots = screenshot === 'none' ? [] : await captureRun(active, `stress-${mode}`, call, screenshot === 'full')
       return { outcome: result, saved: shots, run: active }
     })
-    const routed = await prepareShots({ kind: run.driver.kind, inlineHashes: run.inlineHashes, driver: run.driver }, saved, {
-      inlineRequested: inlineImages,
-      maxInline: screenshot === 'full' ? 1 : MAX_INLINE_IMAGES,
-      dedup: false,
-      signal: call.signal,
-    })
+    const routed = await prepareShots(
+      { runId: run.runId, kind: run.driver.kind, inlineHashes: run.inlineHashes, driver: run.driver, live: true },
+      saved,
+      {
+        inlineRequested: inlineImages,
+        maxInline: screenshot === 'full' ? 1 : MAX_INLINE_IMAGES,
+        dedup: false,
+        signal: call.signal,
+        updateFrame: screenshot === 'viewport',
+      },
+    )
     const value = {
       observation: outcome.observation,
       findings: outcome.findings,
@@ -1578,19 +1624,46 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         || (screenshotMode === 'last' && (index === steps.length - 1 || (!ok && stopOnFailure)))
       )
       if (shouldCapture) {
-        const stepShots = await captureRun(
-          active,
-          `flow-${String(index + 1).padStart(2, '0')}-${slug(step.name)}`,
-          call,
-          stepScreenshot === 'full',
-        )
-        stepShotPaths.push(...stepShots.map((shot) => shot.path))
-        shots.push(...stepShots)
+        try {
+          const stepShots = await captureRun(
+            active,
+            `flow-${String(index + 1).padStart(2, '0')}-${slug(step.name)}`,
+            call,
+            stepScreenshot === 'full',
+          )
+          stepShotPaths.push(...stepShots.map((shot) => shot.path))
+          shots.push(...stepShots)
+          if (call.signal.aborted) {
+            aborted = true
+            truncationReason = 'aborted'
+            nextStepIndex = index < steps.length - 1 ? index + 1 : index
+          }
+        } catch (error) {
+          // Cancellation mid-capture must still return the completed steps as partial; a real
+          // capture failure is not swallowed.
+          if (!isCancellationError(error, call.signal)) throw error
+          aborted = true
+          truncationReason = 'aborted'
+          nextStepIndex = index < steps.length - 1 ? index + 1 : index
+        }
       }
       if (refreshTree && !call.signal.aborted) {
-        const snapshot = await active.driver.readElements(call)
-        active.elements = snapshot.elements
-        active.tree = snapshot
+        try {
+          const snapshot = await active.driver.readElements(call)
+          if (call.signal.aborted) {
+            aborted = true
+            truncationReason = 'aborted'
+            nextStepIndex = index < steps.length - 1 ? index + 1 : index
+          } else {
+            active.elements = snapshot.elements
+            active.tree = snapshot
+          }
+        } catch (error) {
+          if (!isCancellationError(error, call.signal)) throw error
+          aborted = true
+          truncationReason = 'aborted'
+          nextStepIndex = index < steps.length - 1 ? index + 1 : index
+        }
       }
       active.target = active.driver.describeTarget()
 
@@ -1608,11 +1681,11 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       inconclusive.push(...stepInconclusive)
       if (!ok && firstFailure < 0) firstFailure = index
       // An abort that lands during the last step still finished the flow; only a remaining step
-      // makes this a partial result.
-      if (call.signal.aborted && index < steps.length - 1) {
+      // makes this a partial result, unless a mid-capture/mid-read cancellation already forced one.
+      if (aborted || (call.signal.aborted && index < steps.length - 1)) {
         aborted = true
-        nextStepIndex = index + 1
-        truncationReason = 'aborted'
+        nextStepIndex = nextStepIndex ?? (index < steps.length - 1 ? index + 1 : index)
+        truncationReason = truncationReason ?? 'aborted'
         break
       }
       if (!ok && stopOnFailure) break
@@ -1623,14 +1696,21 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       const last = results[results.length - 1]
       const lastStep = last === undefined ? undefined : steps[last.index]
       if (last !== undefined && lastStep !== undefined && (lastStep.screenshot ?? 'viewport') !== 'none') {
-        const lastShots = await captureRun(
-          active,
-          `flow-${String(last.index + 1).padStart(2, '0')}-${slug(lastStep.name)}`,
-          call,
-          lastStep.screenshot === 'full',
-        )
-        results[results.length - 1] = { ...last, shotPaths: lastShots.map((shot) => shot.path) }
-        shots.push(...lastShots)
+        try {
+          const lastShots = await captureRun(
+            active,
+            `flow-${String(last.index + 1).padStart(2, '0')}-${slug(lastStep.name)}`,
+            call,
+            lastStep.screenshot === 'full',
+          )
+          results[results.length - 1] = { ...last, shotPaths: lastShots.map((shot) => shot.path) }
+          shots.push(...lastShots)
+        } catch (error) {
+          if (!isCancellationError(error, call.signal)) throw error
+          aborted = true
+          truncationReason = 'aborted'
+          nextStepIndex = last.index < steps.length - 1 ? last.index + 1 : last.index
+        }
       }
     }
     const stopped = truncated || aborted
@@ -1964,16 +2044,50 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         )
       }
     }
-    const routed = await prepareShots(run, run.outcome.saved, {
-      inlineRequested: inlineImages,
-      maxInline: MAX_INLINE_IMAGES,
-      dedup: false,
-      ...(signal === undefined ? {} : { signal }),
+    const metadataOnly = (): { shots: ShotMeta[]; inline: InlineImage[]; note: string } => ({
+      shots: run.outcome.saved.map((shot) => shotMeta(shot)),
+      inline: [],
+      note: run.outcome.saved.length === 0
+        ? ''
+        : `已取消，未内联；截图已落盘：${run.outcome.saved.map((shot) => shot.path).join(', ')}`,
     })
+    let cancelledDuringInline = false
+    let routed: { shots: ShotMeta[]; inline: InlineImage[]; note: string }
+    if (signal?.aborted === true) {
+      cancelledDuringInline = true
+      routed = metadataOnly()
+    } else {
+      try {
+        routed = await prepareShots(
+          {
+            runId: run.runId,
+            kind: run.kind,
+            inlineHashes: run.inlineHashes,
+            driver: run.driver,
+            live: !run.autoClosed,
+          },
+          run.outcome.saved,
+          {
+            inlineRequested: inlineImages,
+            maxInline: MAX_INLINE_IMAGES,
+            dedup: false,
+            updateFrame: run.kind === 'android' || run.kind === 'ios',
+            ...(signal === undefined ? {} : { signal }),
+          },
+        )
+      } catch (error) {
+        if (!isCancellationError(error, signal)) throw error
+        cancelledDuringInline = true
+        routed = metadataOnly()
+      }
+    }
+    if (signal?.aborted === true) cancelledDuringInline = true
+    const aborted = run.outcome.aborted || cancelledDuringInline
+    const status: FlowStatus = cancelledDuringInline ? 'partial' : run.outcome.status
     return content({
       runId: run.runId,
       flowName,
-      status: run.outcome.status,
+      status,
       networkMode: run.networkMode,
       ...(run.harPath === undefined ? {} : { harPath: run.harPath }),
       ...(run.harSaved === undefined ? {} : { harSaved: run.harSaved }),
@@ -1982,7 +2096,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       replayMisses: run.replayMisses,
       autoClosed: run.autoClosed,
       truncatedByTimeBudget: run.outcome.truncatedByTimeBudget,
-      ...(run.outcome.aborted ? { aborted: true } : {}),
+      ...(aborted ? { aborted: true } : {}),
       nextStepIndex: run.outcome.nextStepIndex,
       ...(partial && run.partialPath !== undefined ? { partialPath: run.partialPath } : {}),
       ...(partial && run.outcome.truncationReason !== undefined ? { truncationReason: run.outcome.truncationReason } : {}),

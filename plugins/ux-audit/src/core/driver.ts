@@ -370,6 +370,8 @@ export interface AuditDriver {
   screenshot(options: DriverShotOptions, call: DriverCallContext): Promise<CaptureResult>
   /** Feedback after a shot is stored, so coordinate spaces align. */
   syncShotFrame?(width: number, height: number): void
+  /** Project raw/logical element rects into the current displayed image frame for tool output. */
+  projectElements?(elements: readonly ElementRef[]): ElementRef[]
   readElements(call: DriverCallContext, options?: ElementReadOptions): Promise<ElementSnapshot>
   probe(checks: readonly ProbeName[], call: DriverCallContext, options?: ProbeOptions): Promise<ProbeReport>
   act(request: ActionRequest, elements: readonly ElementRef[], call: DriverCallContext): Promise<ActionResult>

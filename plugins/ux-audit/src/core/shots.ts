@@ -343,6 +343,7 @@ export async function buildMobilePreview(
       ], runOptions)
     }
     const data = await readFile(outputPath)
+    throwIfAborted(signal, 'inline preview')
     if (data.length < 3 || data[0] !== 0xff || data[1] !== 0xd8) return undefined
     const size = readEncodedSize(data)
     if (size.width <= 0 || size.height <= 0) return undefined

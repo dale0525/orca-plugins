@@ -500,8 +500,12 @@ export class AndroidDriver implements AuditDriver {
   private readonly options: AndroidDriverOptions
   private serial: string | undefined
   private screen: Screen | undefined
+  /** Displayed coordinate frame, set by `syncShotFrame` (may be a downscaled inline preview). */
   private shotWidth = 0
   private shotHeight = 0
+  /** Raw screencap/logical source size; element rects stay in this single source space. */
+  private captureWidth = 0
+  private captureHeight = 0
   private lastTree: { nodes: UiNode[]; dumpMs: number; treeError?: string } | undefined
   private treeDirty = true
   private dumpTimeoutMs = DEFAULT_DUMP_TIMEOUT_MS
@@ -524,10 +528,14 @@ export class AndroidDriver implements AuditDriver {
     this.serial = await this.resolveDevice(target.deviceId)
     this.pkg = target.appPackage !== undefined && target.appPackage !== '' ? assertPackage(target.appPackage) : ''
     this.screen = await this.readScreen()
+    this.captureWidth = this.screen.effWidth
+    this.captureHeight = this.screen.effHeight
 
     if (this.pkg !== '') {
       await this.launchApp(this.pkg, call)
       this.screen = await this.readScreen()
+      this.captureWidth = this.screen.effWidth
+      this.captureHeight = this.screen.effHeight
     }
     await this.startLogcat()
     await this.capture(call)
@@ -543,6 +551,8 @@ export class AndroidDriver implements AuditDriver {
     const encoded = readEncodedSize(png)
     const width = encoded.width > 0 ? encoded.width : (this.screen?.effWidth ?? this.screenWidth())
     const height = encoded.height > 0 ? encoded.height : (this.screen?.effHeight ?? this.screenHeight())
+    this.captureWidth = width
+    this.captureHeight = height
     return {
       shots: [{ data: png, mediaType: 'image/png', width, height }],
       pageWidth: width,
@@ -564,7 +574,7 @@ export class AndroidDriver implements AuditDriver {
       role: node.className,
       name: elementName(node).slice(0, 60),
       selector: node.resourceId !== '' ? node.resourceId : node.className,
-      rect: this.toShotRect(node.bounds),
+      rect: this.toSourceRect(node.bounds),
       ...(node.resourceId === '' ? {} : { resourceId: node.resourceId }),
       ...(node.parentIndex === undefined ? {} : { parentIndex: node.parentIndex }),
       interactive: node.clickable && node.enabled,
@@ -777,23 +787,32 @@ export class AndroidDriver implements AuditDriver {
     }
   }
 
-  /** The screenshot width to report (falls back to effective display width). */
+  /** Raw source width (capture/logical space); the displayed preview frame never changes it. */
+  private sourceWidth(): number {
+    return this.captureWidth > 0 ? this.captureWidth : this.screen?.effWidth ?? this.shotWidth
+  }
+
+  private sourceHeight(): number {
+    return this.captureHeight > 0 ? this.captureHeight : this.screen?.effHeight ?? this.shotHeight
+  }
+
   private screenWidth(): number {
-    return this.shotWidth > 0 ? this.shotWidth : this.screen?.effWidth ?? 0
+    return this.sourceWidth()
   }
 
   private screenHeight(): number {
-    return this.shotHeight > 0 ? this.shotHeight : this.screen?.effHeight ?? 0
+    return this.sourceHeight()
   }
 
-  /** Map a device-pixel rect into screenshot pixel space. */
-  private toShotRect(
+  /** Map device bounds into the raw source/logical coordinate space (stored rects). */
+  private toSourceRect(
     bounds: { x: number; y: number; width: number; height: number },
   ): { x: number; y: number; width: number; height: number } {
     const eff = this.screen
-    if (eff === undefined || this.shotWidth <= 0 || this.shotHeight <= 0) return bounds
-    const sx = this.shotWidth / eff.effWidth
-    const sy = this.shotHeight / eff.effHeight
+    if (eff === undefined || this.captureWidth <= 0 || this.captureHeight <= 0) return bounds
+    const sx = this.captureWidth / eff.effWidth
+    const sy = this.captureHeight / eff.effHeight
+    if (sx === 1 && sy === 1) return bounds
     return {
       x: Math.round(bounds.x * sx),
       y: Math.round(bounds.y * sy),
@@ -802,7 +821,7 @@ export class AndroidDriver implements AuditDriver {
     }
   }
 
-  /** Convert device-pixel coordinates back to the effective display for input. */
+  /** Convert a displayed-frame point (preview/raw inline image) back to device pixels for input. */
   private toDevice(x: number, y: number): { x: number; y: number } {
     const eff = this.screen
     if (eff === undefined) return { x, y }
@@ -811,11 +830,21 @@ export class AndroidDriver implements AuditDriver {
     return { x: Math.round(x * sx), y: Math.round(y * sy) }
   }
 
-  /** Resolve an action point from explicit x/y or an element index/text. */
+  /** Convert a point in raw source/logical rect space back to device pixels for input. */
+  private toDeviceFromSource(x: number, y: number): { x: number; y: number } {
+    const eff = this.screen
+    if (eff === undefined || this.captureWidth <= 0 || this.captureHeight <= 0) return { x, y }
+    return {
+      x: Math.round((x * eff.effWidth) / this.captureWidth),
+      y: Math.round((y * eff.effHeight) / this.captureHeight),
+    }
+  }
+
+  /** Resolve an action point from explicit x/y (displayed frame) or an element index/text (source). */
   private resolveDevicePoint(request: ActionRequest, elements: readonly ElementRef[]): { x: number; y: number } {
     if (request.x !== undefined && request.y !== undefined) return this.toDevice(request.x, request.y)
     const point = resolvePoint(request, elements)
-    return this.toDevice(point.x, point.y)
+    return this.toDeviceFromSource(point.x, point.y)
   }
 
   /** Resolve a swipe/scroll origin: explicit point, element, or the screen centre by default. */
@@ -828,7 +857,28 @@ export class AndroidDriver implements AuditDriver {
       })
     }
     const point = resolvePoint(request, elements)
-    return this.toDevice(point.x, point.y)
+    return this.toDeviceFromSource(point.x, point.y)
+  }
+
+  projectElements(elements: readonly ElementRef[]): ElementRef[] {
+    const sourceW = this.sourceWidth()
+    const sourceH = this.sourceHeight()
+    const frameW = this.shotWidth
+    const frameH = this.shotHeight
+    if (sourceW <= 0 || sourceH <= 0 || frameW <= 0 || frameH <= 0 || (frameW === sourceW && frameH === sourceH)) {
+      return elements as ElementRef[]
+    }
+    const sx = frameW / sourceW
+    const sy = frameH / sourceH
+    return elements.map((element) => ({
+      ...element,
+      rect: {
+        x: Math.round(element.rect.x * sx),
+        y: Math.round(element.rect.y * sy),
+        width: Math.round(element.rect.width * sx),
+        height: Math.round(element.rect.height * sy),
+      },
+    }))
   }
 
   /** Capture the screen to PNG bytes. */
@@ -909,7 +959,7 @@ export class AndroidDriver implements AuditDriver {
       index: node.index,
       role: node.className,
       label: elementName(node),
-      rect: this.toShotRect(node.bounds),
+      rect: this.toSourceRect(node.bounds),
       ...(node.parentIndex === undefined ? {} : { parentIndex: node.parentIndex }),
       interactive: node.clickable && node.enabled,
     }))
