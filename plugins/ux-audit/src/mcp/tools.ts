@@ -22,6 +22,7 @@
  *
  * @module ux-audit/mcp/tools
  */
+import { createHash } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
 import { basename, extname, join, relative, resolve } from 'node:path'
 
@@ -66,7 +67,8 @@ import {
 import { expandHomePath, resolveAuditHome } from '../core/home.ts'
 import { ensureRunDirs, pruneRuns, writeReport } from '../core/report.ts'
 import { AuditSession, type AuditRun, type CloseOutcome } from '../core/session.ts'
-import { MAX_INLINE_IMAGES } from '../core/shots.ts'
+import { MAX_INLINE_IMAGES, MAX_MOBILE_INLINE_IMAGES, buildMobilePreview } from '../core/shots.ts'
+import { MAX_FINDING_MESSAGE_CHARS, truncateFindingMessage } from '../core/probes.ts'
 import { AndroidDriver } from '../drivers/android.ts'
 import { IosDriver } from '../drivers/ios.ts'
 import { PlaywrightDriver } from '../drivers/playwright.ts'
@@ -83,11 +85,11 @@ export const INSTRUCTIONS = [
   '每次 ux_open 新建独立 run（临时浏览器 profile）；多个 run 同时存活时必须传 runId，否则报错。',
   '传 profileName 跨 run 复用持久 profile（如保留登录）；省略用临时 profile，run 关闭即删。',
   '元素按元素表 index、可见文本或截图像素坐标 x/y 定位。',
-  'ux_act 刷新元素表，旧 index 可能失效。只读状态（全文、属性、滚动指标）用 action "read"，不要执行 JS。',
-  '驱动无法判定的探针列入 "inconclusive"，不会静默通过。',
-  'ux_run_flow 回放内联 steps 或 flowPath；vars 填充两种形式的 {{placeholders}}。ux_run_suite 以隔离回归套件运行 flow 目录。',
+  'ux_act 默认不返回元素表、不截图；需要时显式传 includeElements:true / screenshot:"viewport"|"full"。只读状态（全文、属性、滚动指标）用 action "read"，不要执行 JS。',
+  '驱动无法判定的探针列入 "inconclusive"，不会静默通过；ux_probe 默认最多返回 50 条 findings，用 offset/nextOffset 分页，counts 与 totalFindings 始终为全量。',
+  'ux_run_flow 回放内联 steps 或 flowPath；vars 填充两种形式的 {{placeholders}}。screenshotMode 默认 "last"（none/fail/last/all），inlineImages 默认 false。ux_run_suite 以隔离回归套件运行 flow 目录。',
   'networkMode "record" 保存脱敏 HAR（去除 cookies/tokens/credentials）；"replay" 离线从 HAR 回放，未录制请求记入 replayMisses 并视为失败。',
-  '截图写入 run 目录并作为 MCP image 块内联（每次结果最多 4 张）。',
+  '截图默认只落盘并在 JSON 返回 shots[].path，不内联 base64；确需看图时用 ux_screenshot（inlineImages 默认 true，同一 run 内按内容 hash 去重，fullPage 默认只内联首屏，Android/iOS 内联预览为 <=1024px JPEG q70 且单次最多 1 张）。',
   '最后 ux_report 出报告，再 ux_close 释放目标。',
 ].join('\n')
 
@@ -99,8 +101,16 @@ interface SavedShot {
   readonly width: number
   readonly height: number
   readonly data: Buffer
+  /** SHA-256 of the saved bytes, used for per-run inline dedup. */
+  readonly hash: string
   /** Set when this shot is one band of a split full-page capture. */
   readonly segment?: { readonly index: number; readonly total: number; readonly top: number }
+}
+
+/** One image block ready for the MCP response (possibly a downscaled mobile preview). */
+interface InlineImage {
+  readonly data: Buffer
+  readonly mediaType: 'image/jpeg' | 'image/png'
 }
 
 /** The metadata shape written into the JSON text block. */
@@ -112,6 +122,8 @@ interface ShotMeta {
   readonly height: number
   /** Carried through from {@link SavedShot.segment} so a caller can line shots up with bands. */
   readonly segment?: { readonly index: number; readonly total: number; readonly top: number }
+  /** True when this exact image was already inlined in this run and was not sent again. */
+  readonly deduped?: true
 }
 
 /** What the status bar shows about the session. */
@@ -159,6 +171,7 @@ const SHOT_FORMATS = ['jpeg', 'png'] as const
 const SHOT_SCREENSHOTS = ['viewport', 'full', 'none'] as const
 const NETWORK_MODES = ['live', 'record', 'replay'] as const
 const COLOR_SCHEMES = ['light', 'dark'] as const
+const FLOW_SCREENSHOT_MODES = ['none', 'fail', 'last', 'all'] as const
 /** The `ux_act` action surface: the driver actions plus the run-level viewport/colorScheme/goto controls. */
 const ACT_ACTION_NAMES = [...ACTION_NAMES, 'viewport', 'colorScheme', 'goto'] as const
 
@@ -439,28 +452,58 @@ function openTargetOf(args: Record<string, unknown>): OpenTarget {
   return built as OpenTarget
 }
 
+/** Default cap on inconclusive items carried on the wire. */
+const MAX_INCONCLUSIVE_ITEMS = 20
+
+/** Truncate a finding's message detail to the wire budget, leaving other details untouched. */
+function truncateFinding(finding: Finding): Finding {
+  const message = finding.detail.message
+  if (typeof message !== 'string' || message.length <= MAX_FINDING_MESSAGE_CHARS) return finding
+  return {
+    ...finding,
+    detail: { ...finding.detail, message: truncateFindingMessage(message) },
+  }
+}
+
 /**
- * Reduce a probe report to the shape the tool schema declares.
+ * Reduce a probe report to one paginated wire page while keeping full-report totals.
  *
  * @param report - the driver's report.
- * @returns findings, inconclusive items and severity counts.
+ * @param maxFindings - page size for findings.
+ * @param offset - 0-based findings offset.
+ * @param maxInconclusive - cap on inconclusive items in this response.
+ * @returns the paginated findings plus full counts and truncation flags.
  */
-function summarise(report: ProbeReport, maxFindings: number): {
+function summarise(report: ProbeReport, maxFindings: number, offset: number, maxInconclusive = MAX_INCONCLUSIVE_ITEMS): {
   findings: Finding[]
   inconclusive: InconclusiveItem[]
-  truncated: number
+  inconclusiveTotal: number
+  inconclusiveTruncated: boolean
+  truncated: boolean
   counts: Record<string, number>
+  totalFindings: number
+  offset: number
+  nextOffset?: number
 } {
-  const findings = report.findings.slice(0, maxFindings)
-  // Counts stay over the full, untruncated report (the real totals), while `truncated` states how
-  // many findings were cut for the wire so the two numbers never silently disagree.
+  const totalFindings = report.findings.length
+  const findings = report.findings.slice(offset, offset + maxFindings).map(truncateFinding)
+  const nextOffset = offset + findings.length < totalFindings ? offset + findings.length : undefined
+  // Counts stay over the full, untruncated report (the real totals), while `truncated` is true when
+  // this page omitted findings or the driver itself dropped some.
   const counts: Record<string, number> = { P0: 0, P1: 0 }
   for (const finding of report.findings) counts[finding.severity] = (counts[finding.severity] ?? 0) + 1
+  const inconclusiveTotal = report.inconclusive.length
+  const inconclusive = report.inconclusive.slice(0, maxInconclusive)
   return {
     findings,
-    inconclusive: report.inconclusive,
-    truncated: report.truncated + (report.findings.length - findings.length),
+    inconclusive,
+    inconclusiveTotal,
+    inconclusiveTruncated: inconclusiveTotal > inconclusive.length,
+    truncated: nextOffset !== undefined || report.truncated > 0,
     counts,
+    totalFindings,
+    offset,
+    ...(nextOffset === undefined ? {} : { nextOffset }),
   }
 }
 
@@ -498,7 +541,7 @@ function shotMeta(shot: SavedShot): ShotMeta {
 }
 
 /** Build one MCP tool result: a JSON text block followed by image blocks. */
-function content(value: unknown, inline: readonly SavedShot[]): CallToolResult {
+function content(value: unknown, inline: readonly InlineImage[]): CallToolResult {
   const blocks: ContentBlock[] = [{ type: 'text', text: JSON.stringify(value) }]
   for (const shot of inline) {
     blocks.push({ type: 'image', data: shot.data.toString('base64'), mimeType: shot.mediaType })
@@ -550,7 +593,7 @@ export const MCP_TOOLS: readonly McpTool[] = [
         dumpTimeoutMs: { type: 'integer', minimum: 1, maximum: 60000, description: 'Android uiautomator dump 超时毫秒，默认 12000。' },
         settleMs: { type: 'integer', minimum: 0, maximum: 10000, description: '打开后等待毫秒，让页面稳定；默认 0。' },
         screenshot: { type: 'string', enum: SHOT_SCREENSHOTS, description: '首屏截图：viewport（默认）/full（整页）/none（不截屏，shots: []）。' },
-        inlineImages: { type: 'boolean', description: '截图是否内联为 base64 图片块；默认 true，false 仍落盘并返回元数据。' },
+        inlineImages: { type: 'boolean', description: '截图是否内联为 base64 图片块；默认 false（仅落盘并返回 shots[].path），显式 true 才内联。' },
         timeBudgetMs: { type: 'integer', minimum: 0, maximum: 600000, description: '整次调用壁钟预算毫秒；默认 30000，0 不限制。' },
     } },
   },
@@ -565,14 +608,16 @@ export const MCP_TOOLS: readonly McpTool[] = [
         width: { type: 'integer', description: '裁剪宽度（截图像素）。' },
         height: { type: 'integer', description: '裁剪高度（截图像素）。' },
         scale: { type: 'number', description: '显式缩放，1 为原像素；默认按长边设置。' },
-        format: { type: 'string', enum: SHOT_FORMATS, description: '编码格式；默认 jpeg。' },
+        format: { type: 'string', enum: SHOT_FORMATS, description: '编码格式；默认 jpeg（q70）。' },
+        inlineImages: { type: 'boolean', description: '是否把截图内联为 base64 图片块；默认 true，false 仅落盘并返回路径。同一 run 内已内联过的相同内容（SHA-256）只返回路径与 deduped: true。' },
+        maxInlineImages: { type: 'integer', minimum: 1, maximum: 4, description: '最多内联的截图张数；fullPage 多带默认仅内联第 1 张（首屏），显式传值可覆盖（最大 4）。' },
         settleMs: { type: 'integer', minimum: 0, maximum: 10000, description: '截图前等待毫秒，让页面稳定；默认 0。' },
         timeBudgetMs: { type: 'integer', minimum: 0, maximum: 600000, description: '整次调用壁钟预算毫秒；默认 20000，0 不限制。' },
     } },
   },
   {
     name: 'ux_probe',
-    description: '运行确定性检查，返回带实测值的 findings：overflow、truncation、overlap、contrast、focus、console、touch-target（mobile/tablet：交互目标 <44px）、safe-area（Android WebView：控件位于刘海/手势带）。contrast 会合成祖先 opacity，无法解析的颜色（oklch()、color-mix()）记为 inconclusive 而不猜测。省略 `checks` 则运行当前驱动可判定的探针；请求但驱动无法判定的检查列入 `inconclusive`，不会静默通过。',
+    description: '运行确定性检查，返回带实测值的 findings（默认每页 50 条，用 offset/nextOffset 分页，counts/totalFindings 始终全量）：overflow、truncation、overlap、contrast、focus、console、touch-target（mobile/tablet：交互目标 <44px）、safe-area（Android WebView：控件位于刘海/手势带）。contrast 会合成祖先 opacity，无法解析的颜色（oklch()、color-mix()）记为 inconclusive 而不猜测。省略 `checks` 则运行当前驱动可判定的探针；请求但驱动无法判定的检查列入 `inconclusive`，不会静默通过。',
     inputSchema: { type: 'object', additionalProperties: false, properties: {
         runId: { type: 'string', description: '要探测的 run；默认唯一的活动 run。' },
         checks: {
@@ -584,13 +629,15 @@ export const MCP_TOOLS: readonly McpTool[] = [
         minTouchTargetCssPx: { type: 'integer', minimum: 1, description: 'touch-target 最小 CSS 像素；默认按平台约定。' },
         minTouchTargetDp: { type: 'integer', minimum: 1, description: 'touch-target 最小 dp（移动端）；默认按平台约定。' },
         refresh: { type: 'boolean', description: '探测前强制刷新元素树。' },
-        maxFindings: { type: 'integer', minimum: 1, maximum: 10000, description: '返回 findings 上限；默认取设置 maxFindings（200），超出计入 truncated。' },
+        maxFindings: { type: 'integer', minimum: 1, maximum: 10000, description: '单页 findings 上限；默认取设置 maxFindings（50）。' },
+        offset: { type: 'integer', minimum: 0, description: 'findings 分页偏移（0 起，默认 0）；用返回的 nextOffset 取下一页。' },
+        maxInconclusive: { type: 'integer', minimum: 1, maximum: 1000, description: 'inconclusive 条目上限；默认 20，同时返回 inconclusiveTotal 与 inconclusiveTruncated。' },
         timeBudgetMs: { type: 'integer', minimum: 0, maximum: 600000, description: '整次调用壁钟预算毫秒；默认 25000，0 不限制。' },
     } },
   },
   {
     name: 'ux_act',
-    description: '对目标执行一个动作（click/fill/select/press/scroll/hover/hotkey/swipe/read），返回更新后的元素表与截图。元素可用上个元素表的 index、可见文本或截图像素坐标 x/y 定位（click/hover，全平台）。scroll：无 target 在页面中心滚轮；有 x/y 在换算后的点滚轮；有 target 先滚动到可见再在其可见中心滚轮，可滚动容器与不滚动的 onWheel 浮层都能收到真实滚轮（目标不可滚动不算错误）。read 返回目标（省略时为文档滚动根）的结构化只读状态：完整 textContent/innerText（超出以 `truncated` 标记）、白名单属性/状态（password 值已脱敏）、滚动指标含 `distanceToBottom`、`rect`、`visible`、`inViewport`；不执行 JS 表达式。`settleMs` 在动作后、重读元素表前等待；web/CDP 还会等待有界 double-rAF 帧，使单帧更新默认可见。',
+    description: '对目标执行一个动作（click/fill/select/press/scroll/hover/hotkey/swipe/read），默认不读元素表、不截图（includeElements:false、screenshot:"none"），显式传参可恢复返回。元素可用上个元素表的 index、可见文本或截图像素坐标 x/y 定位（click/hover，全平台）。scroll：无 target 在页面中心滚轮；有 x/y 在换算后的点滚轮；有 target 先滚动到可见再在其可见中心滚轮，可滚动容器与不滚动的 onWheel 浮层都能收到真实滚轮（目标不可滚动不算错误）。read 返回目标（省略时为文档滚动根）的结构化只读状态：textContent/innerText 每字段默认上限 2000 字符（maxTextLength 可覆盖，超出以 `truncated` 标记）、白名单属性/状态（password 值已脱敏）、滚动指标含 `distanceToBottom`、`rect`、`visible`、`inViewport`；不执行 JS 表达式。`settleMs` 在动作后、重读元素表前等待；web/CDP 还会等待有界 double-rAF 帧，使单帧更新默认可见。',
     inputSchema: { type: 'object', additionalProperties: false, properties: {
         runId: { type: 'string', description: '要操作的 run；默认唯一的活动 run。' },
         action: { type: 'string', enum: ACT_ACTION_NAMES, description: '动作：click/fill/select/press/scroll/hover/hotkey/swipe/read，或 run 级 viewport/colorScheme/goto（仅 web/cdp）。' },
@@ -611,9 +658,10 @@ export const MCP_TOOLS: readonly McpTool[] = [
         height: { type: 'integer', minimum: 1, maximum: 8192, description: 'action "viewport" 显式高度，须与 width 同时提供。' },
         colorScheme: { type: 'string', enum: COLOR_SCHEMES, description: 'action "colorScheme" 切换的配色（web/cdp）。' },
         url: { type: 'string', description: 'action "goto" 导航地址（http/https/file/about:blank）。' },
-        includeElements: { type: 'boolean', description: '是否读取并返回元素表；默认 true。false 时返回 elements: [] 与 elementsOmitted: true。' },
-        screenshot: { type: 'string', enum: SHOT_SCREENSHOTS, description: '动作后截图：viewport（默认）/full/none（不截屏，shots: []）。' },
-        inlineImages: { type: 'boolean', description: '是否把截图内联为 base64 图片块；默认 true。' },
+        includeElements: { type: 'boolean', description: '是否读取并返回元素表；默认 false（返回 elements: [] 与 elementsOmitted: true），显式 true 才读取。' },
+        screenshot: { type: 'string', enum: SHOT_SCREENSHOTS, description: '动作后截图：none（默认，不截屏）/viewport/full。' },
+        inlineImages: { type: 'boolean', description: '是否把截图内联为 base64 图片块；默认 false，显式 true 才内联。' },
+        maxTextLength: { type: 'integer', minimum: 1, maximum: 100000, description: 'action "read" 每字段文本上限；默认 2000 字符。' },
         timeBudgetMs: { type: 'integer', minimum: 0, maximum: 600000, description: '整次调用壁钟预算毫秒；默认 20000，0 不限制。' },
       },
       required: ['action'],
@@ -629,14 +677,14 @@ export const MCP_TOOLS: readonly McpTool[] = [
         times: { type: 'integer', description: 'rapid-click 点击次数；默认 10。' },
         length: { type: 'integer', description: 'long-input 字符数；默认 2000。' },
         screenshot: { type: 'string', enum: SHOT_SCREENSHOTS, description: '压测后截图：viewport（默认）/full/none（不截屏，shots: []）。' },
-        inlineImages: { type: 'boolean', description: '是否把截图内联为 base64 图片块；默认 true。' },
+        inlineImages: { type: 'boolean', description: '是否把截图内联为 base64 图片块；默认 false，显式 true 才内联。' },
       },
       required: ['mode'],
     },
   },
   {
     name: 'ux_run_flow',
-    description: '对同一 run 回放固定步骤序列并收集每步证据，便于修复前后对比探针结果。传内联 `steps`（作用于已有 run）或 `flowPath` JSON 文件；不传 runId 时 flow 文件会自建隔离 run 并在结束时关闭。`vars` 为两种形式填充 {{placeholders}}。每步截图都落盘，仅最后几张内联。默认首个失败即停止，stopOnFailure: false 可继续。步骤支持 goto、viewport、colorScheme、click/fill/select/press/scroll/hover/hotkey/swipe/read、rotate、wait、assert；a read step carries its structured state on that step\'s `read` field.',
+    description: '对同一 run 回放固定步骤序列并收集每步证据，便于修复前后对比探针结果。传内联 `steps`（作用于已有 run）或 `flowPath` JSON 文件；不传 runId 时 flow 文件会自建隔离 run 并在结束时关闭。`vars` 为两种形式填充 {{placeholders}}。`screenshotMode` 默认 last（none/fail/last/all），截图落盘且 `inlineImages` 默认 false。默认首个失败即停止，stopOnFailure: false 可继续。步骤支持 goto、viewport、colorScheme、click/fill/select/press/scroll/hover/hotkey/swipe/read、rotate、wait、assert；a read step carries its structured state on that step\'s `read` field.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {
         runId: { type: 'string', description: '要驱动的 run。内联 steps 默认唯一活动 run；flowPath 且无 runId 时自建并关闭专用 run。' },
         targetType: { type: 'string', enum: TARGET_KINDS, description: '内联 steps 的期望目标类型；flowPath 时覆盖文件头。' },
@@ -648,6 +696,8 @@ export const MCP_TOOLS: readonly McpTool[] = [
         profileName: { type: 'string', description: '本次调用新建 run 的命名 profile；省略用隔离临时 profile。' },
         headed: { type: 'boolean', description: '本次调用新建 run 显示浏览器窗口。' },
         stopOnFailure: { type: 'boolean', description: '首个失败步骤即停止；默认 true。' },
+        screenshotMode: { type: 'string', enum: FLOW_SCREENSHOT_MODES, description: '步骤截图策略：none（不截）/fail（仅失败步骤）/last（默认，仅最后执行步骤）/all（全部步骤）。' },
+        inlineImages: { type: 'boolean', description: '是否把流程截图内联为 base64 图片块；默认 false（仅落盘返回路径）。' },
         timeBudgetMs: { type: 'integer', minimum: 0, maximum: 600000, description: '整次调用（含建跑开销）壁钟预算毫秒；默认 45000，0 不限制。触及时优雅收尾并返回 status "partial"、truncatedByTimeBudget、nextStepIndex，保留已完成步骤。' },
         fromStep: { type: 'integer', minimum: 0, description: '从第几步开始（0 起，默认 0）；与已有 runId 一起从 partial 的 nextStepIndex 续跑。' },
     } },
@@ -841,6 +891,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       width: shot.width,
       height: shot.height,
       data: shot.data,
+      hash: createHash('sha256').update(shot.data).digest('hex'),
       ...(shot.segment === undefined ? {} : { segment: shot.segment }),
     }
   }
@@ -887,15 +938,66 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     return saved
   }
 
-  /** Decide which captured shots travel inline, and say what happened to the rest. */
-  function routeShots(saved: readonly SavedShot[]): { inline: SavedShot[]; note: string } {
-    if (saved.length === 0) return { inline: [], note: '' }
+  /**
+   * Decide which captured shots travel inline, optionally dedup by content hash within a run,
+   * and build a JPEG preview for Android/iOS inline images while leaving disk originals intact.
+   */
+  async function prepareShots(
+    run: { readonly kind: TargetKind; readonly inlineHashes: Set<string> },
+    saved: readonly SavedShot[],
+    options: {
+      readonly inlineRequested: boolean
+      readonly maxInline: number
+      readonly dedup: boolean
+      readonly signal?: AbortSignal
+    },
+  ): Promise<{ shots: ShotMeta[]; inline: InlineImage[]; note: string }> {
+    if (saved.length === 0) return { shots: [], inline: [], note: '' }
+    const metas: ShotMeta[] = saved.map((shot) => shotMeta(shot))
     const paths = saved.map((shot) => shot.path).join(', ')
-    const inline = saved.slice(0, MAX_INLINE_IMAGES)
-    const note = saved.length > inline.length
-      ? `只内联了前 ${inline.length} 张截图；其余已落盘：${paths}`
-      : `截图已落盘：${paths}`
-    return { inline, note }
+    if (!options.inlineRequested) {
+      return { shots: metas, inline: [], note: `截图已落盘：${paths}` }
+    }
+    const mobile = run.kind === 'android' || run.kind === 'ios'
+    const cap = mobile ? Math.min(options.maxInline, MAX_MOBILE_INLINE_IMAGES) : options.maxInline
+    const selected: SavedShot[] = []
+    for (let index = 0; index < Math.min(cap, saved.length); index += 1) {
+      const shot = saved[index]
+      if (shot === undefined) continue
+      if (options.dedup && run.inlineHashes.has(shot.hash)) {
+        metas[index] = { ...(metas[index] as ShotMeta), deduped: true }
+        continue
+      }
+      run.inlineHashes.add(shot.hash)
+      selected.push(shot)
+    }
+    const inline: InlineImage[] = []
+    for (const shot of selected) {
+      if (mobile) {
+        const preview = await buildMobilePreview(
+          { data: shot.data, mediaType: shot.mediaType, width: shot.width, height: shot.height },
+          options.signal === undefined ? {} : { signal: options.signal },
+        )
+        inline.push(preview === undefined
+          ? { data: shot.data, mediaType: shot.mediaType }
+          : { data: preview.data, mediaType: preview.mediaType })
+      } else {
+        inline.push({ data: shot.data, mediaType: shot.mediaType })
+      }
+    }
+    const deduped = metas.filter((meta) => meta.deduped === true).length
+    let note: string
+    if (inline.length === 0) {
+      note = deduped > 0
+        ? `截图内容与本次 run 已内联过的相同（deduped）；已落盘：${paths}`
+        : `截图已落盘：${paths}`
+    } else if (inline.length < saved.length) {
+      note = `只内联了前 ${inline.length} 张截图；其余已落盘：${paths}`
+      if (deduped > 0) note += `（${deduped} 张因内容重复 deduped）`
+    } else {
+      note = `截图已落盘：${paths}`
+    }
+    return { shots: metas, inline, note }
   }
 
   /** `ux_open`. */
@@ -920,7 +1022,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       const dumpTimeoutMs = positiveIntegerArg(args, 'dumpTimeoutMs')
       const settleMs = settleMsArg(args)
       const screenshot = enumArg(args, 'screenshot', SHOT_SCREENSHOTS) ?? 'viewport'
-      const inlineImages = booleanArg(args, 'inlineImages') ?? true
+      const inlineImages = booleanArg(args, 'inlineImages') ?? false
       const requested: ViewportRequest = width !== undefined && height !== undefined ? { width, height } : preset
       const target = openTargetOf(args)
       if (target.targetType === 'desktop') throw new Error(DESKTOP_UNSUPPORTED)
@@ -969,7 +1071,12 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
           }
           return captureRun(active, 'open', call, screenshot === 'full')
         })
-        const routed = routeShots(saved)
+        const routed = await prepareShots({ kind: run.driver.kind, inlineHashes: run.inlineHashes }, saved, {
+          inlineRequested: inlineImages,
+          maxInline: screenshot === 'full' ? 1 : MAX_INLINE_IMAGES,
+          dedup: false,
+          signal,
+        })
         const descriptor = run.target
         const value = {
           runId: run.runId,
@@ -993,7 +1100,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
           ...(run.tree.dumpMs === undefined ? {} : { dumpMs: run.tree.dumpMs }),
           ...(run.tree.treeSparse === undefined ? {} : { treeSparse: run.tree.treeSparse }),
           ...(run.tree.treeError === undefined ? {} : { treeError: run.tree.treeError }),
-          shots: routed.inline.map(shotMeta),
+          shots: routed.shots,
           shotPaths: saved.map((shot) => shot.path),
           note: routed.note,
         }
@@ -1002,7 +1109,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
           notifySession()
           throwIfAborted(signal, 'ux_open')
         }
-        return content(value, inlineImages ? routed.inline : [])
+        return content(value, routed.inline)
       } catch (error) {
         // The run is registered, but the caller never received its runId because a later init step
         // (settle, first capture, element read) failed or was cancelled. Close exactly the run this
@@ -1027,6 +1134,8 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       const scale = numberArg(args, 'scale')
       const format = enumArg(args, 'format', SHOT_FORMATS)
       const fullPage = booleanArg(args, 'fullPage') ?? false
+      const inlineImages = booleanArg(args, 'inlineImages') ?? true
+      const maxInlineImages = integerRangeArg(args, 'maxInlineImages', 1, MAX_INLINE_IMAGES)
       const settleMs = settleMsArg(args)
       const clipParts = [x, y, width, height].filter((value) => value !== undefined).length
       if (clipParts !== 0 && clipParts !== 4) {
@@ -1036,7 +1145,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         ? { x, y, width, height }
         : undefined
 
-      const { captured, saved } = await session.exclusive(runId, async (active) => {
+      const { captured, saved, run } = await session.exclusive(runId, async (active) => {
         const options: DriverShotOptions = {
           fullPage,
           ...(clip === undefined ? {} : { clip }),
@@ -1056,10 +1165,15 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         if (first !== undefined && fullPage !== true && clip === undefined) {
           active.driver.syncShotFrame?.(first.width, first.height)
         }
-        return { captured: result, saved: shots }
+        return { captured: result, saved: shots, run: active }
       })
 
-      const routed = routeShots(saved)
+      const routed = await prepareShots({ kind: run.driver.kind, inlineHashes: run.inlineHashes }, saved, {
+        inlineRequested: inlineImages,
+        maxInline: maxInlineImages ?? (fullPage ? 1 : MAX_INLINE_IMAGES),
+        dedup: true,
+        signal,
+      })
       const bands = fullPage ? bandsOf(captured) : undefined
       const value = {
         pageWidth: captured.pageWidth,
@@ -1068,7 +1182,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         split: captured.split,
         ...(clip === undefined ? {} : { clip }),
         ...(bands === undefined ? {} : { bands }),
-        shots: routed.inline.map(shotMeta),
+        shots: routed.shots,
         note: routed.note,
       }
       return content(value, routed.inline)
@@ -1087,6 +1201,8 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       const minTouchTargetDp = positiveIntegerArg(args, 'minTouchTargetDp')
       const refresh = booleanArg(args, 'refresh')
       const maxFindings = integerRangeArg(args, 'maxFindings', 1, 10000) ?? config().maxFindings
+      const offset = nonNegativeIntegerArg(args, 'offset') ?? 0
+      const maxInconclusive = integerRangeArg(args, 'maxInconclusive', 1, 1000)
       const report = await session.exclusive(runId, async (run) => {
         // Settle inside the exclusive section so the idle timer is paused during the wait.
         await settleDelay(settleMs, call.signal)
@@ -1100,7 +1216,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         }
         return run.driver.probe(checks, call, probeOptions)
       })
-      return content(summarise(report, maxFindings), [])
+      return content(summarise(report, maxFindings, offset, maxInconclusive), [])
     })
   }
 
@@ -1129,9 +1245,10 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       const height = integerRangeArg(args, 'height', 1, 8192)
       const colorSchemeArg = enumArg(args, 'colorScheme', COLOR_SCHEMES)
       const urlArg = stringValueArg(args, 'url')
-      const includeElements = booleanArg(args, 'includeElements') ?? true
-      const screenshot = enumArg(args, 'screenshot', SHOT_SCREENSHOTS) ?? 'viewport'
-      const inlineImages = booleanArg(args, 'inlineImages') ?? true
+      const maxTextLength = integerRangeArg(args, 'maxTextLength', 1, 100000)
+      const includeElements = booleanArg(args, 'includeElements') ?? false
+      const screenshot = enumArg(args, 'screenshot', SHOT_SCREENSHOTS) ?? 'none'
+      const inlineImages = booleanArg(args, 'inlineImages') ?? false
 
       const isViewportAction = action === 'viewport'
       const isColorSchemeAction = action === 'colorScheme'
@@ -1234,6 +1351,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
             ...(keys === undefined ? {} : { keys }),
             ...(durationMs === undefined ? {} : { durationMs }),
             ...(optionIndex === undefined ? {} : { optionIndex }),
+            ...(maxTextLength === undefined ? {} : { maxTextLength }),
             ...(refresh === true ? { refresh: true } : {}),
           }, active.elements, call)
         }
@@ -1249,7 +1367,12 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         const shots = screenshot === 'none' ? [] : await captureRun(active, `act-${action}`, call, screenshot === 'full')
         return { result: outcome, run: active, saved: shots }
       })
-      const routed = routeShots(saved)
+      const routed = await prepareShots({ kind: run.driver.kind, inlineHashes: run.inlineHashes }, saved, {
+        inlineRequested: inlineImages,
+        maxInline: screenshot === 'full' ? 1 : MAX_INLINE_IMAGES,
+        dedup: false,
+        signal,
+      })
       const value = {
         runId: run.runId,
         target: result?.target ?? '',
@@ -1264,11 +1387,11 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         ...(includeElements && run.tree.dumpMs !== undefined ? { dumpMs: run.tree.dumpMs } : {}),
         ...(includeElements && run.tree.treeSparse !== undefined ? { treeSparse: run.tree.treeSparse } : {}),
         ...(includeElements && run.tree.treeError !== undefined ? { treeError: run.tree.treeError } : {}),
-        shots: routed.inline.map(shotMeta),
+        shots: routed.shots,
         shotPaths: saved.map((shot) => shot.path),
         note: routed.note,
       }
-      return content(value, inlineImages ? routed.inline : [])
+      return content(value, routed.inline)
     })
   }
 
@@ -1281,8 +1404,8 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     const times = positiveIntegerArg(args, 'times')
     const length = positiveIntegerArg(args, 'length')
     const screenshot = enumArg(args, 'screenshot', SHOT_SCREENSHOTS) ?? 'viewport'
-    const inlineImages = booleanArg(args, 'inlineImages') ?? true
-    const { outcome, saved } = await session.exclusive(runId, async (active) => {
+    const inlineImages = booleanArg(args, 'inlineImages') ?? false
+    const { outcome, saved, run } = await session.exclusive(runId, async (active) => {
       const result = await active.driver.stress({
         mode,
         ...(selector === undefined ? {} : { selector }),
@@ -1293,18 +1416,23 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       active.elements = snapshot.elements
       active.tree = snapshot
       const shots = screenshot === 'none' ? [] : await captureRun(active, `stress-${mode}`, call, screenshot === 'full')
-      return { outcome: result, saved: shots }
+      return { outcome: result, saved: shots, run: active }
     })
-    const routed = routeShots(saved)
+    const routed = await prepareShots({ kind: run.driver.kind, inlineHashes: run.inlineHashes }, saved, {
+      inlineRequested: inlineImages,
+      maxInline: screenshot === 'full' ? 1 : MAX_INLINE_IMAGES,
+      dedup: false,
+      signal: call.signal,
+    })
     const value = {
       observation: outcome.observation,
       findings: outcome.findings,
       inconclusive: [...outcome.inconclusive],
-      shots: routed.inline.map(shotMeta),
+      shots: routed.shots,
       shotPaths: saved.map((shot) => shot.path),
       note: routed.note,
     }
-    return content(value, inlineImages ? routed.inline : [])
+    return content(value, routed.inline)
   }
 
   /** Execute one flow step through the driver, collecting findings and inconclusive items. */
@@ -1372,7 +1500,11 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     steps: readonly FlowStep[],
     call: DriverCallContext,
     stopOnFailure: boolean,
-    options: { fromStep?: number; deadline?: number } = {},
+    options: {
+      fromStep?: number
+      deadline?: number
+      screenshotMode?: (typeof FLOW_SCREENSHOT_MODES)[number]
+    } = {},
   ): Promise<FlowOutcome> {
     const results: StepOutcome[] = []
     const findings: Finding[] = []
@@ -1381,6 +1513,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     let firstFailure = -1
     const startIndex = options.fromStep ?? 0
     const deadline = options.deadline
+    const screenshotMode = options.screenshotMode ?? 'all'
     let truncated = false
     let aborted = false
     let nextStepIndex: number | null = null
@@ -1419,12 +1552,19 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         reason = error instanceof Error ? error.message : String(error)
       }
 
-      if ((step.screenshot ?? 'viewport') !== 'none') {
+      const ok = reason === undefined && stepFindings.every((finding) => finding.severity !== 'P0')
+      const stepScreenshot = step.screenshot ?? 'viewport'
+      const shouldCapture = screenshotMode !== 'none' && stepScreenshot !== 'none' && (
+        screenshotMode === 'all'
+        || (screenshotMode === 'fail' && !ok)
+        || (screenshotMode === 'last' && (index === steps.length - 1 || (!ok && stopOnFailure) || call.signal.aborted))
+      )
+      if (shouldCapture) {
         const stepShots = await captureRun(
           active,
           `flow-${String(index + 1).padStart(2, '0')}-${slug(step.name)}`,
           call,
-          step.screenshot === 'full',
+          stepScreenshot === 'full',
         )
         stepShotPaths.push(...stepShots.map((shot) => shot.path))
         shots.push(...stepShots)
@@ -1436,7 +1576,6 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       }
       active.target = active.driver.describeTarget()
 
-      const ok = reason === undefined && stepFindings.every((finding) => finding.severity !== 'P0')
       results.push({
         index,
         name: step.name,
@@ -1459,6 +1598,22 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         break
       }
       if (!ok && stopOnFailure) break
+    }
+    // In `last` mode, a flow cut off at a step boundary (time budget/abort) did not capture its
+    // final executed step above; capture it now if the step itself did not opt out.
+    if (screenshotMode === 'last' && shots.length === 0 && results.length > 0) {
+      const last = results[results.length - 1]
+      const lastStep = last === undefined ? undefined : steps[last.index]
+      if (last !== undefined && lastStep !== undefined && (lastStep.screenshot ?? 'viewport') !== 'none') {
+        const lastShots = await captureRun(
+          active,
+          `flow-${String(last.index + 1).padStart(2, '0')}-${slug(lastStep.name)}`,
+          call,
+          lastStep.screenshot === 'full',
+        )
+        results[results.length - 1] = { ...last, shotPaths: lastShots.map((shot) => shot.path) }
+        shots.push(...lastShots)
+      }
     }
     const stopped = truncated || aborted
     const status: FlowStatus = stopped ? 'partial' : firstFailure >= 0 ? 'failed' : 'passed'
@@ -1568,6 +1723,8 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
   /** What one flow run reported, whether it owned its run or reused one. */
   type FlowRun = {
     readonly runId: string
+    readonly kind: TargetKind
+    readonly inlineHashes: Set<string>
     readonly outcome: FlowOutcome
     readonly networkMode: NetworkMode
     readonly harPath?: string
@@ -1593,6 +1750,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       call: DriverCallContext
       fromStep?: number
       deadline?: number
+      screenshotMode?: (typeof FLOW_SCREENSHOT_MODES)[number]
     },
   ): Promise<FlowRun> {
     const target = flowTarget(plan.doc, options.declaredTarget)
@@ -1652,6 +1810,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         (active) => executeFlow(active, plan.steps, options.call, options.stopOnFailure, {
           ...(options.fromStep === undefined ? {} : { fromStep: options.fromStep }),
           ...(options.deadline === undefined ? {} : { deadline: options.deadline }),
+          ...(options.screenshotMode === undefined ? {} : { screenshotMode: options.screenshotMode }),
         }),
       )
     } catch (error) {
@@ -1672,6 +1831,8 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       const harError = run.driver.getLastHarSaveError?.()
       return {
         runId: run.runId,
+        kind: run.driver.kind,
+        inlineHashes: run.inlineHashes,
         outcome,
         networkMode: plan.networkMode,
         ...(plan.harPath === undefined ? {} : { harPath: plan.harPath }),
@@ -1693,6 +1854,8 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     const treeError = run.tree.treeError
     return {
       runId: run.runId,
+      kind: run.driver.kind,
+      inlineHashes: run.inlineHashes,
       outcome,
       networkMode: plan.networkMode,
       ...(plan.harPath === undefined ? {} : { harPath: plan.harPath }),
@@ -1714,6 +1877,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       call: DriverCallContext
       fromStep?: number
       deadline?: number
+      screenshotMode?: (typeof FLOW_SCREENSHOT_MODES)[number]
     },
   ): Promise<FlowRun> {
     if (options.declaredTarget !== undefined && options.declaredTarget === 'desktop') {
@@ -1728,6 +1892,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       const outcome = await executeFlow(active, plan.steps, options.call, options.stopOnFailure, {
         ...(options.fromStep === undefined ? {} : { fromStep: options.fromStep }),
         ...(options.deadline === undefined ? {} : { deadline: options.deadline }),
+        ...(options.screenshotMode === undefined ? {} : { screenshotMode: options.screenshotMode }),
       })
       const replayMisses = active.driver.getReplayMisses?.() ?? []
       const harSaved = active.driver.getLastHarSave?.()
@@ -1738,6 +1903,8 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         : undefined
       return {
         runId: active.runId,
+        kind: active.driver.kind,
+        inlineHashes: active.inlineHashes,
         outcome,
         // A run that reported a miss is a replay run; otherwise the flow's own declaration is the
         // most honest answer, since an existing run's mode is not readable from the driver.
@@ -1754,7 +1921,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
   }
 
   /** Build the tool result one flow run reports. */
-  function flowResult(run: FlowRun, flowName: string): CallToolResult {
+  async function flowResult(run: FlowRun, flowName: string, inlineImages: boolean, signal?: AbortSignal): Promise<CallToolResult> {
     const partial = run.outcome.truncatedByTimeBudget || run.outcome.aborted
     // A truncated run is not a claim that the flow passed; its incomplete HAR (if any) is reported
     // in the payload rather than thrown, so the completed steps are not lost.
@@ -1775,7 +1942,12 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         )
       }
     }
-    const routed = routeShots(run.outcome.saved.slice(-MAX_INLINE_IMAGES))
+    const routed = await prepareShots(run, run.outcome.saved, {
+      inlineRequested: inlineImages,
+      maxInline: MAX_INLINE_IMAGES,
+      dedup: false,
+      ...(signal === undefined ? {} : { signal }),
+    })
     return content({
       runId: run.runId,
       flowName,
@@ -1796,7 +1968,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       failedAt: run.outcome.failedAt,
       findings: run.outcome.findings,
       inconclusive: run.outcome.inconclusive,
-      shots: routed.inline.map(shotMeta),
+      shots: routed.shots,
       note: routed.note,
     }, routed.inline)
   }
@@ -1817,6 +1989,8 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
     const profileName = stringArg(args, 'profileName')
     const headed = booleanArg(args, 'headed')
     const stopOnFailure = booleanArg(args, 'stopOnFailure') ?? true
+    const screenshotMode = enumArg(args, 'screenshotMode', FLOW_SCREENSHOT_MODES) ?? 'last'
+    const inlineImages = booleanArg(args, 'inlineImages') ?? false
     // The budget covers the whole call including opening a run, so a slow browser launch does not
     // push the response past the client's 60s request timeout.
     const timeBudgetMs = timeBudgetArg(args)
@@ -1827,6 +2001,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       stopOnFailure,
       call,
       fromStep,
+      screenshotMode,
       ...(deadline === undefined ? {} : { deadline }),
     }
 
@@ -1858,7 +2033,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
           steps: doc.steps,
           networkMode: 'live',
         }, { ...(declaredTarget === undefined ? {} : { declaredTarget }), ...budgetOptions })
-        return flowResult(run, doc.name ?? basename(loaded.path, extname(loaded.path)))
+        return await flowResult(run, doc.name ?? basename(loaded.path, extname(loaded.path)), inlineImages, call.signal)
       }
       const plan = planFromLoaded(loaded, vars, explicitMode, explicitHarPath)
       assertResumeStep(fromStep, plan.steps.length)
@@ -1868,7 +2043,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
         ...(headed === undefined ? {} : { headed }),
         ...budgetOptions,
       })
-      return flowResult(run, plan.flowName)
+      return await flowResult(run, plan.flowName, inlineImages, call.signal)
     }
 
     if (explicitMode === 'record' || explicitMode === 'replay' || profileName !== undefined || headed !== undefined) {
@@ -1891,7 +2066,7 @@ export function createUxAuditTools(deps: UxAuditToolsDeps): UxAuditTools {
       ...(declaredTarget === undefined ? {} : { declaredTarget }),
       ...budgetOptions,
     })
-    return flowResult(run, 'inline-flow')
+    return await flowResult(run, 'inline-flow', inlineImages, call.signal)
   }
 
   /** Refuse a `fromStep` that is past the end of the flow, naming the valid range. */

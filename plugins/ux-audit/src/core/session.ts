@@ -58,6 +58,8 @@ export interface AuditRun {
   target: TargetDescriptor
   /** Monotonic capture counter so repeated screenshot file stems never collide. */
   shotSeq: number
+  /** SHA-256 hashes of screenshots already inlined in this run, for ux_screenshot dedup. */
+  inlineHashes: Set<string>
 }
 
 /** One live run plus the bookkeeping that keeps it isolated. */
@@ -330,6 +332,7 @@ export class AuditSession {
         tree: snapshot,
         target: descriptor,
         shotSeq: 0,
+        inlineHashes: new Set<string>(),
       }
       const slot: RunSlot = { run, queue: Promise.resolve(), idleTimer: undefined, closing: false }
       this.slots.set(run.runId, slot)

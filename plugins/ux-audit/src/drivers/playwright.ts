@@ -1092,7 +1092,7 @@ export class PlaywrightDriver implements AuditDriver {
     signal?: AbortSignal,
   ): Promise<ActionResult> {
     throwIfAborted(signal, 'read')
-    const options = { textLimit: MAX_READ_TEXT_CHARS, documentRoot: request.target === undefined }
+    const options = { textLimit: request.maxTextLength ?? MAX_READ_TEXT_CHARS, documentRoot: request.target === undefined }
     let target: string
     let snapshot: ReadSnapshot
     if (request.target === undefined) {

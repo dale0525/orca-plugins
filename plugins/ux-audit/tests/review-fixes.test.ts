@@ -138,7 +138,7 @@ test('ux_open and ux_act expose treeError instead of only an empty element table
     const open = parse(await tools.callTool('ux_open', { targetType: 'web', url: 'http://127.0.0.1/fixture' }) as never)
     assert.match(String(open.treeError), /could not get idle state/, 'open surfaces the tree failure reason')
 
-    const act = parse(await tools.callTool('ux_act', { action: 'click', target: '0' }) as never)
+    const act = parse(await tools.callTool('ux_act', { action: 'click', target: '0', includeElements: true }) as never)
     assert.match(String(act.treeError), /could not get idle state/, 'act surfaces the tree failure reason')
     await tools.dispose()
   } finally {

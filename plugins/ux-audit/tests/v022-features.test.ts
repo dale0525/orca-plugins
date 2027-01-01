@@ -693,7 +693,8 @@ test('read returns full text, whitelisted attributes, geometry and scroll metric
   assert.equal(result.changed, false, 'read is read-only')
 })
 
-test('read truncates very long text at the cap and flags it', async () => {
+test('read truncates very long text at the 2000-char cap and flags it', async () => {
+  assert.equal(MAX_READ_TEXT_CHARS, 2000)
   const huge = 'a'.repeat(MAX_READ_TEXT_CHARS + 100)
   const element = fakeElement({ textContent: huge, innerText: huge })
   const subject = readDriver(element, fakeElement(), fakeElement())
@@ -701,8 +702,20 @@ test('read truncates very long text at the cap and flags it', async () => {
   const read = result.read
   assert.ok(read !== undefined)
   assert.equal(read.text.truncated, true)
-  assert.equal(read.text.textContent.length, MAX_READ_TEXT_CHARS)
-  assert.equal(read.text.innerText.length, MAX_READ_TEXT_CHARS)
+  assert.equal(read.text.textContent.length, 2000)
+  assert.equal(read.text.innerText.length, 2000)
+})
+
+test('read honours an explicit maxTextLength override', async () => {
+  const huge = 'b'.repeat(2500)
+  const element = fakeElement({ textContent: huge, innerText: huge })
+  const subject = readDriver(element, fakeElement(), fakeElement())
+  const result = await subject.act({ action: 'read', target: '#panel', maxTextLength: 3000 }, [], CALL)
+  const read = result.read
+  assert.ok(read !== undefined)
+  assert.equal(read.text.truncated, false, '3000 covers the 2500-char field')
+  assert.equal(read.text.textContent.length, 2500)
+  assert.equal(read.text.innerText.length, 2500)
 })
 
 test('read redacts a password input value and never echoes the plaintext', async () => {
@@ -1076,7 +1089,7 @@ test('ux_act waits settleMs after the action and before re-reading the element t
     const toolkit = makeUiTools(dataDir, recorded)
     await toolkit.callTool('ux_open', { targetType: 'web', url: 'http://127.0.0.1/fixture' })
     recorded.events.length = 0
-    const acted = await toolkit.callTool('ux_act', { action: 'click', target: '0', settleMs: 30 })
+    const acted = await toolkit.callTool('ux_act', { action: 'click', target: '0', settleMs: 30, includeElements: true })
     assert.equal(acted.isError, undefined, (acted.content[0] as { text: string } | undefined)?.text)
     const actEvent = recorded.events.find((event) => event.kind === 'act')
     const readEvent = recorded.events.find((event) => event.kind === 'read')

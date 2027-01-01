@@ -503,7 +503,9 @@ test('ux_probe caps findings at maxFindings and folds the cut into truncated', a
     const probed = await tools.callTool('ux_probe', { checks: ['overflow'], maxFindings: 3 })
     const value = parse(probed)
     assert.equal((value.findings as unknown[]).length, 3, 'wire findings are capped')
-    assert.equal(value.truncated, 4, 'baseline 2 kept plus the 2 cut here')
+    assert.equal(value.truncated, true, 'truncated is a boolean cut flag')
+    assert.equal(value.totalFindings, 5)
+    assert.equal(value.nextOffset, 3, 'the next page starts at the first omitted finding')
     assert.deepEqual(value.counts, { P0: 3, P1: 2 }, 'counts are over the full, untruncated report')
     await tools.dispose()
   } finally {
@@ -529,14 +531,21 @@ test('ux_act includeElements:false omits the table and reports elementsOmitted',
   }
 })
 
-test('screenshot:"none" and inlineImages:false only persist, never inline', async () => {
+test('screenshot:"none" and inlineImages defaults only persist, never inline', async () => {
   const dataDir = tmp('ux-audit-v030-shots-')
   try {
     const rec = newRecorder()
     const tools = makeTools(dataDir, rec)
 
-    // ux_open default: one inline shot.
-    const inlineOpen = await tools.callTool('ux_open', { targetType: 'web', url: 'http://127.0.0.1/x' })
+    // ux_open default: persisted metadata, no inline image.
+    const defaultOpen = await tools.callTool('ux_open', { targetType: 'web', url: 'http://127.0.0.1/x' })
+    const defaultValue = parse(defaultOpen)
+    assert.equal((defaultValue.shots as unknown[]).length, 1, 'shot metadata still carries the saved path')
+    assert.equal((defaultValue.shotPaths as unknown[]).length, 1)
+    assert.equal(defaultOpen.content.length, 1, 'default open inlines no image block')
+
+    // ux_open inlineImages:true: one inline shot.
+    const inlineOpen = await tools.callTool('ux_open', { targetType: 'web', url: 'http://127.0.0.1/x2', inlineImages: true })
     const inlineValue = parse(inlineOpen)
     assert.equal((inlineValue.shots as unknown[]).length, 1)
     assert.equal(inlineOpen.content.length, 2, 'text block + one image block')

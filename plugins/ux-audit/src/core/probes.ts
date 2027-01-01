@@ -37,6 +37,24 @@ const FOCUS_STEPS = 60
 /** Console events kept per run. */
 const MAX_CONSOLE_EVENTS = 200
 
+/** Longest finding message carried on the wire; longer messages get a visible suffix. */
+export const MAX_FINDING_MESSAGE_CHARS = 500
+
+/** Marker appended to a truncated finding message. */
+export const FINDING_TRUNCATED_SUFFIX = '…[truncated]'
+
+/**
+ * Truncate a finding message to the wire budget without silently dropping the cut.
+ *
+ * @param text - the raw message.
+ * @param max - maximum characters kept before the suffix.
+ * @returns the original text, or the prefix plus a truncation marker.
+ */
+export function truncateFindingMessage(text: string, max = MAX_FINDING_MESSAGE_CHARS): string {
+  if (text.length <= max) return text
+  return `${text.slice(0, max)}${FINDING_TRUNCATED_SUFFIX}`
+}
+
 /** Facts needed to judge one screen-reader-only element, decoupled from a live DOM. */
 export type ScreenReaderOnlyFact = {
   readonly clip: string
@@ -673,7 +691,7 @@ export function consoleFindings(events: readonly ConsoleEvent[]): Finding[] {
       probe: 'console',
       severity: 'P1',
       title: value.kind === 'pageerror' ? '页面抛出未捕获异常' : '控制台报错',
-      detail: { message: value.text, url: value.url, occurrences: value.count },
+      detail: { message: truncateFindingMessage(value.text), url: value.url, occurrences: value.count },
     })
   }
   return findings

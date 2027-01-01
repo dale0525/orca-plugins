@@ -17,6 +17,10 @@
  *
  * @module ux-audit/shots
  */
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import type { PwCdpSession, PwPage } from './playwright-loader.ts'
 import {
   DEFAULT_CAPTURE_TIMEOUT_MS,
@@ -24,6 +28,7 @@ import {
   raceWithAbortAndTimeout,
   throwIfAborted,
 } from './abort.ts'
+import { processes } from './process.ts'
 
 /** Host `maxImageDimension`: a longer side is refused at admission. */
 export const HOST_MAX_EDGE = 8192
@@ -33,6 +38,18 @@ export const HOST_MAX_PIXELS = 2048 * 2048
 
 /** Images one tool result may inline. */
 export const MAX_INLINE_IMAGES = 4
+
+/** Mobile (Android/iOS) inline previews are capped at one image per result. */
+export const MAX_MOBILE_INLINE_IMAGES = 1
+
+/** Long edge a mobile inline preview is downscaled to; the saved original stays full-resolution. */
+export const MOBILE_PREVIEW_LONG_EDGE = 1024
+
+/** JPEG quality for the mobile inline preview. */
+export const MOBILE_PREVIEW_JPEG_QUALITY = 70
+
+/** JPEG quality for Web/CDP screenshots (the on-disk original is already this encoded shot). */
+export const WEB_JPEG_QUALITY = 70
 
 /** A screenshot as the store receives it. */
 export interface Shot {
@@ -236,6 +253,107 @@ export function readEncodedSize(data: Buffer): { width: number; height: number }
   return { width: 0, height: 0 }
 }
 
+/** One downscaled inline preview, used only for the MCP image block. */
+export interface InlinePreview {
+  readonly data: Buffer
+  readonly mediaType: 'image/jpeg'
+  readonly width: number
+  readonly height: number
+}
+
+/**
+ * Probe the system for an image converter (`sips` on macOS, or `ffmpeg` anywhere).
+ *
+ * @param signal - optional cancellation for the probe child process.
+ * @returns the first available converter, or undefined when neither is installed.
+ */
+export async function detectImageConverter(signal?: AbortSignal): Promise<'sips' | 'ffmpeg' | undefined> {
+  const options = { timeoutMs: 3000, ...(signal === undefined ? {} : { signal }) }
+  try {
+    await processes.run('sips', ['--version'], options)
+    return 'sips'
+  } catch {
+    throwIfAborted(signal, 'inline preview probe')
+  }
+  try {
+    await processes.run('ffmpeg', ['-version'], options)
+    return 'ffmpeg'
+  } catch {
+    throwIfAborted(signal, 'inline preview probe')
+    return undefined
+  }
+}
+
+/**
+ * Build a JPEG preview for an Android/iOS inline image: long edge <= 1024, q70.
+ *
+ * The original capture stays untouched on disk; this is only for the MCP image block. When no
+ * converter is available or conversion fails, returns undefined so the caller falls back to the
+ * original image without failing the tool call.
+ *
+ * @param shot - the saved original shot.
+ * @param options - optional cancellation.
+ * @returns the JPEG preview, or undefined for a safe fallback.
+ */
+export async function buildMobilePreview(
+  shot: {
+    readonly data: Buffer
+    readonly mediaType: 'image/jpeg' | 'image/png'
+    readonly width: number
+    readonly height: number
+  },
+  options: { readonly signal?: AbortSignal } = {},
+): Promise<InlinePreview | undefined> {
+  const signal = options.signal
+  throwIfAborted(signal, 'inline preview')
+  const converter = await detectImageConverter(signal)
+  if (converter === undefined) return undefined
+  const header = readEncodedSize(shot.data)
+  const sourceWidth = shot.width > 0 ? shot.width : header.width
+  const sourceHeight = shot.height > 0 ? shot.height : header.height
+  if (sourceWidth <= 0 || sourceHeight <= 0) return undefined
+  const longEdge = Math.max(sourceWidth, sourceHeight)
+  const scale = longEdge > MOBILE_PREVIEW_LONG_EDGE ? MOBILE_PREVIEW_LONG_EDGE / longEdge : 1
+  const targetWidth = Math.max(1, Math.round(sourceWidth * scale))
+  const targetHeight = Math.max(1, Math.round(sourceHeight * scale))
+  const dir = await mkdtemp(join(tmpdir(), 'ux-audit-preview-'))
+  try {
+    const inputPath = join(dir, shot.mediaType === 'image/png' ? 'input.png' : 'input.jpg')
+    const outputPath = join(dir, 'preview.jpg')
+    await writeFile(inputPath, shot.data)
+    const runOptions = { timeoutMs: 15_000, ...(signal === undefined ? {} : { signal }) }
+    if (converter === 'sips') {
+      const args = [
+        ...(longEdge > MOBILE_PREVIEW_LONG_EDGE ? ['-Z', String(MOBILE_PREVIEW_LONG_EDGE)] : []),
+        '-s', 'format', 'jpeg',
+        '-s', 'formatOptions', String(MOBILE_PREVIEW_JPEG_QUALITY),
+        inputPath,
+        '--out', outputPath,
+      ]
+      await processes.run('sips', args, runOptions)
+    } else {
+      await processes.run('ffmpeg', [
+        '-y',
+        '-loglevel', 'error',
+        '-i', inputPath,
+        '-vf', `scale=${targetWidth}:${targetHeight}`,
+        '-q:v', '4',
+        outputPath,
+      ], runOptions)
+    }
+    const data = await readFile(outputPath)
+    if (data.length < 3 || data[0] !== 0xff || data[1] !== 0xd8) return undefined
+    const size = readEncodedSize(data)
+    if (size.width <= 0 || size.height <= 0) return undefined
+    return { data, mediaType: 'image/jpeg', width: size.width, height: size.height }
+  } catch {
+    throwIfAborted(signal, 'inline preview')
+    return undefined
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+  }
+}
+
 /**
  * Capture one band through CDP, which is the only path that scales on capture.
  *
@@ -278,7 +396,7 @@ async function captureBand(
     const reply = await raceWithAbortAndTimeout(
       session.send('Page.captureScreenshot', {
         format,
-        ...(format === 'jpeg' ? { quality: 85 } : {}),
+        ...(format === 'jpeg' ? { quality: WEB_JPEG_QUALITY } : {}),
         clip: { ...clip, scale },
         captureBeyondViewport: true,
       }),

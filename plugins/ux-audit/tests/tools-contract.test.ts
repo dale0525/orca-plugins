@@ -169,12 +169,12 @@ test('ux_open, ux_probe and ux_act forward the new options to the driver', async
       'ProbeOptions reach driver.probe',
     )
 
-    await tools.callTool('ux_act', { action: 'select', target: '0', value: 'b', optionIndex: 2, refresh: true })
+    await tools.callTool('ux_act', { action: 'select', target: '0', value: 'b', optionIndex: 2, refresh: true, includeElements: true })
     assert.equal(recorded.actRequests.at(-1)?.optionIndex, 2, 'optionIndex reaches ActionRequest')
     assert.equal(recorded.actRequests.at(-1)?.refresh, true, 'refresh reaches ActionRequest')
     assert.deepEqual(recorded.readOptions.at(-1), { refresh: true }, 'act re-reads with refresh: true')
 
-    await tools.callTool('ux_act', { action: 'click', target: '0' })
+    await tools.callTool('ux_act', { action: 'click', target: '0', includeElements: true })
     assert.equal(recorded.actRequests.at(-1)?.optionIndex, undefined)
     assert.deepEqual(recorded.readOptions.at(-1), { refresh: false }, 'act without refresh passes refresh: false')
 

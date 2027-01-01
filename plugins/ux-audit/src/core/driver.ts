@@ -233,6 +233,8 @@ export type ActionRequest = {
   readonly durationMs?: number
   /** Option index for `select`, when the target exposes an option list by position. */
   readonly optionIndex?: number
+  /** Per-field text cap for the `read` action; defaults to the 2000-char wire budget. */
+  readonly maxTextLength?: number
   /** Ask the driver to re-read the element table after the action. */
   readonly refresh?: boolean
 }

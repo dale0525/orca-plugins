@@ -90,9 +90,9 @@
       {
         "key": "targetLongEdge",
         "title": "截图长边像素上限",
-        "description": "超过该尺寸会等比缩小，不会放大；调用 ux_screenshot 时传 scale=1 可取原尺寸。",
+        "description": "超过该尺寸会等比缩小，不会放大；Web 默认预览以 JPEG q70 输出。调用 ux_screenshot 时传 scale=1 可取原尺寸。",
         "type": "integer",
-        "default": 1280,
+        "default": 1024,
         "minimum": 320,
         "maximum": 8192
       },
@@ -108,9 +108,9 @@
       {
         "key": "maxFindings",
         "title": "单份报告最大问题条数",
-        "description": "超出上限时会在报告中显式标注已截断条数。",
+        "description": "ux_probe 单次返回 findings 默认上限（仍保留全量 counts 与分页）；报告超出上限时会显式标注已截断条数。",
         "type": "integer",
-        "default": 200,
+        "default": 50,
         "minimum": 1,
         "maximum": 10000
       },

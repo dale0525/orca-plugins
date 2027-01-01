@@ -14,7 +14,7 @@
 import type { ReadSnapshot } from './driver.ts'
 
 /** Safety cap for each returned text field, so one giant node cannot blow the result budget. */
-export const MAX_READ_TEXT_CHARS = 8192
+export const MAX_READ_TEXT_CHARS = 2000
 
 /** Wait bound for the post-action double-rAF frame, so a headless/background tab cannot hang. */
 export const STABLE_FRAME_TIMEOUT_MS = 100

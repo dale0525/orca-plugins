@@ -293,7 +293,7 @@ test('the tools run in order and return text plus inline images', async () => {
     const { tools, recorder } = makeTools(dataDir)
     const call = (name: string, args: Record<string, unknown>) => tools.callTool(name, args)
 
-    const opened = await call('ux_open', { targetType: 'web', url: 'http://127.0.0.1/fixture', viewport: 'desktop' })
+    const opened = await call('ux_open', { targetType: 'web', url: 'http://127.0.0.1/fixture', viewport: 'desktop', inlineImages: true })
     assert.equal(opened.isError, undefined)
     assert.equal(opened.content[0]?.type, 'text')
     const openValue = JSON.parse((opened.content[0] as { text: string }).text) as {
@@ -315,10 +315,15 @@ test('the tools run in order and return text plus inline images', async () => {
     assert.equal(openValue.shots[0]?.bytes, PNG.length)
 
     const shot = await call('ux_screenshot', { format: 'png' })
-    assert.equal(shot.content[1]?.type, 'image')
-    const shotValue = JSON.parse((shot.content[0] as { text: string }).text) as { scale: number; split: boolean }
+    const shotValue = JSON.parse((shot.content[0] as { text: string }).text) as {
+      scale: number
+      split: boolean
+      shots: { deduped?: boolean }[]
+    }
     assert.equal(shotValue.scale, 1)
     assert.equal(shotValue.split, false)
+    assert.equal(shotValue.shots[0]?.deduped, true, 'an identical image already inlined in this run is deduped')
+    assert.equal(shot.content.length, 1, 'deduped screenshot adds no image block')
 
     const probed = await call('ux_probe', { checks: ['overflow', 'console'] })
     const probeValue = JSON.parse((probed.content[0] as { text: string }).text) as {
@@ -445,13 +450,13 @@ test('at most four images are inlined, and the note says where the rest went', a
   const dataDir = mkdtempSync(join(tmpdir(), 'ux-audit-tools-'))
   try {
     const tools = manyShotTools(dataDir, 6)
-    const opened = await tools.callTool('ux_open', { targetType: 'web', url: 'http://127.0.0.1/fixture' })
+    const opened = await tools.callTool('ux_open', { targetType: 'web', url: 'http://127.0.0.1/fixture', inlineImages: true })
     const value = JSON.parse((opened.content[0] as { text: string }).text) as {
       shots: { path: string }[]
       note: string
     }
     assert.equal(opened.content.length, 1 + 4, 'the text block plus four image blocks')
-    assert.equal(value.shots.length, 4)
+    assert.equal(value.shots.length, 6, 'all saved shots are listed with their paths')
     assert.ok(value.note.includes('只内联了前 4 张截图'), value.note)
     assert.ok(value.note.includes(value.shots.map((shot) => shot.path).join(', ')), 'the note names the saved paths')
     await tools.dispose()
