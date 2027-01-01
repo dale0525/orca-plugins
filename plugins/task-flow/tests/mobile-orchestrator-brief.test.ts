@@ -40,6 +40,8 @@ type Runtime = {
   jsonResponse: (data: unknown, status?: number) => unknown
   deferred: () => { promise: Promise<unknown>; resolve: (value: unknown) => void; reject: (error: unknown) => void }
   runPendingTimers: () => void
+  pendingTimers: () => { id: number; delay: number; kind: 'timeout' | 'interval' }[]
+  runTimer: (id: number) => void
   elements: Map<string, any>
   makeElement: (id: string, props?: Record<string, unknown>) => any
   makeInput: (id: string, props?: Record<string, unknown>) => any
@@ -299,16 +301,23 @@ function appRuntime(): Runtime {
     }
   }
   let timerSeq = 1
-  const timers = new Map<number, { fn: (...args: any[]) => any; args: any[] }>()
-  const setTimeoutFn = (fn: (...args: any[]) => any, _delay = 0, ...args: any[]) => {
+  const timers = new Map<
+    number,
+    { fn: (...args: any[]) => any; args: any[]; delay: number; kind: 'timeout' | 'interval' }
+  >()
+  const setTimeoutFn = (fn: (...args: any[]) => any, delay = 0, ...args: any[]) => {
     const id = timerSeq++
-    timers.set(id, { fn, args })
+    timers.set(id, { fn, args, delay: Number(delay) || 0, kind: 'timeout' })
+    return id
+  }
+  const setIntervalFn = (fn: (...args: any[]) => any, delay = 0, ...args: any[]) => {
+    const id = timerSeq++
+    timers.set(id, { fn, args, delay: Number(delay) || 0, kind: 'interval' })
     return id
   }
   const clearTimeoutFn = (id: number) => {
     timers.delete(id)
   }
-  const setIntervalFn = setTimeoutFn
   const clearIntervalFn = clearTimeoutFn
   const requestAnimationFrameFn = () => 0
   const suffix = `
@@ -337,7 +346,7 @@ function makeTextArea(id, props) {
   renderFooter, handleClick, selectOption, viewSourceQuote, clearDecisionTransientLoading,
   decisionFormsModel, decisionDetailClosed, showBoard, renderApp, renderHeader, renderChatView,
   showDetail, showBotChat, goBack, handleInitialOpen, handleInput, handleChange, sendChatFollowup,
-  heartbeatTick, runConfirm, renderNeedsApprovalZone, enterDisconnected, exitDisconnected,
+  submitDecision, heartbeatTick, runConfirm, renderNeedsApprovalZone, enterDisconnected, exitDisconnected,
 }`
   const factory = new Function(
     'document', 'window', 'fetch', 'localStorage', 'location', 'history', 'requestAnimationFrame',
@@ -378,6 +387,14 @@ function makeTextArea(id, props) {
     timers.clear()
     for (const timer of pending) timer.fn(...timer.args)
   }
+  const pendingTimers = () =>
+    Array.from(timers.entries()).map(([id, timer]) => ({ id, delay: timer.delay, kind: timer.kind }))
+  const runTimer = (id: number) => {
+    const timer = timers.get(id)
+    if (!timer) return
+    timers.delete(id)
+    timer.fn(...timer.args)
+  }
   return {
     api,
     document,
@@ -388,6 +405,8 @@ function makeTextArea(id, props) {
     jsonResponse,
     deferred,
     runPendingTimers,
+    pendingTimers,
+    runTimer,
     elements,
     makeElement,
     makeInput: (id: string, props: Record<string, unknown> = {}) => api.makeInput(id, props),
@@ -1752,11 +1771,32 @@ test('#96 态 B→A 保留已读总结并重新测量溢出；done/closed 只读
     assert.match(footer, /data-role="detail-enter-chat"/)
     assert.match(footer, /进入原对话 ↗/)
     assert.doesNotMatch(footer, /data-role="detail-finish"/)
-    assert.match(footer, /data-role="detail-readonly-hint"/)
+    assert.doesNotMatch(footer, /data-role="detail-readonly-hint"/)
     const zone = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
     assert.match(zone, /data-role="orchestrator-brief-readonly"/)
+    assert.equal((zone.match(/data-role="orchestrator-brief-readonly"/g) || []).length, 1)
     assert.match(zone, /已完成总结/)
     assert.doesNotMatch(zone, /data-action="toggle-downstream"[^>]*aria-expanded="true"/)
+    const detailHtml = runtime.document.getElementById('view-root').innerHTML
+    assert.doesNotMatch(detailHtml, /data-role="decision-closed-banner"/)
+    assert.doesNotMatch(detailHtml, /data-role="detail-readonly-hint"/)
+
+    api.state.view = 'chat'
+    api.state.chat = {
+      cardId: 'card-done',
+      chatId: 'chat-brief',
+      botName: '编排助手',
+      expandedTools: new Set(),
+      messages: {
+        loading: false,
+        loaded: true,
+        error: null,
+        data: { closed: true, entries: [{ kind: 'message', role: 'assistant', text: '已完成' }] },
+      },
+    }
+    api.renderChatView()
+    const chatHtml = runtime.document.getElementById('view-root').innerHTML
+    assert.match(chatHtml, /class="chat-closed-banner"/)
   }
 
   {
@@ -3433,4 +3473,68 @@ test('#96 R4 1.2s 补拉 GET /messages 异步响应落地前新输入草稿并�
   await flush()
   assert.equal(scroller.scrollTop, 120)
   assert.equal(api.state.chatDrafts.get('chat-async').text, '响应前新草稿')
+})
+
+test('#96 提交拍板后首拍轮询延迟 500ms（DECISION_WAIT_FIRST_POLL_MS），后续间隔 2000ms 且 32s 超时窗口不变', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const card = { ...briefCard, cardId: 'card-poll-timing', lane: 'needs_confirm' }
+  const detail = setup(runtime, { card, decision: decisionData([decisionItem()]) })
+  let decisionGets = 0
+  pushFetchRoute(
+    runtime,
+    (url, init: any) => {
+      const method = String((init && init.method) || 'GET').toUpperCase()
+      if (url === '/api/chat/chat-brief/decision' && method === 'POST') {
+        return runtime.jsonResponse({ ok: true, sent: 1, sentAt: Date.now(), requestId: 'req-poll' })
+      }
+      if (url === '/api/chat/chat-brief/decision' && method === 'GET') {
+        decisionGets += 1
+        return runtime.jsonResponse(decisionData([decisionItem()]))
+      }
+      throw new Error(`unexpected fetch ${method} ${url}`)
+    },
+    20,
+  )
+  assert.deepEqual(detail.decision.selections['item:142:0'], [0])
+  await api.submitDecision()
+  await flush()
+  const dec = detail.decision
+  assert.ok(dec.waitingByKey['item:142'])
+  assert.equal(dec.waitingByKey['item:142'].timedOut, false)
+
+  const initialTimers = runtime.pendingTimers()
+  const firstPoll = initialTimers.find((timer) => timer.id === dec.pollFirstTimer)
+  assert.ok(firstPoll, 'first poll timer is armed after submit')
+  assert.equal(firstPoll.kind, 'timeout')
+  assert.equal(firstPoll.delay, 500)
+  const timeoutWindow = initialTimers.find((timer) => timer.id === dec.timeoutTimer)
+  assert.ok(timeoutWindow, '32s timeout timer is armed after submit')
+  assert.equal(timeoutWindow.kind, 'timeout')
+  assert.ok(timeoutWindow.delay > 31000 && timeoutWindow.delay <= 32000)
+  const initialInterval = initialTimers.find((timer) => timer.id === dec.pollTimer)
+  assert.ok(initialInterval, 'poll interval is armed after submit')
+  assert.equal(initialInterval.kind, 'interval')
+  assert.equal(initialInterval.delay, 2000)
+
+  const sentAt = dec.waitingByKey['item:142'].sentAt
+  runtime.runTimer(firstPoll.id)
+  await flush()
+  await flush()
+  assert.equal(decisionGets, 1)
+  assert.equal(dec.pollFirstTimer, null)
+
+  const afterFirstTimers = runtime.pendingTimers()
+  assert.equal(afterFirstTimers.some((timer) => timer.id === firstPoll.id), false)
+  assert.equal(afterFirstTimers.some((timer) => timer.kind === 'timeout' && timer.delay === 500), false)
+  const nextInterval = afterFirstTimers.find((timer) => timer.id === dec.pollTimer)
+  assert.ok(nextInterval, 'subsequent poll interval is re-armed after first poll')
+  assert.equal(nextInterval.kind, 'interval')
+  assert.equal(nextInterval.delay, 2000)
+  const timeoutAfter = afterFirstTimers.find((timer) => timer.id === dec.timeoutTimer)
+  assert.ok(timeoutAfter, 'timeout window remains armed after first poll')
+  assert.equal(timeoutAfter.kind, 'timeout')
+  assert.ok(timeoutAfter.delay > 30000 && timeoutAfter.delay <= 32000)
+  assert.equal(dec.waitingByKey['item:142'].sentAt, sentAt)
+  assert.equal(dec.waitingByKey['item:142'].timedOut, false)
 })
