@@ -1,0 +1,688 @@
+{
+  "name": "task-flow-96-mobile-two-layer-light",
+  "description": "#96 手机两层详情全景回归（亮色 390×844）：态 B 已交付·待收尾（交付总结 + Bot 角标 + 丰富 Markdown + 下游默认收起 + 吸底双按钮）、推进中（等待回复 + owner 原话 + 上一轮有效说明）、异常阻塞（阻塞元信息条 + 活跃下游与 Worker）、已完成且关闭只读、502 首请求错误与重试恢复、进入原对话并返回总结页、草稿跨页保态并成功发送、交互演示态 A 审阅层；全程使用 {baseUrl} 占位符，运行于 preview（/mobile/，--mobile-app）。",
+  "targetType": "web",
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "打开态 B 已交付·待收尾详情",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=delivered&open=detail",
+      "expect": {
+        "visible": ".detail-scroll"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待交付总结加载",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "态 B 详情标记为 summary",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-detail-state=\"summary\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "交付总结面板可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-brief-mode=\"delivery\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "交付总结标题可见",
+      "action": "assert",
+      "expect": {
+        "text": "交付总结"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "交付总结 Bot 角标可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"orchestrator-brief-bot-badge\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "丰富 Markdown 列表可见",
+      "action": "assert",
+      "expect": {
+        "text": "详情页拆分为态 A 待确认审阅与态 B 交付总结两层"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "丰富 Markdown 表格可见",
+      "action": "assert",
+      "expect": {
+        "text": "390px 无横向溢出"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "丰富 Markdown 代码块可见",
+      "action": "assert",
+      "expect": {
+        "text": "ready-for-closeout"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "下游默认收起摘要可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"downstream-summary\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "吸底进入原对话可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"detail-enter-chat\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "吸底完成收尾可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"detail-finish\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展开已交付卡片下游列表",
+      "action": "click",
+      "target": "[data-action=\"toggle-downstream\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待下游列表展开",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "none"
+    },
+    {
+      "name": "已交付下游列表展开可见",
+      "action": "assert",
+      "expect": {
+        "visible": "#downstream-list"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "已交付下游实现助手可见",
+      "action": "assert",
+      "expect": {
+        "text": "实现助手"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "打开态 B 推进中详情",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=in_progress&open=detail",
+      "expect": {
+        "visible": ".detail-scroll"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待推进中详情加载",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "推进中显示编排助手最新说明",
+      "action": "assert",
+      "expect": {
+        "text": "编排助手最新说明"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "等待回复状态可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"orchestrator-brief-waiting\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "owner 原话可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"orchestrator-brief-waiting-user\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "owner 原话正文可见",
+      "action": "assert",
+      "expect": {
+        "text": "请先按第二阶段清单推进，并确认回归范围。"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "上一轮有效说明可见",
+      "action": "assert",
+      "expect": {
+        "text": "上一轮结论：已完成第一阶段接口契约整理"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "推进中吸底进入原对话可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"detail-enter-chat\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "打开态 B 异常阻塞详情",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=blocked&open=detail",
+      "expect": {
+        "visible": ".detail-scroll"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待阻塞详情加载",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "阻塞状态可见",
+      "action": "assert",
+      "expect": {
+        "text": "异常阻塞"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "阻塞元信息条可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"detail-meta-strip\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "阻塞原因可见",
+      "action": "assert",
+      "expect": {
+        "text": "等待你确认生产环境回调域名白名单"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "阻塞最新说明可见",
+      "action": "assert",
+      "expect": {
+        "text": "阻塞说明"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "下游摘要显示活跃与 Worker 数量",
+      "action": "assert",
+      "expect": {
+        "text": "1 个活跃 · 1 Worker"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展开阻塞卡片下游列表",
+      "action": "click",
+      "target": "[data-action=\"toggle-downstream\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待阻塞下游列表展开",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "none"
+    },
+    {
+      "name": "阻塞下游列表展开可见",
+      "action": "assert",
+      "expect": {
+        "visible": "#downstream-list"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "阻塞下游实现助手可见",
+      "action": "assert",
+      "expect": {
+        "text": "实现助手"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展开阻塞下游 Worker 清单",
+      "action": "click",
+      "target": "[data-action=\"toggle-workers\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待阻塞 Worker 清单展开",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "none"
+    },
+    {
+      "name": "阻塞 Worker 行可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".worker-row"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "阻塞 Worker 标题可见",
+      "action": "assert",
+      "expect": {
+        "text": "实现回调域名校验"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "打开已完成且关闭的只读详情",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=done-closed&open=detail",
+      "expect": {
+        "visible": ".detail-scroll"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待已完成只读详情加载",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "已完成状态徽标可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"detail-status-chip\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "已完成状态文案可见",
+      "action": "assert",
+      "expect": {
+        "text": "已完成"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "只读提示可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"detail-readonly-hint\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "编排说明只读横幅可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"orchestrator-brief-readonly\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "只读态仅显示进入原对话",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"detail-enter-chat\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "只读态进入原对话文案可见",
+      "action": "assert",
+      "expect": {
+        "text": "进入原对话 ↗"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "打开 502 错误重试场景",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=502&open=detail",
+      "expect": {
+        "visible": ".detail-scroll"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待首次 brief 请求返回 502",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "502 原地错误面板可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"orchestrator-brief-error\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "502 中文错误文案可见",
+      "action": "assert",
+      "expect": {
+        "text": "读取最新说明失败：读取编排会话失败"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "502 重试按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-action=\"retry-orchestrator-brief\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "错误态不阻塞进入原对话",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"detail-enter-chat\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "错误态不阻塞完成收尾",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"detail-finish\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "点击重试恢复最新说明",
+      "action": "click",
+      "target": "[data-action=\"retry-orchestrator-brief\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待重试成功",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "重试成功正文可见",
+      "action": "assert",
+      "expect": {
+        "text": "重试成功：已恢复读取最新说明"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "重试后编排说明面板恢复",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"orchestrator-brief\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "打开态 B 交付详情准备进入原对话",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=delivered&open=detail",
+      "expect": {
+        "visible": ".detail-scroll"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待交付详情加载",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "点击进入原对话",
+      "action": "click",
+      "target": "[data-role=\"detail-enter-chat\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待主对话加载",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "主对话聊天容器可见",
+      "action": "assert",
+      "expect": {
+        "visible": "#chat-scroll"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "主对话历史消息可见",
+      "action": "assert",
+      "expect": {
+        "text": "请完成移动端任务总结页改版。"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "从主对话返回总结页",
+      "action": "click",
+      "target": ".detail-back",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待返回详情页",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "返回后详情页可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".detail-scroll"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "返回后仍为交付总结层",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-brief-mode=\"delivery\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "返回后交付总结标题可见",
+      "action": "assert",
+      "expect": {
+        "text": "交付总结"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "打开交互演示详情验证草稿保态",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=interactive&open=detail",
+      "expect": {
+        "visible": ".detail-scroll"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待交互演示详情加载",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "进入交互演示原对话",
+      "action": "click",
+      "target": "[data-role=\"detail-enter-chat\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待交互演示主对话加载",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "填写未发送草稿",
+      "action": "fill",
+      "target": "#followup-input",
+      "value": "草稿保态验证",
+      "screenshot": "none"
+    },
+    {
+      "name": "返回总结页保留草稿",
+      "action": "click",
+      "target": ".detail-back",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待返回交互演示详情",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "草稿返回后详情页可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".detail-scroll"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "再次进入原对话恢复草稿",
+      "action": "click",
+      "target": "[data-role=\"detail-enter-chat\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待草稿恢复",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "直接发送恢复的草稿",
+      "action": "click",
+      "target": ".followup-send",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待草稿发送成功",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "草稿发送成功 Toast 可见",
+      "action": "assert",
+      "expect": {
+        "text": "已发送追问"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "恢复的草稿内容已追加到对话",
+      "action": "assert",
+      "expect": {
+        "text": "草稿保态验证"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "打开交互演示态 A 审阅层",
+      "action": "goto",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=interactive&mode=needs-you&open=detail",
+      "expect": {
+        "visible": ".decision-form"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "等待态 A 审阅层加载",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "态 A 待确认吸顶栏可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".app-header--needs"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "态 A 顶部标题可见",
+      "action": "assert",
+      "expect": {
+        "text": "待确认"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "态 A 交互演示卡片可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-form-key=\"item:201\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "态 A 吸底批量提交栏可见",
+      "action": "assert",
+      "expect": {
+        "visible": ".decision-footer .decision-submit"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "两层全景回归无横向溢出/无 console 报错",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-form-key=\"item:201\"]"
+      },
+      "screenshot": "none",
+      "probe": [
+        "overflow",
+        "console"
+      ]
+    }
+  ]
+}

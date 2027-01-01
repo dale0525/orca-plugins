@@ -1,6 +1,6 @@
 {
   "name": "task-flow-mobile-detail-chat-light",
-  "description": "手机网页版卡片详情与对话（亮色 390×844）：普通详情保持 #chat-section 最近对话、下游列表、工具折叠、发送追问与自动刷新；needs-you 待确认态隐藏 #chat-section，顶部栏为 待确认 + 数量徽标 + 已填进度 + 去原对话 ↗，点去原对话进入主对话聊天页；已关闭会话只读提示与禁用态不回退。运行于 preview（/mobile/）。",
+  "description": "v0.20.0 手机两层详情与对话（亮色 390×844）：态 B 推进中展示等待回复 + owner 原话 + 上一轮有效说明，关联下游默认收起、可展开，吸底为 进入原对话 ↗ / ✓ 完成收尾；进入原对话后工具折叠、追问发送与自动回复正常；态 A 待确认保留待确认吸顶栏、批量提交、来源原话按需面板与去原对话入口；已完成且关闭的会话只读提示与禁用态不回退。运行于 preview（/mobile/，--mobile-app）。",
   "targetType": "web",
   "viewport": {
     "width": 390,
@@ -10,16 +10,16 @@
   "networkPolicy": "none",
   "steps": [
     {
-      "name": "打开推进中会话详情",
+      "name": "打开推进中会话详情（态 B 总结层）",
       "action": "goto",
-      "url": "{{baseUrl}}/mobile/?theme=light&lane=in_progress&open=detail",
-      "screenshot": "viewport",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=in_progress&open=detail",
       "expect": {
         "visible": ".detail-scroll"
-      }
+      },
+      "screenshot": "viewport"
     },
     {
-      "name": "等待详情与对话加载",
+      "name": "等待详情与编排说明加载",
       "action": "wait",
       "ms": 900,
       "screenshot": "none"
@@ -28,7 +28,7 @@
       "name": "详情标题正确",
       "action": "assert",
       "expect": {
-        "text": "实现 OAuth2 登录与会话刷新"
+        "text": "推进移动端断点续传同步"
       },
       "screenshot": "none"
     },
@@ -41,35 +41,111 @@
       "screenshot": "none"
     },
     {
-      "name": "1:N 下游面板标题可见",
+      "name": "详情状态为推进中",
       "action": "assert",
       "expect": {
-        "text": "关联下游 (3)"
+        "text": "推进中"
       },
       "screenshot": "none"
     },
     {
-      "name": "下游 Coordinator Bot 可见",
+      "name": "态 B 编排说明面板可见",
       "action": "assert",
       "expect": {
-        "text": "Coordinator Bot"
+        "visible": "[data-role=\"orchestrator-brief\"]"
       },
       "screenshot": "none"
     },
     {
-      "name": "下游接口工程师可见",
+      "name": "推进中显示编排助手最新说明",
       "action": "assert",
       "expect": {
-        "text": "接口工程师"
+        "text": "编排助手最新说明"
       },
       "screenshot": "none"
     },
     {
-      "name": "下游审核助手可见",
+      "name": "等待回复状态条可见",
       "action": "assert",
       "expect": {
-        "text": "审核助手"
+        "visible": "[data-role=\"orchestrator-brief-waiting\"]"
       },
+      "screenshot": "none"
+    },
+    {
+      "name": "等待回复文案带 Bot 名",
+      "action": "assert",
+      "expect": {
+        "text": "已发送最新消息，等待 编排助手 回复…"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "owner 最新发言原话可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"orchestrator-brief-waiting-user\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "owner 原话正文可见",
+      "action": "assert",
+      "expect": {
+        "text": "请先按第二阶段清单推进，并确认回归范围。"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "上一轮有效说明保留",
+      "action": "assert",
+      "expect": {
+        "text": "上一轮结论：已完成第一阶段接口契约整理"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "下游面板标题可见",
+      "action": "assert",
+      "expect": {
+        "text": "关联下游 (1)"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "下游面板默认收起摘要可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"downstream-summary\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "吸底进入原对话按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"detail-enter-chat\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "吸底完成收尾按钮可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"detail-finish\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "展开关联下游面板",
+      "action": "click",
+      "target": "[data-action=\"toggle-downstream\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待下游面板展开",
+      "action": "wait",
+      "ms": 400,
       "screenshot": "none"
     },
     {
@@ -81,15 +157,35 @@
       "screenshot": "none"
     },
     {
-      "name": "最近对话标题可见",
+      "name": "下游实现助手可见",
       "action": "assert",
       "expect": {
-        "text": "最近对话"
+        "text": "实现助手"
       },
       "screenshot": "none"
     },
     {
-      "name": "用户消息可见",
+      "name": "点击进入原对话",
+      "action": "click",
+      "target": "[data-role=\"detail-enter-chat\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待主对话页加载",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "主对话页滚动容器可见",
+      "action": "assert",
+      "expect": {
+        "visible": "#chat-scroll"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "主对话用户消息可见",
       "action": "assert",
       "expect": {
         "text": "请拆解认证模块接口契约并安排下游实现。"
@@ -113,7 +209,7 @@
     {
       "name": "等待工具列表展开",
       "action": "wait",
-      "ms": 500,
+      "ms": 400,
       "screenshot": "none"
     },
     {
@@ -156,7 +252,7 @@
     {
       "name": "等待发送反馈",
       "action": "wait",
-      "ms": 700,
+      "ms": 900,
       "screenshot": "none"
     },
     {
@@ -176,16 +272,10 @@
       "screenshot": "none"
     },
     {
-      "name": "等待自动刷新助手回复",
-      "action": "wait",
-      "ms": 1800,
-      "screenshot": "none"
-    },
-    {
       "name": "助手回复自动出现在对话",
       "action": "assert",
       "expect": {
-        "text": "编排助手正在处理"
+        "text": "已收到追问，正在继续处理。"
       },
       "screenshot": "none"
     },
@@ -198,27 +288,30 @@
       "screenshot": "none"
     },
     {
-      "name": "详情对话无横向溢出/无 console 报错",
+      "name": "详情与主对话无横向溢出/无 console 报错",
       "action": "assert",
+      "expect": {
+        "visible": "#chat-scroll"
+      },
+      "screenshot": "none",
       "probe": [
         "overflow",
         "console"
-      ],
-      "screenshot": "none"
+      ]
     },
     {
-      "name": "打开待确认卡片详情（needs-you 态隐藏 #chat-section）",
+      "name": "打开待确认态 A 审阅页",
       "action": "goto",
-      "url": "{{baseUrl}}/mobile/?theme=light&lane=needs_confirm&open=detail",
-      "screenshot": "viewport",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=needs-you&open=decision",
       "expect": {
-        "visible": ".detail-scroll"
-      }
+        "visible": ".decision-form"
+      },
+      "screenshot": "viewport"
     },
     {
       "name": "等待待确认卡片加载",
       "action": "wait",
-      "ms": 800,
+      "ms": 900,
       "screenshot": "none"
     },
     {
@@ -238,7 +331,7 @@
       "screenshot": "none"
     },
     {
-      "name": "待确认卡片标题为移动端 PWA",
+      "name": "待确认卡片 item:142 可见",
       "action": "assert",
       "expect": {
         "visible": "[data-form-key=\"item:142\"]"
@@ -262,6 +355,54 @@
       "screenshot": "none"
     },
     {
+      "name": "查看来源原话入口可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-form-key=\"item:142\"] [data-action=\"view-source-quote\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "点击查看来源原话",
+      "action": "click",
+      "target": "[data-form-key=\"item:142\"] [data-action=\"view-source-quote\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待来源原话加载",
+      "action": "wait",
+      "ms": 700,
+      "screenshot": "none"
+    },
+    {
+      "name": "来源原话按需面板可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"needs-source-quote\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "来源原话展示下游 Bot 内容",
+      "action": "assert",
+      "expect": {
+        "text": "产品经理原始需求摘要"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "收起来源原话面板",
+      "action": "click",
+      "target": "[data-action=\"close-source-quote\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待来源原话面板收起",
+      "action": "wait",
+      "ms": 400,
+      "screenshot": "none"
+    },
+    {
       "name": "点击顶部去原对话进入主对话",
       "action": "click",
       "target": ".needs-header__origin",
@@ -270,7 +411,7 @@
     {
       "name": "等待主对话加载",
       "action": "wait",
-      "ms": 800,
+      "ms": 900,
       "screenshot": "none"
     },
     {
@@ -306,18 +447,26 @@
       "screenshot": "none"
     },
     {
-      "name": "打开已关闭会话详情",
+      "name": "打开已完成且关闭的只读详情",
       "action": "goto",
-      "url": "{{baseUrl}}/mobile/?theme=light&scenario=chat-closed&lane=in_progress&open=detail",
-      "screenshot": "viewport",
+      "url": "{{baseUrl}}/mobile/?theme=light&scenario=done-closed&open=detail",
       "expect": {
         "visible": ".detail-scroll"
-      }
+      },
+      "screenshot": "viewport"
     },
     {
       "name": "等待已关闭会话加载",
       "action": "wait",
       "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "已完成状态可见",
+      "action": "assert",
+      "expect": {
+        "text": "已完成"
+      },
       "screenshot": "none"
     },
     {
@@ -329,7 +478,59 @@
       "screenshot": "none"
     },
     {
-      "name": "已关闭会话输入框仍可见",
+      "name": "只读态仅显示进入原对话",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"detail-enter-chat\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "只读提示角色可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"detail-readonly-hint\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "只读态编排说明只读横幅可见",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-role=\"orchestrator-brief-readonly\"]"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "只读态进入原对话查看历史",
+      "action": "click",
+      "target": "[data-role=\"detail-enter-chat\"]",
+      "screenshot": "none"
+    },
+    {
+      "name": "等待只读主对话加载",
+      "action": "wait",
+      "ms": 900,
+      "screenshot": "none"
+    },
+    {
+      "name": "只读主对话渲染聊天路径",
+      "action": "assert",
+      "expect": {
+        "visible": "#chat-scroll"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "只读主对话显示已关闭提示",
+      "action": "assert",
+      "expect": {
+        "text": "该会话已关闭，仅支持查看历史"
+      },
+      "screenshot": "none"
+    },
+    {
+      "name": "只读态输入框仍可见",
       "action": "assert",
       "expect": {
         "visible": "#followup-input"
@@ -337,7 +538,7 @@
       "screenshot": "none"
     },
     {
-      "name": "已关闭会话发送按钮仍可见",
+      "name": "只读态发送按钮仍可见",
       "action": "assert",
       "expect": {
         "visible": ".followup-send"
@@ -357,21 +558,24 @@
       "screenshot": "none"
     },
     {
-      "name": "已关闭会话仍可查看历史消息",
+      "name": "只读会话仍可查看历史消息",
       "action": "assert",
       "expect": {
-        "text": "请拆解认证模块接口契约并安排下游实现。"
+        "text": "完成收尾并关闭下游会话。"
       },
       "screenshot": "none"
     },
     {
-      "name": "已关闭会话只读态无横向溢出/无 console 报错",
+      "name": "两层详情与对话无横向溢出/无 console 报错",
       "action": "assert",
+      "expect": {
+        "visible": "#chat-scroll"
+      },
+      "screenshot": "none",
       "probe": [
         "overflow",
         "console"
-      ],
-      "screenshot": "none"
+      ]
     }
   ]
 }

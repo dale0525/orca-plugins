@@ -32,7 +32,7 @@ function pureApi(): PureApi {
 
 type Runtime = {
   api: Record<string, any>
-  document: { getElementById: (id: string) => any }
+  document: { getElementById: (id: string) => any; activeElement: any }
   windowListeners: Record<string, Array<(event: unknown) => void>>
   fetchHandlers: unknown[]
   fetchCalls: { url: string; method: string; body: any }[]
@@ -41,12 +41,23 @@ type Runtime = {
   runPendingTimers: () => void
   elements: Map<string, any>
   makeElement: (id: string, props?: Record<string, unknown>) => any
+  makeInput: (id: string, props?: Record<string, unknown>) => any
+  location: { search: string; href: string; pathname: string }
+  history: {
+    state: any
+    entries: { state: any; url: string }[]
+    index: number
+    pushCalls: number
+    replaceCalls: number
+    reset: (url?: string) => void
+  }
+  localStorageWrites: [string, string][]
 }
 
 function appRuntime(): Runtime {
   const source = read('app.js')
-  const boot = source.indexOf('/* ------------------------------------------------------------------ boot */')
-  assert.ok(boot > 0, 'boot marker exists')
+  const boot = source.indexOf('async function bootstrap()')
+  assert.ok(boot > 0, 'bootstrap marker exists')
   const body = source.slice(0, boot).replace(/^import .*$/m, '')
   const elements = new Map<string, any>()
   class MockClassList {
@@ -69,26 +80,43 @@ function appRuntime(): Runtime {
   }
   class MockElement {
     id: string
+    tagName = ''
     dataset: Record<string, string> = {}
+    attributes: Record<string, string> = {}
     classList = new MockClassList()
     innerHTML = ''
     hidden = false
     value = ''
     textContent = ''
+    checked = false
     scrollTop = 0
     scrollHeight = 0
     clientHeight = 0
     parentElement: MockElement | null = null
     children: MockElement[] = []
     disabled = false
+    selectionStart: number | null = 0
+    selectionEnd: number | null = 0
+    focusCalls = 0
     constructor(id = '') {
       this.id = id
     }
-    setAttribute() {}
-    getAttribute() {
-      return null
+    setAttribute(name: string, value: string) {
+      this.attributes[name] = String(value)
     }
-    querySelector() {
+    getAttribute(name: string) {
+      return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null
+    }
+    querySelector(selector: string) {
+      if (typeof selector !== 'string') return null
+      const html = String(this.innerHTML || '')
+      if (selector.startsWith('.')) {
+        const cls = selector.slice(1).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        return new RegExp(`class="[^"]*\\b${cls}\\b`).test(html) ? new MockElement() : null
+      }
+      if (selector.startsWith('#')) {
+        return html.includes(`id="${selector.slice(1)}"`) ? new MockElement() : null
+      }
       return null
     }
     querySelectorAll() {
@@ -102,21 +130,57 @@ function appRuntime(): Runtime {
     click() {}
     remove() {}
     appendChild() {}
-    focus() {}
+    focus() {
+      this.focusCalls += 1
+      if (document && typeof document === 'object') document.activeElement = this
+    }
+    setSelectionRange(start: number, end: number) {
+      this.selectionStart = start
+      this.selectionEnd = end
+    }
   }
   class Element extends MockElement {}
   class HTMLElement extends Element {}
-  class HTMLInputElement extends HTMLElement {}
-  class HTMLTextAreaElement extends HTMLElement {}
+  class HTMLInputElement extends HTMLElement {
+    constructor() {
+      super()
+      this.tagName = 'INPUT'
+    }
+  }
+  class HTMLTextAreaElement extends HTMLElement {
+    constructor() {
+      super()
+      this.tagName = 'TEXTAREA'
+    }
+  }
   class HTMLSelectElement extends HTMLElement {}
   class HTMLFormElement extends HTMLElement {}
   class HTMLImageElement extends HTMLElement {}
-  const document = {
+  const windowListeners: Record<string, Array<(event: unknown) => void>> = {}
+  const document: any = {
     hidden: false,
+    activeElement: null,
     documentElement: new MockElement('html'),
     body: new MockElement('body'),
     getElementById(id: string) {
-      if (!elements.has(id)) elements.set(id, new MockElement(id))
+      if (!elements.has(id)) {
+        const el = new MockElement(id)
+        if (id === 'view-root') {
+          let html = ''
+          Object.defineProperty(el, 'innerHTML', {
+            get() {
+              return html
+            },
+            set(value: unknown) {
+              html = String(value)
+              elements.delete('detail-scroll')
+              elements.delete('chat-scroll')
+              elements.delete('chat-list')
+            },
+          })
+        }
+        elements.set(id, el)
+      }
       return elements.get(id)
     },
     querySelector() {
@@ -128,9 +192,72 @@ function appRuntime(): Runtime {
     addEventListener() {},
   }
   const location = { search: '', href: 'http://localhost/mobile/', pathname: '/mobile/' }
-  const history = { state: null, replaceState() {}, pushState() {} }
-  const localStorage = { getItem() { return null }, setItem() {} }
-  const windowListeners: Record<string, Array<(event: unknown) => void>> = {}
+  const applyUrl = (next: string) => {
+    const parsed = new URL(next, 'http://localhost')
+    location.pathname = parsed.pathname
+    location.search = parsed.search
+    location.href = `http://localhost${parsed.pathname}${parsed.search}`
+  }
+  const historyEntries: { state: any; url: string }[] = [{ state: null, url: '/mobile/' }]
+  let historyIndex = 0
+  const history = {
+    state: null as any,
+    entries: historyEntries,
+    pushCalls: 0,
+    replaceCalls: 0,
+    get index() {
+      return historyIndex
+    },
+    replaceState(state: any, _title: string, url?: string) {
+      history.replaceCalls += 1
+      let resolved = historyEntries[historyIndex]!.url
+      if (url) {
+        const parsed = new URL(url, 'http://localhost')
+        resolved = parsed.pathname + parsed.search
+      }
+      historyEntries[historyIndex] = { state, url: resolved }
+      history.state = state
+      if (url) applyUrl(url)
+    },
+    pushState(state: any, _title: string, url?: string) {
+      history.pushCalls += 1
+      let resolved = historyEntries[historyIndex]!.url
+      if (url) {
+        const parsed = new URL(url, 'http://localhost')
+        resolved = parsed.pathname + parsed.search
+      }
+      historyEntries.splice(historyIndex + 1)
+      historyEntries.push({ state, url: resolved })
+      historyIndex = historyEntries.length - 1
+      history.state = state
+      applyUrl(resolved)
+    },
+    back() {
+      if (historyIndex <= 0) return
+      historyIndex -= 1
+      const entry = historyEntries[historyIndex]!
+      history.state = entry.state
+      applyUrl(entry.url)
+      for (const listener of windowListeners.popstate || []) listener({ state: entry.state })
+    },
+    reset(url = '/mobile/') {
+      historyEntries.splice(0, historyEntries.length, { state: null, url })
+      historyIndex = 0
+      history.state = null
+      history.pushCalls = 0
+      history.replaceCalls = 0
+      applyUrl(url)
+    },
+  }
+  const localStorageWrites: [string, string][] = []
+  const localStorage = {
+    getItem() {
+      return null
+    },
+    setItem(key: string, value: string) {
+      localStorageWrites.push([String(key), String(value)])
+    },
+  }
   const window = {
     matchMedia() {
       return { matches: false, addEventListener() {}, removeEventListener() {} }
@@ -184,11 +311,19 @@ function makeActionEl(dataset) {
   el.disabled = false
   return el
 }
+function makeInput(id, props) {
+  const el = new HTMLInputElement()
+  el.id = id
+  Object.assign(el, props || {})
+  return el
+}
 ;return {
-  makeActionEl, state, createDetailState, getDecisionSession, applyDecisionData, loadDecision, loadDetailData,
+  makeActionEl, makeInput, state, createDetailState, getDecisionSession, applyDecisionData, loadDecision, loadDetailData,
   loadOrchestratorBrief, loadOrchestratorEarlier, renderDecisionZone, renderDetailMain, renderOrchestratorBrief,
   renderFooter, handleClick, selectOption, viewSourceQuote, clearDecisionTransientLoading,
-  decisionFormsModel, decisionDetailClosed, showBoard, renderApp,
+  decisionFormsModel, decisionDetailClosed, showBoard, renderApp, renderHeader, renderChatView,
+  showDetail, showBotChat, goBack, handleInitialOpen, handleInput, handleChange, sendChatFollowup,
+  heartbeatTick,
 }`
   const factory = new Function(
     'document', 'window', 'fetch', 'localStorage', 'location', 'history', 'requestAnimationFrame',
@@ -240,6 +375,10 @@ function makeActionEl(dataset) {
     runPendingTimers,
     elements,
     makeElement,
+    makeInput: (id: string, props: Record<string, unknown> = {}) => api.makeInput(id, props),
+    location,
+    history,
+    localStorageWrites,
   }
 }
 
@@ -359,6 +498,7 @@ test('scene A renders <botName>最新说明 above decision-zone, hides chat-sect
   api.renderDetailMain({ preserveScroll: false })
   const initialHtml = runtime.document.getElementById('view-root').innerHTML
   assert.match(initialHtml, /编排助手最新说明/, 'loading fallback uses 编排助手')
+  assert.match(initialHtml, /data-role="orchestrator-brief"[^>]*data-brief-mode="review"/)
   assert.ok(initialHtml.indexOf('orchestrator-brief-zone') < initialHtml.indexOf('decision-zone'))
   assert.doesNotMatch(initialHtml, /id="chat-section"/)
   assert.doesNotMatch(initialHtml, /id="followup-form"/)
@@ -367,6 +507,7 @@ test('scene A renders <botName>最新说明 above decision-zone, hides chat-sect
   await api.loadOrchestratorBrief()
   const html = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
   assert.match(html, /审阅助手最新说明/)
+  assert.match(html, /data-brief-mode="review"/)
   assert.match(html, /最新说明正文/)
   assert.equal(detail.orchestratorBrief.loaded, true)
 
@@ -651,30 +792,92 @@ test('brief requests are race-isolated, preserve drafts/conflicts and downstream
   assert.doesNotMatch(runtime.document.getElementById('orchestrator-brief-zone').innerHTML, /不该出现/)
 })
 
-test('scene B with zero open forms keeps loadMessages + #chat-section and never fetches the brief', async () => {
+test('scene B with zero open forms renders delivery summary brief, no chat-section and both footer actions', async () => {
   const runtime = appRuntime()
   const { api } = runtime
   const detail = setup(runtime, { decision: decisionData([]) })
+  api.renderDetailMain({ preserveScroll: false })
+  const bodyEl = runtime.document.getElementById('orchestrator-brief-body')
+  bodyEl.scrollHeight = 520
+  bodyEl.clientHeight = 210
   runtime.fetchHandlers.push(
     runtime.jsonResponse(decisionData([])),
-    runtime.jsonResponse({
-      chatId: 'chat-brief',
-      closed: false,
-      entries: [{ kind: 'message', role: 'assistant', text: '场景 B 的最近对话回复' }],
-    }),
+    runtime.jsonResponse(briefPayload({ latestBurst: [{ role: 'assistant', markdown: '交付总结正文', index: 1 }] })),
   )
   await api.loadDetailData()
   const urls = runtime.fetchCalls.map((call) => call.url)
   assert.ok(urls.some((url) => url.includes('/api/chat/chat-brief/decision')))
-  assert.ok(urls.some((url) => url.includes('/api/chat/chat-brief/messages?limit=50')))
-  assert.equal(urls.some((url) => url.includes('needs-you-context')), false)
-  assert.equal(detail.orchestratorBrief.loaded, false)
+  assert.ok(
+    urls.some((url) =>
+      url.includes('/api/chat/chat-brief/needs-you-context?source=orchestrator&limit=6&includeOrchestratorBrief=true'),
+    ),
+  )
+  assert.equal(urls.some((url) => url.includes('/messages')), false)
+  assert.equal(detail.orchestratorBrief.loaded, true)
   const viewHtml = runtime.document.getElementById('view-root').innerHTML
-  assert.match(viewHtml, /id="chat-section"/)
-  assert.doesNotMatch(viewHtml, /orchestrator-brief-zone/)
-  assert.match(runtime.document.getElementById('chat-list').innerHTML, /场景 B 的最近对话回复/)
+  assert.match(viewHtml, /data-detail-state="summary"/)
+  assert.doesNotMatch(viewHtml, /id="chat-section"/)
+  assert.doesNotMatch(viewHtml, /id="followup-form"/)
+  assert.match(viewHtml, /data-role="orchestrator-brief"[^>]*data-brief-mode="delivery"/)
+  const zone = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+  assert.match(zone, /交付总结/)
+  assert.match(zone, /data-role="orchestrator-brief-bot-badge"/)
+  assert.match(zone, /交付总结正文/)
+  assert.doesNotMatch(zone, /is-collapsed/)
+  assert.doesNotMatch(zone, /orchestrator-brief-fade/)
+  assert.doesNotMatch(zone, /toggle-orchestrator-brief/)
+  assert.equal(detail.downstreamOpen, false)
+  assert.match(viewHtml, /id="downstream-list" hidden/)
+  assert.match(viewHtml, /data-role="downstream-summary"/)
   api.renderFooter()
-  assert.match(runtime.document.getElementById('detail-footer').innerHTML, /id="followup-form"/)
+  const footerHtml = runtime.document.getElementById('detail-footer').innerHTML
+  assert.match(footerHtml, /data-role="detail-enter-chat"/)
+  assert.match(footerHtml, /进入原对话 ↗/)
+  assert.match(footerHtml, /data-role="detail-finish"/)
+  assert.match(footerHtml, /完成收尾/)
+  assert.doesNotMatch(footerHtml, /id="followup-form"/)
+
+  // Non-needs-confirm lanes use <botName>最新说明, stay fully expanded and keep 进入原对话 in the footer.
+  for (const lane of ['in_progress', 'blocked', 'done']) {
+    const rt = appRuntime()
+    const card = { ...briefCard, cardId: `card-${lane}`, lane }
+    const d = setup(rt, { card, decision: decisionData([]) })
+    rt.api.renderDetailMain({ preserveScroll: false })
+    const body = rt.document.getElementById('orchestrator-brief-body')
+    body.scrollHeight = 520
+    body.clientHeight = 210
+    rt.fetchHandlers.push(
+      rt.jsonResponse(decisionData([])),
+      rt.jsonResponse(briefPayload({ botName: '审阅助手', latestBurst: [{ role: 'assistant', markdown: '说明正文', index: 1 }] })),
+    )
+    await rt.api.loadDetailData()
+    const z = rt.document.getElementById('orchestrator-brief-zone').innerHTML
+    assert.match(z, /审阅助手最新说明/)
+    assert.doesNotMatch(z, /is-collapsed/)
+    assert.doesNotMatch(z, /orchestrator-brief-fade/)
+    assert.doesNotMatch(z, /toggle-orchestrator-brief/)
+    assert.equal(d.downstreamOpen, false)
+    rt.api.renderFooter()
+    const f = rt.document.getElementById('detail-footer').innerHTML
+    assert.match(f, /进入原对话 ↗/)
+    if (lane === 'done') assert.doesNotMatch(f, /data-role="detail-finish"/)
+    else assert.match(f, /data-role="detail-finish"/)
+  }
+
+  // Scene B empty brief text guides the reader into the origin chat.
+  {
+    const rt = appRuntime()
+    setup(rt, { decision: decisionData([]) })
+    rt.api.renderDetailMain({ preserveScroll: false })
+    rt.fetchHandlers.push(
+      rt.jsonResponse(decisionData([])),
+      rt.jsonResponse(briefPayload({ latestBurst: [], emptyReason: 'no_readable_messages' })),
+    )
+    await rt.api.loadDetailData()
+    const z = rt.document.getElementById('orchestrator-brief-zone').innerHTML
+    assert.match(z, /data-role="orchestrator-brief-empty"/)
+    assert.match(z, /编排助手 暂未输出任务总结，可点击下方进入原对话查看实时消息/)
+  }
 })
 
 test('v0.16.1 multi-question decisionIds keeps merged rendering and submit model unaffected by the brief', () => {
@@ -994,7 +1197,7 @@ test('#85 FIX2 P2-5 同溢出状态整页重绘后观察器改绑新节点', asy
   }
 })
 
-test('#85 FIX2 P2-5 A→B 移除说明区后观察器立即断开', async () => {
+test('#85 FIX2 P2-5 A→B 切换解除折叠并断开观察器且保留已读总结', async () => {
   const instances: Array<{ cb: () => void; target: unknown; disconnectCount: number }> = []
   class FakeResizeObserver {
     cb: () => void
@@ -1016,23 +1219,43 @@ test('#85 FIX2 P2-5 A→B 移除说明区后观察器立即断开', async () => 
   try {
     const runtime = appRuntime()
     const { api } = runtime
-    setup(runtime, { decision: decisionData([decisionItem()]) })
+    const detail = setup(runtime, { decision: decisionData([decisionItem()]) })
     api.renderDetailMain({ preserveScroll: false })
     const body = runtime.document.getElementById('orchestrator-brief-body')
     body.scrollHeight = 520
     body.clientHeight = 210
     runtime.fetchHandlers.push(
       runtime.jsonResponse(
-        briefPayload({ latestBurst: [{ role: 'assistant', markdown: '长文内容', index: 1 }] }),
+        briefPayload({ latestBurst: [{ role: 'assistant', markdown: '已读长文内容', index: 1 }] }),
       ),
     )
     await api.loadOrchestratorBrief()
     assert.equal(instances.length, 1)
-    const originalGet = runtime.document.getElementById
-    runtime.document.getElementById = (id: string) =>
-      id === 'orchestrator-brief-body' ? null : originalGet(id)
-    api.renderApp()
+    assert.match(runtime.document.getElementById('orchestrator-brief-zone').innerHTML, /is-collapsed/)
+    const loadedData = detail.orchestratorBrief.data
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse({
+        source: 'downstream',
+        explanation: { source: 'downstream', entries: [{ role: 'assistant', markdown: '下游来源' }] },
+      }),
+    )
+    api.applyDecisionData(detail, decisionData([]), { replace: true })
+    await flush()
+    const html = runtime.document.getElementById('view-root').innerHTML
+    assert.match(html, /data-brief-mode="delivery"/)
+    assert.match(html, /交付总结/)
+    assert.match(html, /已读长文内容/)
+    assert.doesNotMatch(html, /is-collapsed/)
+    assert.doesNotMatch(html, /orchestrator-brief-fade/)
+    assert.doesNotMatch(html, /toggle-orchestrator-brief/)
+    assert.equal(detail.orchestratorBrief.overflowing, false)
+    assert.equal(detail.orchestratorBrief.data, loadedData)
     assert.ok(instances[0]!.disconnectCount >= 1)
+    assert.equal(
+      runtime.fetchCalls.filter((call) => call.url.includes('includeOrchestratorBrief=true')).length,
+      1,
+      'switching to review mode reuses the already loaded brief',
+    )
   } finally {
     ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = prevRO
   }
@@ -1155,4 +1378,387 @@ test('#85 FIX2 P2-7 移动端第 2 页 200 loadError 保留第 1 页/游标/hasM
     [28, 29, 30, 31],
   )
   assert.equal(detail.orchestratorBrief.hasMoreEarlier, false)
+})
+test('#96 场景 B 非 needs-you 卡片 brief 502 就地错误与重试，且不阻塞进入原对话/下游/完成收尾', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const card = {
+    ...briefCard,
+    cardId: 'card-error',
+    lane: 'in_progress',
+    participants: [
+      { chatId: 'chat-downstream', botName: '下游 Bot', status: 'working', isDelivered: false },
+    ],
+  }
+  setup(runtime, { card, decision: decisionData([]) })
+  api.renderDetailMain({ preserveScroll: false })
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(decisionData([])),
+    runtime.jsonResponse({ error: 'agent_read_failed', message: '读取编排会话失败' }, 502),
+  )
+  await api.loadDetailData()
+  const urls = runtime.fetchCalls.map((call) => call.url)
+  assert.ok(urls.some((url) => url.includes('includeOrchestratorBrief=true')))
+  assert.equal(urls.some((url) => url.includes('/messages')), false)
+  let zone = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+  assert.match(zone, /data-role="orchestrator-brief-error"/)
+  assert.match(zone, /读取最新说明失败：读取编排会话失败/)
+  assert.match(zone, /data-action="retry-orchestrator-brief"/)
+  api.renderFooter()
+  let footer = runtime.document.getElementById('detail-footer').innerHTML
+  assert.match(footer, /data-role="detail-enter-chat"/)
+  assert.match(footer, /data-role="detail-finish"/)
+  assert.match(runtime.document.getElementById('view-root').innerHTML, /data-action="toggle-downstream"/)
+
+  clickAction(runtime, 'toggle-downstream')
+  assert.equal(api.state.detail.downstreamOpen, true)
+  assert.equal(runtime.document.getElementById('downstream-list').hidden, false)
+
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse(briefPayload({ latestBurst: [{ role: 'assistant', markdown: '重试后恢复总结', index: 1 }] })),
+  )
+  clickAction(runtime, 'retry-orchestrator-brief')
+  await flush()
+  zone = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+  assert.match(zone, /重试后恢复总结/)
+  assert.doesNotMatch(zone, /读取最新说明失败/)
+  api.renderFooter()
+  footer = runtime.document.getElementById('detail-footer').innerHTML
+  assert.match(footer, /data-role="detail-enter-chat"/)
+  assert.match(footer, /data-role="detail-finish"/)
+
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse({
+      chatId: 'chat-brief',
+      closed: false,
+      entries: [{ kind: 'message', role: 'user', text: '进入原对话' }],
+    }),
+  )
+  clickAction(runtime, 'open-origin-chat', { chatId: 'chat-brief' })
+  await flush()
+  assert.equal(api.state.view, 'chat')
+  assert.equal(api.state.chat.chatId, 'chat-brief')
+  assert.ok(runtime.document.getElementById('chat-scroll'))
+})
+
+test('#96 三层历史栈 board→detail→chat 返回不重复入栈，冷启动 ?card&chat 返回 ?card', async () => {
+  {
+    const runtime = appRuntime()
+    const { api } = runtime
+    api.state.snapshot = { cards: [briefCard], todos: [] }
+    api.state.view = 'board'
+    api.state.lane = 'in_progress'
+    runtime.history.reset('/mobile/')
+    api.showBoard({ updateUrl: true, pushedFrom: null })
+    assert.equal(runtime.history.entries.length, 1)
+    assert.equal(runtime.history.state.tfView, 'board')
+    assert.equal(runtime.history.state.pushedFrom, null)
+
+    runtime.fetchHandlers.push(runtime.jsonResponse(decisionData([])), runtime.jsonResponse(briefPayload()))
+    api.showDetail('card-brief', { push: true })
+    await flush()
+    assert.equal(runtime.history.entries.length, 2)
+    assert.equal(runtime.history.state.tfView, 'detail')
+    assert.equal(runtime.history.state.pushedFrom, 'board')
+
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse({ chatId: 'chat-brief', closed: false, entries: [] }),
+    )
+    api.showBotChat('card-brief', 'chat-brief', '编排主对话', 'bot-orc', { push: true, from: 'detail' })
+    await flush()
+    assert.equal(runtime.history.entries.length, 3)
+    assert.equal(runtime.history.state.tfView, 'chat')
+    assert.equal(runtime.history.state.chatId, 'chat-brief')
+    assert.equal(runtime.history.state.pushedFrom, 'detail')
+    assert.deepEqual(
+      runtime.history.entries.map((entry) => entry.state && entry.state.pushedFrom),
+      [null, 'board', 'detail'],
+    )
+
+    runtime.fetchHandlers.push(runtime.jsonResponse(decisionData([])), runtime.jsonResponse(briefPayload()))
+    api.goBack()
+    await flush()
+    assert.equal(runtime.history.entries.length, 3)
+    assert.equal(runtime.history.index, 1)
+    assert.equal(api.state.view, 'detail')
+    assert.equal(api.state.openCardId, 'card-brief')
+
+    runtime.fetchHandlers.push(runtime.jsonResponse(decisionData([])), runtime.jsonResponse(briefPayload()))
+    api.goBack()
+    await flush()
+    assert.equal(runtime.history.entries.length, 3)
+    assert.equal(runtime.history.index, 0)
+    assert.equal(api.state.view, 'board')
+    assert.equal(api.state.openCardId, null)
+  }
+  {
+    const runtime = appRuntime()
+    const { api } = runtime
+    api.state.snapshot = { cards: [briefCard], todos: [] }
+    api.state.lane = 'in_progress'
+    runtime.history.reset('/mobile/?card=card-brief&chat=chat-brief&lane=in_progress')
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse({ chatId: 'chat-brief', closed: false, entries: [] }),
+    )
+    api.handleInitialOpen()
+    await flush()
+    assert.equal(api.state.view, 'chat')
+    assert.equal(runtime.history.entries.length, 1)
+    assert.equal(runtime.history.pushCalls, 0)
+    assert.match(runtime.location.search, /chat=chat-brief/)
+
+    runtime.fetchHandlers.push(runtime.jsonResponse(decisionData([])), runtime.jsonResponse(briefPayload()))
+    api.goBack()
+    await flush()
+    assert.equal(api.state.view, 'detail')
+    assert.equal(runtime.history.entries.length, 1)
+    assert.equal(runtime.history.pushCalls, 0)
+    assert.match(runtime.location.search, /card=card-brief/)
+    assert.doesNotMatch(runtime.location.search, /chat=/)
+    assert.equal(runtime.history.state.tfView, 'detail')
+    assert.equal(runtime.history.state.pushedFrom, null)
+  }
+})
+
+test('#96 chatDrafts 往返恢复草稿与立即插队，POST /send 成功后清除且不写 localStorage', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  api.state.snapshot = { cards: [briefCard], todos: [] }
+  api.state.view = 'board'
+  runtime.history.reset('/mobile/')
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse({ chatId: 'chat-brief', closed: false, entries: [] }),
+  )
+  api.showBotChat('card-brief', 'chat-brief', '编排主对话', 'bot-orc', { push: false })
+  await flush()
+  assert.equal(api.state.view, 'chat')
+
+  const input = runtime.makeInput('followup-input', { value: '未发送的草稿' })
+  runtime.elements.set('followup-input', input)
+  api.handleInput({ target: input })
+  const now = runtime.makeInput('followup-now', { checked: true })
+  runtime.elements.set('followup-now', now)
+  api.handleChange({ target: now })
+  assert.deepEqual(api.state.chatDrafts.get('chat-brief'), { text: '未发送的草稿', now: true })
+  assert.equal(runtime.localStorageWrites.length, 0)
+
+  api.showBoard({ updateUrl: false })
+  assert.deepEqual(api.state.chatDrafts.get('chat-brief'), { text: '未发送的草稿', now: true })
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse({ chatId: 'chat-brief', closed: false, entries: [] }),
+  )
+  api.showBotChat('card-brief', 'chat-brief', '编排主对话', 'bot-orc', { push: false })
+  await flush()
+  assert.equal(api.state.chat.followupText, '未发送的草稿')
+  assert.equal(api.state.chat.followupNow, true)
+
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse({ ok: true, requestId: 'req-1', delivery: 'sent' }),
+    runtime.jsonResponse({
+      chatId: 'chat-brief',
+      closed: false,
+      entries: [{ kind: 'message', role: 'user', text: '未发送的草稿' }],
+    }),
+  )
+  await api.sendChatFollowup()
+  const sendCall = runtime.fetchCalls.find((call) => call.url.endsWith('/send'))
+  assert.ok(sendCall)
+  assert.equal(sendCall.method, 'POST')
+  assert.equal(sendCall.body.text, '未发送的草稿')
+  assert.equal(sendCall.body.now, true)
+  assert.equal(api.state.chatDrafts.has('chat-brief'), false)
+  assert.equal(api.state.chat.followupText, '')
+  assert.equal(api.state.chat.followupNow, false)
+  assert.equal(runtime.localStorageWrites.length, 0)
+})
+
+test('#96 心跳重绘保留 #detail-scroll / #chat-scroll 滚动位置与 #followup-input 焦点光标', async () => {
+  {
+    const runtime = appRuntime()
+    const { api } = runtime
+    const detail = setup(runtime, { decision: decisionData([]) })
+    api.renderDetailMain({ preserveScroll: false })
+    const oldScroller = runtime.document.getElementById('detail-scroll')
+    oldScroller.scrollTop = 240
+    api.state.lastSignature = 'old'
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse({ ok: true, signature: 'new' }),
+      runtime.jsonResponse({ cards: [briefCard], todos: [] }),
+    )
+    await api.heartbeatTick()
+    const newScroller = runtime.document.getElementById('detail-scroll')
+    assert.notEqual(newScroller, oldScroller)
+    assert.equal(newScroller.scrollTop, 240)
+    assert.equal(detail.cardId, 'card-brief')
+  }
+  {
+    const runtime = appRuntime()
+    const { api } = runtime
+    api.state.snapshot = { cards: [briefCard], todos: [] }
+    api.state.view = 'board'
+    runtime.history.reset('/mobile/')
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse({
+        chatId: 'chat-brief',
+        closed: false,
+        entries: [{ kind: 'message', role: 'user', text: '历史消息' }],
+      }),
+    )
+    api.showBotChat('card-brief', 'chat-brief', '编排主对话', 'bot-orc', { push: false })
+    await flush()
+    const footer = runtime.document.getElementById('detail-footer')
+    const footerHtmlBefore = footer.innerHTML
+    assert.match(footerHtmlBefore, /id="followup-form"/)
+    const oldScroller = runtime.document.getElementById('chat-scroll')
+    oldScroller.scrollTop = 180
+    const input = runtime.makeInput('followup-input', {
+      value: '草稿焦点',
+      selectionStart: 3,
+      selectionEnd: 5,
+    })
+    runtime.elements.set('followup-input', input)
+    runtime.document.activeElement = input
+    api.state.lastSignature = 'old'
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse({ ok: true, signature: 'new' }),
+      runtime.jsonResponse({ cards: [briefCard], todos: [] }),
+    )
+    await api.heartbeatTick()
+    const newScroller = runtime.document.getElementById('chat-scroll')
+    assert.notEqual(newScroller, oldScroller)
+    assert.equal(newScroller.scrollTop, 180)
+    assert.equal(footer.innerHTML, footerHtmlBefore)
+    assert.equal(runtime.document.activeElement, input)
+    assert.equal(input.value, '草稿焦点')
+    assert.equal(input.selectionStart, 3)
+    assert.equal(input.selectionEnd, 5)
+    assert.ok(input.focusCalls >= 1)
+  }
+})
+
+test('#96 态 B→A 保留已读总结并重新测量溢出；done/closed 只读；unassigned 待办卡无详情', async () => {
+  const instances: Array<{ target: unknown; disconnectCount: number }> = []
+  class FakeResizeObserver {
+    target: unknown = null
+    disconnectCount = 0
+    constructor(_cb: () => void) {
+      instances.push(this)
+    }
+    observe(target: unknown) {
+      this.target = target
+    }
+    disconnect() {
+      this.disconnectCount += 1
+    }
+  }
+  const prevRO = (globalThis as { ResizeObserver?: unknown }).ResizeObserver
+  ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = FakeResizeObserver
+  try {
+    const runtime = appRuntime()
+    const { api } = runtime
+    const card = { ...briefCard, cardId: 'card-switch', lane: 'in_progress', confirmSummary: '' }
+    const detail = setup(runtime, { card, decision: decisionData([]) })
+    api.renderDetailMain({ preserveScroll: false })
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse(decisionData([])),
+      runtime.jsonResponse(briefPayload({ latestBurst: [{ role: 'assistant', markdown: '已读总结正文', index: 1 }] })),
+    )
+    await api.loadDetailData()
+    let zone = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+    assert.match(zone, /data-brief-mode="summary"/)
+    assert.doesNotMatch(zone, /is-collapsed/)
+    assert.notEqual(detail.orchestratorBrief.overflowing, true)
+    assert.equal(instances.length, 0)
+    const loadedData = detail.orchestratorBrief.data
+    const body = runtime.document.getElementById('orchestrator-brief-body')
+    body.scrollHeight = 520
+    body.clientHeight = 210
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse({
+        source: 'downstream',
+        explanation: { source: 'downstream', entries: [{ role: 'assistant', markdown: '下游来源' }] },
+      }),
+    )
+    api.applyDecisionData(detail, decisionData([decisionItem()]), { replace: true })
+    await flush()
+    zone = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+    assert.match(zone, /data-brief-mode="review"/)
+    assert.match(zone, /编排助手最新说明/)
+    assert.match(zone, /已读总结正文/)
+    assert.match(zone, /is-collapsed/)
+    assert.match(zone, /orchestrator-brief-fade/)
+    assert.match(zone, /toggle-orchestrator-brief/)
+    assert.equal(detail.orchestratorBrief.data, loadedData)
+    assert.equal(detail.orchestratorBrief.overflowing, true)
+    assert.equal(instances.length, 1)
+    assert.equal(instances[0]!.target, runtime.document.getElementById('orchestrator-brief-body'))
+  } finally {
+    ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = prevRO
+  }
+
+  {
+    const runtime = appRuntime()
+    const { api } = runtime
+    const card = {
+      ...briefCard,
+      cardId: 'card-done',
+      lane: 'done',
+      archived: true,
+      confirmSummary: '',
+      participants: [{ chatId: 'chat-brief', botName: '编排助手', status: 'done', isDelivered: true }],
+    }
+    setup(runtime, { card, decision: decisionData([], true) })
+    api.renderDetailMain({ preserveScroll: false })
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse(decisionData([], true)),
+      runtime.jsonResponse(
+        briefPayload({ closed: true, latestBurst: [{ role: 'assistant', markdown: '已完成总结', index: 1 }] }),
+      ),
+    )
+    await api.loadDetailData()
+    const header = runtime.document.getElementById('app-header').innerHTML
+    assert.match(header, /data-role="detail-status-chip"/)
+    assert.match(header, /已完成/)
+    api.renderFooter()
+    const footer = runtime.document.getElementById('detail-footer').innerHTML
+    assert.match(footer, /data-role="detail-enter-chat"/)
+    assert.match(footer, /进入原对话 ↗/)
+    assert.doesNotMatch(footer, /data-role="detail-finish"/)
+    assert.match(footer, /data-role="detail-readonly-hint"/)
+    const zone = runtime.document.getElementById('orchestrator-brief-zone').innerHTML
+    assert.match(zone, /data-role="orchestrator-brief-readonly"/)
+    assert.match(zone, /已完成总结/)
+    assert.doesNotMatch(zone, /data-action="toggle-downstream"[^>]*aria-expanded="true"/)
+  }
+
+  {
+    const runtime = appRuntime()
+    const { api } = runtime
+    api.state.snapshot = {
+      cards: [],
+      todos: [
+        {
+          id: 'todo-1',
+          title: '整理验收清单',
+          description: '补充断网重连验收步骤',
+          project: { name: '示例项目' },
+        },
+      ],
+    }
+    api.state.view = 'board'
+    api.state.loading = false
+    api.state.lane = 'unassigned'
+    runtime.history.reset('/mobile/?lane=unassigned')
+    api.showBoard({ updateUrl: true, pushedFrom: null })
+    const entriesBefore = runtime.history.entries.length
+    api.showDetail('todo-1', { push: true })
+    assert.equal(api.state.view, 'board')
+    assert.equal(api.state.openCardId, null)
+    assert.equal(runtime.history.entries.length, entriesBefore)
+    assert.match(runtime.document.getElementById('toast-root').innerHTML, /找不到该任务/)
+    api.renderApp()
+    const boardHtml = runtime.document.getElementById('view-root').innerHTML
+    assert.match(boardHtml, /card--unassigned/)
+    assert.doesNotMatch(boardHtml, /card--clickable/)
+  }
 })

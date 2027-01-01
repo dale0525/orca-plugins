@@ -351,7 +351,7 @@ test('P1-A: the sticky batch bar follows decision forms on any lane (blocked inc
   assert.match(js, /data-action="refresh-decision-item"/, 'batch conflicts expose per-card refresh')
   assert.match(js, /data-action="submit-decision"[\s\S]*?footerState\.disabled/, 'footer is disabled from the pure model only for empty/submitting/disconnected')
   assert.match(js, /footer\.dataset\.signature === signature && footer\.querySelector\('\.decision-submit'\)/)
-  assert.match(js, /if \(isNeedsReviewState\(card, state\.detail && state\.detail\.decision\) \|\| forms\.length > 0\) \{[\s\S]*?decision-submit[\s\S]*?return\n\s*\}\n\s*if \(decisionScroller\) decisionScroller\.classList\.remove\('has-decision'\)\n\s*const chatId =/)
+  assert.match(js, /if \(isNeedsReviewState\(card, state\.detail\) \|\| forms\.length > 0\) \{[\s\S]*?decision-submit[\s\S]*?return\n\s*\}\n\s*if \(decisionScroller\) decisionScroller\.classList\.remove\('has-decision'\)\n\s*const chatId =/)
 })
 
 test('micro-text tokens meet WCAG AA (>=4.5) in both themes and are wired to the flagged 10-12px elements', () => {
@@ -571,16 +571,18 @@ test('v0.14.0 needs-you page renders multi-card cards, header, on-demand source 
   assert.match(css, /#decision-zone\s*\{[\s\S]*?flex-direction:\s*column/)
 })
 
-test('v0.14.0 detail main skips #chat-section only in needs-you state; normal detail/chat path stays intact', () => {
+test('v0.20.0 detail main is two-layer review/summary and never embeds #chat-section', () => {
   const js = read('app.js')
-  assert.match(js, /const needsReview = isNeedsReviewState\(card, state\.detail && state\.detail\.decision\)/)
-  assert.match(js, /const chatSectionHtml = needsReview\s*\n\s*\? ''\s*\n\s*:\s*`<section class="chat-section" id="chat-section">/)
-  assert.match(js, /renderChatSection/)
+  assert.match(js, /const needsReview = isNeedsReviewState\(card, state\.detail\)/)
+  assert.match(js, /id="detail-scroll" data-detail-state="\$\{needsReview \? 'review' : 'summary'\}"/)
+  assert.match(js, /const summaryZoneHtml = `<div id="orchestrator-brief-zone">\$\{orchestratorBriefHtml\(\)\}<\/div>`/)
+  assert.doesNotMatch(js, /id="chat-section"/)
+  assert.match(js, /function renderChatView\(\)/)
   assert.match(js, /function loadChatMessages/)
   assert.match(js, /function sendChatFollowup/)
   assert.match(js, /sessionSwitcherModel/)
   assert.match(js, /class="chat-list"/)
-  assert.match(js, /function showBotChat\(cardId, chatId, botName, botId, \{ push = false, from = null, closed = false \} = \{\}\)/)
+  assert.match(js, /function showBotChat\(cardId, chatId, botName, botId, \{ push = false, from = null, closed = false, pushedFrom = undefined \} = \{\}\)/)
   assert.match(js, /closed: Boolean\(closed\),/)
   assert.match(js, /if \(data && typeof data\.closed === 'boolean'\) chat\.closed = data\.closed/)
   assert.match(js, /function decisionDetailClosed\(detail\)/)
