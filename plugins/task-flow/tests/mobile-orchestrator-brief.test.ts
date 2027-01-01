@@ -33,6 +33,7 @@ function pureApi(): PureApi {
 type Runtime = {
   api: Record<string, any>
   document: { getElementById: (id: string) => any; activeElement: any }
+  documentListeners: Record<string, Array<(event: unknown) => void>>
   windowListeners: Record<string, Array<(event: unknown) => void>>
   fetchHandlers: unknown[]
   fetchCalls: { url: string; method: string; body: any }[]
@@ -42,6 +43,7 @@ type Runtime = {
   elements: Map<string, any>
   makeElement: (id: string, props?: Record<string, unknown>) => any
   makeInput: (id: string, props?: Record<string, unknown>) => any
+  makeTextArea: (id: string, props?: Record<string, unknown>) => any
   location: { search: string; href: string; pathname: string }
   history: {
     state: any
@@ -97,6 +99,7 @@ function appRuntime(): Runtime {
     disabled = false
     selectionStart: number | null = 0
     selectionEnd: number | null = 0
+    selectionSetCalls = 0
     focusCalls = 0
     constructor(id = '') {
       this.id = id
@@ -137,6 +140,7 @@ function appRuntime(): Runtime {
     setSelectionRange(start: number, end: number) {
       this.selectionStart = start
       this.selectionEnd = end
+      this.selectionSetCalls += 1
     }
   }
   class Element extends MockElement {}
@@ -157,6 +161,7 @@ function appRuntime(): Runtime {
   class HTMLFormElement extends HTMLElement {}
   class HTMLImageElement extends HTMLElement {}
   const windowListeners: Record<string, Array<(event: unknown) => void>> = {}
+  const documentListeners: Record<string, Array<(event: unknown) => void>> = {}
   const document: any = {
     hidden: false,
     activeElement: null,
@@ -189,7 +194,10 @@ function appRuntime(): Runtime {
     querySelectorAll() {
       return []
     },
-    addEventListener() {},
+    addEventListener(type: string, handler: (event: unknown) => void) {
+      documentListeners[type] = documentListeners[type] ?? []
+      documentListeners[type]!.push(handler)
+    },
   }
   const location = { search: '', href: 'http://localhost/mobile/', pathname: '/mobile/' }
   const applyUrl = (next: string) => {
@@ -317,8 +325,14 @@ function makeInput(id, props) {
   Object.assign(el, props || {})
   return el
 }
+function makeTextArea(id, props) {
+  const el = new HTMLTextAreaElement()
+  el.id = id
+  Object.assign(el, props || {})
+  return el
+}
 ;return {
-  makeActionEl, makeInput, state, createDetailState, getDecisionSession, applyDecisionData, loadDecision, loadDetailData,
+  makeActionEl, makeInput, makeTextArea, saveChatDraft, state, createDetailState, getDecisionSession, applyDecisionData, loadDecision, loadDetailData,
   loadOrchestratorBrief, loadOrchestratorEarlier, renderDecisionZone, renderDetailMain, renderOrchestratorBrief,
   renderFooter, handleClick, selectOption, viewSourceQuote, clearDecisionTransientLoading,
   decisionFormsModel, decisionDetailClosed, showBoard, renderApp, renderHeader, renderChatView,
@@ -367,6 +381,7 @@ function makeInput(id, props) {
   return {
     api,
     document,
+    documentListeners,
     windowListeners,
     fetchHandlers,
     fetchCalls,
@@ -376,6 +391,7 @@ function makeInput(id, props) {
     elements,
     makeElement,
     makeInput: (id: string, props: Record<string, unknown> = {}) => api.makeInput(id, props),
+    makeTextArea: (id: string, props: Record<string, unknown> = {}) => api.makeTextArea(id, props),
     location,
     history,
     localStorageWrites,
@@ -457,6 +473,18 @@ function clickAction(runtime: Runtime, action: string, dataset: Record<string, s
   const el = runtime.api.makeActionEl({ action, ...dataset })
   runtime.api.handleClick({ target: el })
   return el
+}
+
+function pushFetchRoute(
+  runtime: Runtime,
+  handler: (url: string, init?: unknown) => unknown,
+  count = 24,
+) {
+  for (let i = 0; i < count; i += 1) runtime.fetchHandlers.push(handler)
+}
+
+function triggerDocumentEvent(runtime: Runtime, type: string, event: unknown) {
+  for (const listener of runtime.documentListeners[type] || []) listener(event)
 }
 
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
@@ -1761,4 +1789,582 @@ test('#96 态 B→A 保留已读总结并重新测量溢出；done/closed 只读
     assert.match(boardHtml, /card--unassigned/)
     assert.doesNotMatch(boardHtml, /card--clickable/)
   }
+})
+
+test('#96 heartbeat 签名变化静默刷新 decision：B→A 自动切换，submitting 跳过、waiting 保留草稿与等待锁', async () => {
+  {
+    const runtime = appRuntime()
+    const { api } = runtime
+    const card = { ...briefCard, cardId: 'card-heartbeat-b-to-a', lane: 'needs_confirm' }
+    const detail = setup(runtime, { card, decision: decisionData([]) })
+    api.renderDetailMain({ preserveScroll: false })
+    assert.equal(detail.needsReviewRendered, false)
+    api.state.lastSignature = 'old'
+    pushFetchRoute(runtime, (url) => {
+      if (url === '/api/heartbeat') return runtime.jsonResponse({ ok: true, signature: 'new' })
+      if (url === '/api/snapshot') return runtime.jsonResponse({ cards: [card], todos: [] })
+      if (url.includes('/api/chat/chat-brief/decision')) {
+        return runtime.jsonResponse(decisionData([decisionItem()]))
+      }
+      if (url.includes('/needs-you-context')) return runtime.jsonResponse({ source: 'downstream', entries: [] })
+      throw new Error(`unexpected fetch ${url}`)
+    })
+    await api.heartbeatTick()
+    const decisionCalls = runtime.fetchCalls.filter((call) => call.url.includes('/api/chat/chat-brief/decision'))
+    assert.equal(decisionCalls.length, 1)
+    assert.equal(decisionCalls[0]!.method, 'GET')
+    assert.equal(detail.needsReviewRendered, true)
+    assert.equal(detail.decision.data.items.length, 1)
+    const reviewHtml = runtime.document.getElementById('view-root').innerHTML
+    assert.match(reviewHtml, /data-detail-state="review"/)
+    assert.match(reviewHtml, /data-form-key="item:142"/)
+    assert.match(runtime.document.getElementById('detail-footer').innerHTML, /data-action="submit-decision"/)
+  }
+
+  {
+    const runtime = appRuntime()
+    const { api } = runtime
+    const card = { ...briefCard, cardId: 'card-heartbeat-submitting', lane: 'needs_confirm' }
+    const detail = setup(runtime, { card, decision: decisionData([decisionItem()]) })
+    api.renderDetailMain({ preserveScroll: false })
+    detail.decision.submitting = true
+    detail.decision.selections['item:142:0'] = [1]
+    detail.decision.textByQuestion['item:142:0'] = '提交中的草稿'
+    api.state.lastSignature = 'old'
+    pushFetchRoute(runtime, (url) => {
+      if (url === '/api/heartbeat') return runtime.jsonResponse({ ok: true, signature: 'new' })
+      if (url === '/api/snapshot') return runtime.jsonResponse({ cards: [card], todos: [] })
+      if (url.includes('/api/chat/chat-brief/decision')) {
+        return runtime.jsonResponse(decisionData([decisionItem(142, ['A', 'B', 'C'])]))
+      }
+      throw new Error(`unexpected fetch ${url}`)
+    })
+    await api.heartbeatTick()
+    assert.equal(
+      runtime.fetchCalls.some((call) => call.url.includes('/api/chat/chat-brief/decision')),
+      false,
+    )
+    assert.equal(detail.decision.submitting, true)
+    assert.equal(detail.decision.data.items[0].question.decisions[0].options.length, 2)
+    assert.deepEqual(detail.decision.selections['item:142:0'], [1])
+    assert.equal(detail.decision.textByQuestion['item:142:0'], '提交中的草稿')
+  }
+
+  {
+    const runtime = appRuntime()
+    const { api } = runtime
+    const card = { ...briefCard, cardId: 'card-heartbeat-waiting', lane: 'needs_confirm' }
+    const detail = setup(runtime, { card, decision: decisionData([decisionItem()]) })
+    api.renderDetailMain({ preserveScroll: false })
+    const dec = detail.decision
+    dec.waitingByKey['item:142'] = {
+      key: 'item:142',
+      kind: 'item',
+      itemNumber: 142,
+      itemVersion: 1,
+      decisionId: 'dec-142',
+      decisionIds: ['dec-142'],
+      sentAt: Date.now(),
+      timedOut: false,
+    }
+    dec.textByQuestion['item:142:0'] = '等待中的草稿'
+    dec.draftKeys.add('item:142:0')
+    api.state.lastSignature = 'old'
+    pushFetchRoute(runtime, (url) => {
+      if (url === '/api/heartbeat') return runtime.jsonResponse({ ok: true, signature: 'new' })
+      if (url === '/api/snapshot') return runtime.jsonResponse({ cards: [card], todos: [] })
+      if (url.includes('/api/chat/chat-brief/decision')) {
+        return runtime.jsonResponse(decisionData([decisionItem()]))
+      }
+      if (url.includes('/needs-you-context')) return runtime.jsonResponse({ source: 'downstream', entries: [] })
+      throw new Error(`unexpected fetch ${url}`)
+    })
+    await api.heartbeatTick()
+    assert.equal(
+      runtime.fetchCalls.filter((call) => call.url.includes('/api/chat/chat-brief/decision')).length,
+      1,
+    )
+    assert.ok(dec.waitingByKey['item:142'])
+    assert.equal(dec.waitingByKey['item:142'].timedOut, false)
+    assert.equal(dec.textByQuestion['item:142:0'], '等待中的草稿')
+    assert.ok(dec.draftKeys.has('item:142:0'))
+    assert.equal(dec.data.items[0].version, 1)
+  }
+})
+
+test('#96 详情页下游活跃 Worker 展开/收起保留 #detail-scroll 滚动并跳转 Worker 进展页', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const card = {
+    ...briefCard,
+    cardId: 'card-worker-branch',
+    lane: 'in_progress',
+    title: '下游 Worker 任务',
+    confirmSummary: '',
+    participants: [
+      {
+        chatId: 'chat-worker-branch',
+        botName: '下游 Bot',
+        status: 'working',
+        isDelivered: false,
+        directActiveWorkers: [
+          {
+            dispatchId: 'ctx-worker-branch-1',
+            title: '实现接口分支',
+            state: 'working',
+            elapsedMs: 61000,
+            ownerBotName: '下游 Bot',
+          },
+        ],
+      },
+    ],
+  }
+  setup(runtime, { card, decision: decisionData([]) })
+  api.renderDetailMain({ preserveScroll: false })
+  const oldScroller = runtime.document.getElementById('detail-scroll')
+  oldScroller.scrollTop = 321
+  assert.doesNotMatch(runtime.document.getElementById('view-root').innerHTML, /实现接口分支/)
+
+  clickAction(runtime, 'toggle-workers', {
+    cardId: 'card-worker-branch',
+    chatId: 'chat-worker-branch',
+  })
+  assert.equal(api.state.expandedWorkers.has('card-worker-branch:chat-worker-branch'), true)
+  let html = runtime.document.getElementById('view-root').innerHTML
+  assert.match(html, /实现接口分支/)
+  assert.match(html, /data-action="open-worker"/)
+  assert.match(html, /data-dispatch-id="ctx-worker-branch-1"/)
+  let nextScroller = runtime.document.getElementById('detail-scroll')
+  assert.notEqual(nextScroller, oldScroller)
+  assert.equal(nextScroller.scrollTop, 321)
+
+  clickAction(runtime, 'toggle-workers', {
+    cardId: 'card-worker-branch',
+    chatId: 'chat-worker-branch',
+  })
+  assert.equal(api.state.expandedWorkers.has('card-worker-branch:chat-worker-branch'), false)
+  html = runtime.document.getElementById('view-root').innerHTML
+  assert.doesNotMatch(html, /实现接口分支/)
+  nextScroller = runtime.document.getElementById('detail-scroll')
+  assert.equal(nextScroller.scrollTop, 321)
+
+  clickAction(runtime, 'toggle-workers', {
+    cardId: 'card-worker-branch',
+    chatId: 'chat-worker-branch',
+  })
+  runtime.fetchHandlers.push(
+    runtime.jsonResponse({
+      dispatchId: 'ctx-worker-branch-1',
+      title: '实现接口分支',
+      ownerChatId: 'chat-worker-branch',
+      ownerBotName: '下游 Bot',
+      status: { state: 'working', elapsedMs: 61000 },
+      entries: [{ kind: 'message', role: 'assistant', text: '正在实现接口分支' }],
+      truncated: false,
+    }),
+  )
+  clickAction(runtime, 'open-worker', {
+    dispatchId: 'ctx-worker-branch-1',
+    cardId: 'card-worker-branch',
+    ownerChatId: 'chat-worker-branch',
+    ownerBotName: '下游 Bot',
+    title: '实现接口分支',
+  })
+  await flush()
+  assert.equal(api.state.view, 'worker')
+  assert.equal(api.state.worker.dispatchId, 'ctx-worker-branch-1')
+  assert.equal(runtime.history.state.tfView, 'worker')
+  assert.equal(runtime.history.state.pushedFrom, 'detail')
+  assert.ok(
+    runtime.fetchCalls.some((call) =>
+      call.url.includes('/api/worker/ctx-worker-branch-1/transcript?limit=20'),
+    ),
+  )
+  const workerHtml = runtime.document.getElementById('view-root').innerHTML
+  assert.match(workerHtml, /Worker 实时进展/)
+  assert.match(workerHtml, /正在实现接口分支/)
+})
+
+test('#96 sendChatFollowup 竞态隔离：切到 B 不碰 B 输入与滚动，A 途中新草稿不被旧发送清空', async () => {
+  {
+    const runtime = appRuntime()
+    const { api } = runtime
+    api.state.snapshot = { cards: [briefCard], todos: [] }
+    api.state.view = 'board'
+    runtime.history.reset('/mobile/')
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse({ chatId: 'chat-a', closed: false, entries: [] }),
+    )
+    api.showBotChat('card-brief', 'chat-a', '编排主对话', 'bot-orc', { push: false })
+    await flush()
+    const inputA = runtime.makeInput('followup-input', { value: 'A 发送内容' })
+    runtime.elements.set('followup-input', inputA)
+    api.handleInput({ target: inputA })
+    assert.equal(api.state.chatDrafts.get('chat-a').text, 'A 发送内容')
+
+    const sendDeferred = runtime.deferred()
+    runtime.fetchHandlers.push(() => sendDeferred.promise)
+    const sendPromise = api.sendChatFollowup()
+    assert.equal(api.state.chat.sending, true)
+
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse({ chatId: 'chat-b', closed: false, entries: [] }),
+    )
+    api.showBotChat('card-brief', 'chat-b', '编排主对话', 'bot-orc', { push: false })
+    await flush()
+    assert.equal(api.state.chat.chatId, 'chat-b')
+    const scrollerB = runtime.document.getElementById('chat-scroll')
+    scrollerB.scrollTop = 77
+    const inputB = runtime.makeInput('followup-input', { value: 'B 草稿' })
+    runtime.elements.set('followup-input', inputB)
+    api.handleInput({ target: inputB })
+    assert.equal(api.state.chatDrafts.get('chat-b').text, 'B 草稿')
+    const bMessagesBefore = runtime.fetchCalls.filter((call) =>
+      call.url.includes('/api/chat/chat-b/messages'),
+    ).length
+
+    sendDeferred.resolve(runtime.jsonResponse({ ok: true, requestId: 'req-a', delivery: 'sent' }))
+    await sendPromise
+    await flush()
+
+    assert.equal(api.state.view, 'chat')
+    assert.equal(api.state.chat.chatId, 'chat-b')
+    assert.equal(inputB.value, 'B 草稿')
+    assert.equal(api.state.chat.followupText, 'B 草稿')
+    assert.equal(api.state.chatDrafts.get('chat-b').text, 'B 草稿')
+    assert.equal(api.state.chatDrafts.has('chat-a'), false)
+    assert.equal(runtime.document.getElementById('chat-scroll').scrollTop, 77)
+    assert.equal(
+      runtime.fetchCalls.filter((call) => call.url.includes('/api/chat/chat-b/messages')).length,
+      bMessagesBefore,
+    )
+  }
+
+  {
+    const runtime = appRuntime()
+    const { api } = runtime
+    api.state.snapshot = { cards: [briefCard], todos: [] }
+    api.state.view = 'board'
+    runtime.history.reset('/mobile/')
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse({ chatId: 'chat-a', closed: false, entries: [] }),
+    )
+    api.showBotChat('card-brief', 'chat-a', '编排主对话', 'bot-orc', { push: false })
+    await flush()
+    const inputA = runtime.makeInput('followup-input', { value: 'A 原内容' })
+    runtime.elements.set('followup-input', inputA)
+    api.handleInput({ target: inputA })
+    const scrollerA = runtime.document.getElementById('chat-scroll')
+    scrollerA.scrollTop = 55
+    const sendDeferred = runtime.deferred()
+    runtime.fetchHandlers.push(() => sendDeferred.promise)
+    const sendPromise = api.sendChatFollowup()
+    assert.equal(api.state.chat.sending, true)
+
+    inputA.value = 'A 新草稿'
+    api.handleInput({ target: inputA })
+    assert.equal(api.state.chat.followupText, 'A 新草稿')
+    assert.equal(api.state.chatDrafts.get('chat-a').text, 'A 新草稿')
+    const messagesBefore = runtime.fetchCalls.filter((call) =>
+      call.url.includes('/api/chat/chat-a/messages'),
+    ).length
+
+    sendDeferred.resolve(runtime.jsonResponse({ ok: true, requestId: 'req-a2', delivery: 'sent' }))
+    await sendPromise
+    await flush()
+
+    assert.equal(api.state.chat.sending, false)
+    assert.equal(inputA.value, 'A 新草稿')
+    assert.equal(api.state.chat.followupText, 'A 新草稿')
+    assert.equal(api.state.chatDrafts.get('chat-a').text, 'A 新草稿')
+    assert.equal(runtime.document.getElementById('chat-scroll').scrollTop, 55)
+    assert.equal(
+      runtime.fetchCalls.filter((call) => call.url.includes('/api/chat/chat-a/messages')).length,
+      messagesBefore,
+    )
+  }
+})
+
+test('#96 冷启动/刷新 chat 页保留匹配 history.state.pushedFrom，返回不重复生成总结页', async () => {
+  {
+    const runtime = appRuntime()
+    const { api } = runtime
+    api.state.snapshot = { cards: [briefCard], todos: [] }
+    api.state.lane = 'in_progress'
+    const detailUrl = '/mobile/?card=card-brief&lane=in_progress'
+    const chatUrl = '/mobile/?card=card-brief&chat=chat-brief&lane=in_progress'
+    runtime.history.reset(detailUrl)
+    runtime.history.replaceState(
+      {
+        tfView: 'detail',
+        cardId: 'card-brief',
+        chatId: 'chat-brief',
+        pushedFrom: null,
+        tfRoute: { view: 'detail', cardId: 'card-brief', chatId: 'chat-brief', lane: 'in_progress' },
+      },
+      '',
+      detailUrl,
+    )
+    runtime.history.pushState(
+      {
+        tfView: 'chat',
+        cardId: 'card-brief',
+        chatId: 'chat-brief',
+        pushedFrom: 'detail',
+        tfRoute: { view: 'chat', cardId: 'card-brief', chatId: 'chat-brief', lane: 'in_progress' },
+      },
+      '',
+      chatUrl,
+    )
+    const pushCallsBefore = runtime.history.pushCalls
+    api.state.view = 'board'
+    api.state.openCardId = null
+    api.state.chat = null
+    api.state.detail = null
+
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse({ chatId: 'chat-brief', closed: false, entries: [] }),
+    )
+    api.handleInitialOpen()
+    await flush()
+    assert.equal(api.state.view, 'chat')
+    assert.equal(api.state.chat.chatId, 'chat-brief')
+    assert.equal(runtime.history.entries.length, 2)
+    assert.equal(runtime.history.index, 1)
+    assert.equal(runtime.history.pushCalls, pushCallsBefore)
+    assert.equal(runtime.history.state.tfView, 'chat')
+    assert.equal(runtime.history.state.pushedFrom, 'detail')
+    assert.equal(runtime.history.state.chatId, 'chat-brief')
+
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse(decisionData([])),
+      runtime.jsonResponse(briefPayload()),
+    )
+    api.goBack()
+    await flush()
+    assert.equal(runtime.history.entries.length, 2)
+    assert.equal(runtime.history.index, 0)
+    assert.equal(api.state.view, 'detail')
+    assert.equal(api.state.openCardId, 'card-brief')
+  }
+
+  {
+    const runtime = appRuntime()
+    const { api } = runtime
+    api.state.snapshot = { cards: [briefCard], todos: [] }
+    api.state.lane = 'in_progress'
+    const chatUrl = '/mobile/?card=card-brief&chat=chat-brief&lane=in_progress'
+    runtime.history.reset(chatUrl)
+    runtime.history.replaceState(
+      {
+        tfView: 'chat',
+        cardId: 'card-brief',
+        chatId: 'chat-other',
+        pushedFrom: 'detail',
+        tfRoute: { view: 'chat', cardId: 'card-brief', chatId: 'chat-other', lane: 'in_progress' },
+      },
+      '',
+      chatUrl,
+    )
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse({ chatId: 'chat-brief', closed: false, entries: [] }),
+    )
+    api.handleInitialOpen()
+    await flush()
+    assert.equal(api.state.view, 'chat')
+    assert.equal(runtime.history.state.pushedFrom, null)
+  }
+})
+
+test('#96 态 A 按需拉取审批拒绝区 GET approval 并转义渲染 title/approvalId', async () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  const card = {
+    ...briefCard,
+    cardId: 'card-approval',
+    lane: 'needs_confirm',
+    confirmSummary: '',
+    participants: [
+      {
+        chatId: 'chat-approval',
+        botName: '下游 Bot',
+        status: 'working',
+        isDelivered: false,
+        directActiveWorkers: [
+          {
+            dispatchId: 'ctx-approval-1',
+            title: '<img src=x onerror=alert(1)>',
+            state: 'waiting',
+            ownerBotName: '下游 Bot',
+          },
+          {
+            dispatchId: 'ctx-approval-2',
+            title: '等待权限请求',
+            state: 'blocked',
+            ownerBotName: '下游 Bot',
+          },
+        ],
+      },
+    ],
+  }
+  const detail = setup(runtime, { card, decision: decisionData([]) })
+  api.renderDetailMain({ preserveScroll: false })
+  await flush()
+  assert.equal(
+    runtime.fetchCalls.some((call) => call.url.includes('/api/worker/ctx-approval-1/approval')),
+    false,
+  )
+
+  pushFetchRoute(runtime, (url) => {
+    if (url.includes('/api/worker/ctx-approval-1/approval')) {
+      return runtime.jsonResponse({
+        ok: true,
+        dispatchId: 'ctx-approval-1',
+        approvalId: 'appr" onmouseover="alert(1)',
+      })
+    }
+    if (url.includes('/api/worker/ctx-approval-2/approval')) {
+      return runtime.jsonResponse({ ok: true, dispatchId: 'ctx-approval-2', approvalId: null })
+    }
+    if (url.includes('/needs-you-context')) return runtime.jsonResponse({ source: 'downstream', entries: [] })
+    throw new Error(`unexpected fetch ${url}`)
+  })
+  api.applyDecisionData(detail, decisionData([decisionItem()]), { replace: true })
+  await flush()
+  await flush()
+  const approvalCalls = runtime.fetchCalls.filter((call) => call.url.includes('/approval'))
+  assert.equal(approvalCalls.length, 2)
+  for (const call of approvalCalls) assert.equal(call.method, 'GET')
+  const zone = runtime.document.getElementById('needs-approval-zone').innerHTML
+  assert.match(zone, /data-role="needs-approvals"/)
+  assert.match(zone, /data-action="deny-approval"/)
+  assert.match(zone, /拒绝并说明原因/)
+  assert.match(zone, /权限请求待处理/)
+  assert.match(zone, /前往 Orca 窗口处理/)
+  assert.doesNotMatch(zone, /<img src=x onerror=alert\(1\)>/)
+  assert.match(zone, /&lt;img src=x onerror=alert\(1\)&gt;/)
+  assert.doesNotMatch(zone, /onmouseover="alert/)
+  assert.match(zone, /data-approval-id="appr&quot; onmouseover=&quot;alert\(1\)"/)
+})
+
+test('#96 真实 compositionstart/compositionend 延迟输入重建与选区恢复，结束后补一次渲染', async () => {
+  {
+    const runtime = appRuntime()
+    const { api } = runtime
+    const card = { ...briefCard, cardId: 'card-ime-detail', lane: 'needs_confirm' }
+    const detail = setup(runtime, { card, decision: decisionData([decisionItem()]) })
+    api.renderDetailMain({ preserveScroll: false })
+    const textarea = runtime.makeTextArea('decision-text-142', {
+      value: '组合中的草稿',
+      selectionStart: 3,
+      selectionEnd: 5,
+      dataset: { role: 'decision-text', formKey: 'item:142', q: '0' },
+    })
+    runtime.elements.set('decision-text-142', textarea)
+    runtime.document.activeElement = textarea
+    textarea.focusCalls = 0
+    textarea.selectionSetCalls = 0
+
+    triggerDocumentEvent(runtime, 'compositionstart', { target: textarea })
+    assert.equal(textarea.dataset.composing, '1')
+    detail.downstreamOpen = true
+    const rootHtmlBefore = runtime.document.getElementById('view-root').innerHTML
+    api.renderDetailMain({ preserveScroll: true })
+    assert.equal(runtime.document.getElementById('view-root').innerHTML, rootHtmlBefore)
+    assert.equal(textarea.focusCalls, 0)
+    assert.equal(textarea.selectionSetCalls, 0)
+    assert.equal(textarea.selectionStart, 3)
+    assert.equal(textarea.selectionEnd, 5)
+
+    triggerDocumentEvent(runtime, 'compositionend', { target: textarea })
+    const rootHtmlAfter = runtime.document.getElementById('view-root').innerHTML
+    assert.notEqual(rootHtmlAfter, rootHtmlBefore)
+    assert.match(rootHtmlAfter, /data-action="toggle-downstream" aria-expanded="true"/)
+    assert.equal(textarea.dataset.composing, undefined)
+    assert.ok(textarea.focusCalls >= 1)
+    assert.ok(textarea.selectionSetCalls >= 1)
+    assert.equal(textarea.value, '组合中的草稿')
+    assert.equal(textarea.selectionStart, 3)
+    assert.equal(textarea.selectionEnd, 5)
+  }
+
+  {
+    const runtime = appRuntime()
+    const { api } = runtime
+    api.state.snapshot = { cards: [briefCard], todos: [] }
+    api.state.view = 'board'
+    runtime.history.reset('/mobile/')
+    runtime.fetchHandlers.push(
+      runtime.jsonResponse({ chatId: 'chat-brief', closed: false, entries: [] }),
+    )
+    api.showBotChat('card-brief', 'chat-brief', '编排主对话', 'bot-orc', { push: false })
+    await flush()
+    const input = runtime.makeInput('followup-input', {
+      value: '追问组合中',
+      selectionStart: 2,
+      selectionEnd: 4,
+    })
+    runtime.elements.set('followup-input', input)
+    runtime.document.activeElement = input
+    input.focusCalls = 0
+    input.selectionSetCalls = 0
+    const footer = runtime.document.getElementById('detail-footer')
+    triggerDocumentEvent(runtime, 'compositionstart', { target: input })
+    assert.equal(input.dataset.composing, '1')
+    api.state.chat.botName = '新 Bot'
+    footer.dataset.signature = 'stale'
+    const footerHtmlBefore = footer.innerHTML
+    api.renderFooter()
+    assert.equal(footer.innerHTML, footerHtmlBefore)
+    assert.equal(input.focusCalls, 0)
+    assert.equal(input.selectionSetCalls, 0)
+
+    triggerDocumentEvent(runtime, 'compositionend', { target: input })
+    assert.notEqual(footer.innerHTML, footerHtmlBefore)
+    assert.match(footer.innerHTML, /新 Bot/)
+    assert.equal(input.dataset.composing, undefined)
+    assert.ok(input.focusCalls >= 1)
+    assert.ok(input.selectionSetCalls >= 1)
+    assert.equal(input.value, '追问组合中')
+    assert.equal(input.selectionStart, 2)
+    assert.equal(input.selectionEnd, 4)
+  }
+})
+
+test('#96 chatDrafts 超过上限 24 时优先淘汰空草稿，无空草稿才淘汰最旧', () => {
+  const runtime = appRuntime()
+  const { api } = runtime
+  api.state.chatDrafts = new Map()
+  api.state.chatDraftVersions = new Map()
+  api.state.chatDraftSeq = 0
+  api.state.view = 'chat'
+  api.state.chat = {
+    chatId: 'chat-empty',
+    followupText: '',
+    followupNow: false,
+    messages: { loading: false, loaded: true, error: null, data: null },
+  }
+  const input = runtime.makeInput('followup-input', { value: '   ' })
+  runtime.elements.set('followup-input', input)
+  api.handleInput({ target: input })
+  assert.deepEqual(api.state.chatDrafts.get('chat-empty'), { text: '   ', now: false })
+  for (let i = 1; i <= 24; i += 1) {
+    api.saveChatDraft(`chat-${i}`, { text: `草稿${i}`, now: false })
+  }
+  assert.equal(api.state.chatDrafts.size, 24)
+  assert.equal(api.state.chatDrafts.has('chat-empty'), false)
+  for (let i = 1; i <= 24; i += 1) {
+    assert.equal(api.state.chatDrafts.has(`chat-${i}`), true)
+  }
+
+  api.state.chatDrafts = new Map()
+  api.state.chatDraftVersions = new Map()
+  api.state.chatDraftSeq = 0
+  for (let i = 1; i <= 25; i += 1) {
+    api.saveChatDraft(`chat-${i}`, { text: `草稿${i}`, now: false })
+  }
+  assert.equal(api.state.chatDrafts.size, 24)
+  assert.equal(api.state.chatDrafts.has('chat-1'), false)
+  assert.equal(api.state.chatDrafts.has('chat-2'), true)
+  assert.equal(api.state.chatDrafts.has('chat-25'), true)
 })
