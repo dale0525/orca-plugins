@@ -4966,3 +4966,30 @@ html.dark .wd-entry--info .wd-entry__badge {
   line-height: 15px;
   text-align: center;
 }
+
+/* v0.20.0 state-A approval reject zone */
+.needs-approvals {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  min-width: 0;
+}
+.needs-approval-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 19px;
+  overflow-wrap: anywhere;
+}
+.needs-approval-row > span {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+.needs-approval-row .chat-approval-deny {
+  margin-top: 0;
+}
