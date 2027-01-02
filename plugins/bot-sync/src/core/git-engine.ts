@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path'
 import { sha256Hex, validateSyncConfig } from './identity.ts'
 import { MAX_GITIGNORE_BYTES, readSafeGitignoreFile } from './gitignore.ts'
 import { resolveContainedPath } from './safe-path.ts'
+import { invalidateHashCacheForPrefix } from './filter.ts'
 
 export interface GitCommandResult {
   code: number
@@ -307,6 +308,7 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
   }
 
   const gitDir = join(cacheDir, '.git')
+  let repoConfigured = false
 
   // The persistent route cache is only an object store. Never check out over a crashed
   // client's files, reuse its index, or publish its HEAD. Each attempt owns its staging area.
@@ -336,14 +338,17 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
     }
   }
 
-  const configureRepo = async (): Promise<void> => {
+  const configureRepo = async (): Promise<boolean> => {
+    let ok = true
     for (const [key, value] of [
       ['core.autocrlf', 'false'],
       ['core.quotepath', 'false'],
       ['core.longpaths', 'true'],
     ]) {
-      await exec(['config', key, value], { cwd: cacheDir })
+      const result = await exec(['config', key, value], { cwd: cacheDir })
+      if (result.code !== 0) ok = false
     }
+    return ok
   }
 
   const ensureGitattributes = (): void => {
@@ -384,12 +389,14 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
   const ensureClone = async (onProgress?: GitProgress): Promise<{ head: string | null }> =>
     mutex.run(async () => {
       if (existsSync(gitDir)) {
-        await configureRepo()
+        if (!repoConfigured && (await configureRepo())) repoConfigured = true
         if (!config.routeOnly) { ensureGitattributes(); ensureGitignore() }
         return { head: await headSha() }
       }
+      repoConfigured = false
       mkdirSync(dirname(cacheDir), { recursive: true })
       rmSync(cacheDir, { recursive: true, force: true })
+      invalidateHashCacheForPrefix(cacheDir)
       onProgress?.({ phase: 'cloning', message: `cloning ${config.owner}/${config.repo}`, percent: 0 })
       const clone = await exec(
         ['clone', '--branch', config.branch, '--single-branch', '--progress', '--', remoteUrl, cacheDir],
@@ -398,6 +405,7 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
       if (clone.code !== 0) {
         // An empty repository (or a branch nobody pushed yet) cannot be cloned; start one instead.
         rmSync(cacheDir, { recursive: true, force: true })
+        invalidateHashCacheForPrefix(cacheDir)
         mkdirSync(cacheDir, { recursive: true })
         const init = await exec(['init', '-b', config.branch], { cwd: cacheDir })
         if (init.code !== 0) {
@@ -408,7 +416,7 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
           throw new GitError('cloning', remote.code, redact(remote.stderr.trim() || 'git remote add failed'))
         }
       }
-      await configureRepo()
+      if (await configureRepo()) repoConfigured = true
       if (!config.routeOnly) { ensureGitattributes(); ensureGitignore() }
       onProgress?.({ phase: 'cloning', message: 'clone complete', percent: 100 })
       return { head: await headSha() }
@@ -484,6 +492,7 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
         }
         if (!localSha) {
           await exec(['reset', '--hard', 'FETCH_HEAD'], { cwd: cacheDir })
+          invalidateHashCacheForPrefix(cacheDir)
           onProgress?.({ phase: 'fetching', message: 'checked out remote', percent: 100 })
           return { status: 'fast-forwarded' as const, head: await headSha() }
         }
@@ -495,6 +504,7 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
         const aheadCount = Number(ahead.stdout.trim() || '0')
         if (aheadCount === 0) {
           await exec(['reset', '--hard', 'FETCH_HEAD'], { cwd: cacheDir })
+          invalidateHashCacheForPrefix(cacheDir)
           onProgress?.({ phase: 'fetching', message: 'fast-forwarded', percent: 100 })
           return { status: 'fast-forwarded' as const, head: await headSha() }
         }
@@ -670,6 +680,8 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
             return clean.code === 0
           } catch {
             return false
+          } finally {
+            invalidateHashCacheForPrefix(cacheDir)
           }
         }
         const fail = async (error: unknown): Promise<never> => {
@@ -684,10 +696,14 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
         }
         try {
           onProgress?.({ phase: 'committing', message: '正在清理多余云端副本', percent: 0 })
-          for (const dir of dirs) {
-            const absolute = resolveContainedPath(cacheDir, dir)
-            if (!absolute) throw new GitError('committing', 1, `refusing to remove outside the repository cache: ${dir}`)
-            rmSync(absolute, { recursive: true, force: true })
+          try {
+            for (const dir of dirs) {
+              const absolute = resolveContainedPath(cacheDir, dir)
+              if (!absolute) throw new GitError('committing', 1, `refusing to remove outside the repository cache: ${dir}`)
+              rmSync(absolute, { recursive: true, force: true })
+            }
+          } finally {
+            invalidateHashCacheForPrefix(cacheDir)
           }
           // Pathspec-limited staging: only the requested directories may enter this commit.
           const add = await exec(['add', '-A', '--', ...dirs], { cwd: cacheDir })
@@ -830,6 +846,8 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
             return clean.code === 0
           } catch {
             return false
+          } finally {
+            invalidateHashCacheForPrefix(cacheDir)
           }
         }
         const fail = async (error: unknown): Promise<never> => {
@@ -844,30 +862,34 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
         }
         try {
           onProgress?.({ phase: 'committing', message: '正在清理云端旧副本', percent: 0 })
-          for (const relPath of removePaths) {
-            const absolute = resolveContainedPath(cacheDir, relPath)
-            if (!absolute) throw new GitError('committing', 1, `refusing to remove outside the repository cache: ${relPath}`)
-            let targetStat = null
-            try {
-              targetStat = lstatSync(absolute)
-            } catch (error) {
-              if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-                throw new GitError('committing', 1, `refusing to inspect cleanup target: ${relPath}`)
+          try {
+            for (const relPath of removePaths) {
+              const absolute = resolveContainedPath(cacheDir, relPath)
+              if (!absolute) throw new GitError('committing', 1, `refusing to remove outside the repository cache: ${relPath}`)
+              let targetStat = null
+              try {
+                targetStat = lstatSync(absolute)
+              } catch (error) {
+                if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+                  throw new GitError('committing', 1, `refusing to inspect cleanup target: ${relPath}`)
+                }
               }
+              if (targetStat?.isSymbolicLink()) {
+                throw new GitError('committing', 1, `refusing to remove a symlink: ${relPath}`)
+              }
+              if (targetStat && !targetStat.isFile() && !targetStat.isDirectory()) {
+                throw new GitError('committing', 1, `refusing to remove a special file: ${relPath}`)
+              }
+              if (targetStat) rmSync(absolute, { recursive: true, force: true })
             }
-            if (targetStat?.isSymbolicLink()) {
-              throw new GitError('committing', 1, `refusing to remove a symlink: ${relPath}`)
+            for (const [relPath, content] of Object.entries(writeFiles)) {
+              const absolute = resolveContainedPath(cacheDir, relPath)
+              if (!absolute) throw new GitError('committing', 1, `refusing to write outside the repository cache: ${relPath}`)
+              mkdirSync(dirname(absolute), { recursive: true })
+              writeFileSync(absolute, content)
             }
-            if (targetStat && !targetStat.isFile() && !targetStat.isDirectory()) {
-              throw new GitError('committing', 1, `refusing to remove a special file: ${relPath}`)
-            }
-            if (targetStat) rmSync(absolute, { recursive: true, force: true })
-          }
-          for (const [relPath, content] of Object.entries(writeFiles)) {
-            const absolute = resolveContainedPath(cacheDir, relPath)
-            if (!absolute) throw new GitError('committing', 1, `refusing to write outside the repository cache: ${relPath}`)
-            mkdirSync(dirname(absolute), { recursive: true })
-            writeFileSync(absolute, content)
+          } finally {
+            invalidateHashCacheForPrefix(cacheDir)
           }
           const add = await exec(['add', '-A', '--', botDir], { cwd: cacheDir })
           if (add.code !== 0) throw new GitError('committing', add.code, add.stderr.trim() || 'git add failed')
@@ -928,6 +950,7 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
       return mutex.run(async () => {
         if (strategy === 'abort') {
           await exec(['reset', '--hard', 'HEAD'], { cwd: cacheDir })
+          invalidateHashCacheForPrefix(cacheDir)
           return { head: await headSha() }
         }
         await exec(['fetch', '--progress', 'origin', '--', `refs/heads/${config.branch}`], {
@@ -937,6 +960,7 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
         })
         if (strategy === 'reset-to-remote') {
           await exec(['reset', '--hard', 'FETCH_HEAD'], { cwd: cacheDir })
+          invalidateHashCacheForPrefix(cacheDir)
           return { head: await headSha() }
         }
         // Keep the local cache's content and replay it on top of the remote branch.
@@ -972,6 +996,7 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
       if (!file) throw new Error('refusing to write outside the repository cache')
       mkdirSync(dirname(file), { recursive: true })
       writeFileSync(file, content)
+      invalidateHashCacheForPrefix(file)
     },
 
     copyFileTo(relPath, sourcePath) {
@@ -981,6 +1006,7 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
       const temp = `${file}.bot-sync.tmp`
       copyFileSync(sourcePath, temp)
       renameSync(temp, file)
+      invalidateHashCacheForPrefix(file)
       return true
     },
 
@@ -988,6 +1014,7 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
       const file = resolveContainedPath(cacheDir, relPath)
       if (!file) throw new Error('refusing to remove outside the repository cache')
       rmSync(file, { recursive: true, force: true })
+      invalidateHashCacheForPrefix(file)
     },
 
     async movePath(fromRelPath, toRelPath) {
@@ -1007,9 +1034,15 @@ export function createGitEngine(config: GitEngineConfig): GitEngine {
       mkdirSync(dirname(to), { recursive: true })
       if (existsSync(gitDir)) {
         const moved = await exec(['mv', '--', fromRelPath, toRelPath], { cwd: cacheDir })
-        if (moved.code === 0) return
+        if (moved.code === 0) {
+          invalidateHashCacheForPrefix(from)
+          invalidateHashCacheForPrefix(to)
+          return
+        }
       }
       renameSync(from, to)
+      invalidateHashCacheForPrefix(from)
+      invalidateHashCacheForPrefix(to)
     },
 
     listFiles(relPrefix) {

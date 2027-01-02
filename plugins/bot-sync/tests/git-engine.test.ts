@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { mock, test } from 'node:test'
 import {
   basicAuthToken,
   buildGitEnv,
@@ -15,6 +16,7 @@ import {
   type GitEngine,
 } from '../src/core/git-engine.ts'
 import { resolveContainedPath } from '../src/core/safe-path.ts'
+import { hashFile } from '../src/core/filter.ts'
 
 type ProgressEntry = { phase: string; message: string; percent?: number }
 
@@ -924,6 +926,186 @@ test('applyRemoteCleanupAndPush refuses a symlinked cleanup target and leaves th
     assert.equal(readFileSync(outsideFile, 'utf8'), 'secret\n', 'the symlink target outside the repo is untouched')
     assert.equal(await engine.headSha(), before)
     assert.equal(git(['status', '--porcelain'], engine.cacheDir).trim(), '')
+  } finally {
+    workspace.cleanup()
+  }
+})
+
+test('ensureClone configures an existing clone only once per engine until the cache is rebuilt', async () => {
+  const workspace = makeWorkspace()
+  let configCommands = 0
+  try {
+    const seed = engineFor(workspace, 'cache-seed')
+    await seed.ensureClone()
+    const engine = createGitEngine({
+      owner: 'example',
+      repo: 'bots',
+      branch: 'main',
+      pat: null,
+      cacheRoot: join(workspace.root, 'cache-a'),
+      remoteUrl: workspace.remoteDir,
+      run: async (args, options) => {
+        if (args[0] === 'config') configCommands += 1
+        return defaultGitRunner(args, options)
+      },
+    })
+    await engine.ensureClone()
+    assert.equal(configCommands, 3)
+    await engine.ensureClone()
+    await engine.ensureClone()
+    assert.equal(configCommands, 3, 'repeat ensureClone calls must not re-run git config')
+    rmSync(join(engine.cacheDir, '.git'), { recursive: true, force: true })
+    await engine.ensureClone()
+    assert.equal(configCommands, 6, 'rebuilding a missing .git configures the new repository once')
+  } finally {
+    workspace.cleanup()
+  }
+})
+
+test('syncPull and resolveConflict hard resets invalidate cached file hashes', async () => {
+  const workspace = makeWorkspace()
+  try {
+    const a = engineFor(workspace, 'cache-a')
+    await a.ensureClone()
+    a.writeFile('bots/alpha/files/skills/a.md', 'one\n')
+    await a.commitAndPush('seed')
+    const b = engineFor(workspace, 'cache-b')
+    await b.ensureClone()
+    await b.syncPull()
+
+    const sentinel = join(b.cacheDir, '.git', 'hash-sentinel.txt')
+    writeFileSync(sentinel, 'sentinel\n')
+    await hashFile(sentinel)
+    let opens = 0
+    const original = fs.createReadStream
+    mock.method(fs, 'createReadStream', (...args: Parameters<typeof fs.createReadStream>) => {
+      if (String(args[0]) === sentinel) opens += 1
+      return original(...args)
+    })
+    syncBuiltinESMExports()
+    try {
+      a.writeFile('bots/alpha/files/skills/a.md', 'two\n')
+      await a.commitAndPush('edit')
+      await b.syncPull()
+      await hashFile(sentinel)
+      assert.equal(opens, 1, 'syncPull reset --hard must invalidate cached hashes under cacheDir')
+
+      await b.resolveConflict('abort')
+      await hashFile(sentinel)
+      assert.equal(opens, 2, 'resolveConflict abort reset --hard must invalidate cached hashes')
+
+      a.writeFile('bots/alpha/files/skills/a.md', 'three\n')
+      await a.commitAndPush('edit again')
+      await b.resolveConflict('reset-to-remote')
+      await hashFile(sentinel)
+      assert.equal(opens, 3, 'resolveConflict reset-to-remote must invalidate cached hashes')
+    } finally {
+      mock.restoreAll()
+      syncBuiltinESMExports()
+    }
+  } finally {
+    workspace.cleanup()
+  }
+})
+
+test('failed rollback and successful cleanup pushes invalidate cached file hashes', async () => {
+  const workspace = makeWorkspace()
+  try {
+    const a = engineFor(workspace, 'cache-a')
+    await a.ensureClone()
+    a.writeFile('bots/alpha/files/skills/a.md', 'original skill\n')
+    a.writeFile('bots/alpha/manifest.json', '{"schemaVersion":1}\n')
+    await a.commitAndPush('seed')
+    const b = engineFor(workspace, 'cache-b')
+    await b.ensureClone()
+
+    const hook = join(workspace.remoteDir, 'hooks', 'pre-receive')
+    writeFileSync(hook, '#!/bin/sh\nexit 1\n')
+    chmodSync(hook, 0o755)
+
+    const sentinel = join(b.cacheDir, '.git', 'hash-sentinel.txt')
+    writeFileSync(sentinel, 'sentinel\n')
+    await hashFile(sentinel)
+    let opens = 0
+    const original = fs.createReadStream
+    mock.method(fs, 'createReadStream', (...args: Parameters<typeof fs.createReadStream>) => {
+      if (String(args[0]) === sentinel) opens += 1
+      return original(...args)
+    })
+    syncBuiltinESMExports()
+    try {
+      await assert.rejects(
+        () => b.removePathsAndPush(['bots/alpha'], 'cleanup'),
+        (error: unknown) => (error as GitError).rolledBack === true,
+      )
+      await hashFile(sentinel)
+      assert.equal(opens, 1, 'removePathsAndPush rollback must invalidate cached hashes')
+      assert.equal(b.readFile('bots/alpha/files/skills/a.md'), 'original skill\n')
+
+      await assert.rejects(
+        () => b.applyRemoteCleanupAndPush({
+          botDir: 'bots/alpha',
+          removePaths: ['bots/alpha/files/skills/a.md'],
+          writeFiles: { 'bots/alpha/manifest.json': '{"changed":true}\n' },
+          message: 'cleanup',
+        }),
+        (error: unknown) => (error as GitError).rolledBack === true,
+      )
+      await hashFile(sentinel)
+      assert.equal(opens, 2, 'applyRemoteCleanupAndPush rollback must invalidate cached hashes')
+      assert.equal(b.readFile('bots/alpha/files/skills/a.md'), 'original skill\n')
+      assert.equal(b.readFile('bots/alpha/manifest.json'), '{"schemaVersion":1}\n')
+
+      rmSync(hook, { force: true })
+      await b.applyRemoteCleanupAndPush({
+        botDir: 'bots/alpha',
+        removePaths: ['bots/alpha/files/skills/a.md'],
+        writeFiles: { 'bots/alpha/manifest.json': '{"changed":true}\n' },
+        message: 'cleanup success',
+      })
+      await hashFile(sentinel)
+      assert.equal(opens, 3, 'applyRemoteCleanupAndPush writes must invalidate cached hashes')
+      assert.equal(b.readFile('bots/alpha/manifest.json'), '{"changed":true}\n')
+    } finally {
+      mock.restoreAll()
+      syncBuiltinESMExports()
+    }
+  } finally {
+    workspace.cleanup()
+  }
+})
+
+test('configureRepo retries after a non-zero git config exit', async () => {
+  const workspace = makeWorkspace()
+  try {
+    const seed = engineFor(workspace, 'cache-seed')
+    await seed.ensureClone()
+    let configCommands = 0
+    let failOnce = true
+    const engine = createGitEngine({
+      owner: 'example',
+      repo: 'bots',
+      branch: 'main',
+      pat: null,
+      cacheRoot: join(workspace.root, 'cache-a'),
+      remoteUrl: workspace.remoteDir,
+      run: async (args, options) => {
+        if (args[0] === 'config') {
+          configCommands += 1
+          if (failOnce && args[1] === 'core.autocrlf') {
+            failOnce = false
+            return { code: 1, stdout: '', stderr: 'transient config lock' }
+          }
+        }
+        return defaultGitRunner(args, options)
+      },
+    })
+    await engine.ensureClone()
+    assert.equal(configCommands, 3, 'the failed configure pass still attempted all three keys')
+    await engine.ensureClone()
+    assert.equal(configCommands, 6, 'a non-zero config exit must not mark the repository configured')
+    await engine.ensureClone()
+    assert.equal(configCommands, 6, 'a successful retry is remembered')
   } finally {
     workspace.cleanup()
   }

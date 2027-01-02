@@ -58,6 +58,9 @@ const root = document.getElementById('app')
 let state: PanelState = createInitialState()
 /** `kind` is null for a job resumed from bootstrap: its kind is not part of the envelope. */
 let activeJob: { jobId: string; kind: JobKind | null } | null = null
+let localJobsAwaiting = 0
+let bootstrapInFlight: Promise<void> | null = null
+let bootstrapPending: { initial: boolean } | null = null
 let pollTimer: number | null = null
 let fileSearchTimer: number | null = null
 const finishedJobs = new Set<string>()
@@ -307,7 +310,7 @@ function notice(tone: 'info' | 'success' | 'warning' | 'danger', text: string): 
   }
 }
 
-async function loadBootstrap(initial: boolean): Promise<void> {
+async function runOnceBootstrap(initial: boolean): Promise<void> {
   try {
     const bootstrap = await ask('sync.getBootstrap', undefined)
     dispatch({ type: 'bootstrap/loaded', bootstrap })
@@ -327,6 +330,27 @@ async function loadBootstrap(initial: boolean): Promise<void> {
     if (initial) dispatch({ type: 'bootstrap/failed', message: describeError(error).message })
     else dispatch({ type: 'error', error: { ...describeError(error), retry: 'bootstrap' } })
   }
+}
+
+function loadBootstrap(initial: boolean): Promise<void> {
+  if (bootstrapInFlight) {
+    bootstrapPending = { initial: (bootstrapPending?.initial ?? false) || initial }
+    return bootstrapInFlight
+  }
+  bootstrapInFlight = (async () => {
+    try {
+      await runOnceBootstrap(initial)
+      while (bootstrapPending) {
+        const next = bootstrapPending
+        bootstrapPending = null
+        await runOnceBootstrap(next.initial)
+      }
+    } finally {
+      bootstrapInFlight = null
+      bootstrapPending = null
+    }
+  })()
+  return bootstrapInFlight
 }
 
 function stopPolling(): void {
@@ -413,8 +437,15 @@ async function settleJob(kind: JobKind | null, job: JobLike): Promise<void> {
   }
   if (kind === 'apply') {
     const result = job.result as ApplyResult | undefined
-    dispatch({ type: 'diff/submitting', submitting: false })
-    closeDiff()
+    const appliedIdentityKey = state.diff?.identityKey ?? null
+    try {
+      await loadBootstrap(false)
+    } finally {
+      if (!appliedIdentityKey || state.diff?.identityKey === appliedIdentityKey) {
+        dispatch({ type: 'diff/submitting', submitting: false })
+      }
+    }
+    if (appliedIdentityKey && state.diff?.identityKey === appliedIdentityKey) closeDiff()
     const hot = result?.hotAppliedCount ?? 0
     const pushed = result?.remotePushedSha ? '已推送远端' : '未产生远端提交'
     const cold = result?.queuedColdOpsCount ?? 0
@@ -422,7 +453,6 @@ async function settleJob(kind: JobKind | null, job: JobLike): Promise<void> {
     if (result?.warnings && result.warnings.length > 0) {
       notice('warning', result.warnings.join('；'))
     }
-    await loadBootstrap(false)
     return
   }
   if (kind === 'residue') {
@@ -455,8 +485,15 @@ async function runJob(
   label: string,
 ): Promise<void> {
   dispatch({ type: 'error', error: null })
-  dispatch({ type: 'job/started', job: { jobId: `${kind}-pending`, status: 'running', message: label }, awaiting: true })
+  localJobsAwaiting += 1
+  let released = false
+  const release = (): void => {
+    if (released) return
+    released = true
+    localJobsAwaiting -= 1
+  }
   try {
+    dispatch({ type: 'job/started', job: { jobId: `${kind}-pending`, status: 'running', message: label }, awaiting: true })
     const job = await run()
     dispatch({
       type: 'job/started',
@@ -468,9 +505,16 @@ async function runJob(
         ...(job.message ? { message: job.message } : {}),
       },
     })
-    if (job.status === 'running') startPolling(kind, job.jobId)
-    else await settleJob(kind, job)
+    if (job.status === 'running') {
+      startPolling(kind, job.jobId)
+      release()
+      return
+    }
+    const settled = settleJob(kind, job)
+    release()
+    await settled
   } catch (error) {
+    release()
     stopPolling()
     dispatch({ type: 'job/finished', jobId: `${kind}-pending`, status: 'failed' })
     const described = describeError(error)
@@ -484,6 +528,8 @@ async function runJob(
     }
     dispatch({ type: 'error', error: { ...described, retry: kind === 'refresh' ? 'refresh' : undefined } })
     if (kind === 'apply') dispatch({ type: 'diff/submitting', submitting: false })
+  } finally {
+    release()
   }
 }
 
@@ -1598,7 +1644,9 @@ function wireEvents(): void {
       void settleJob(activeJob.kind, job)
       return
     }
-    if (job.status !== 'running') void loadBootstrap(false)
+    if (job.status !== 'running' && localJobsAwaiting === 0 && !finishedJobs.has(job.jobId)) {
+      void loadBootstrap(false)
+    }
   })
   frame.plugin.on('sync.stateChanged', (payload) => {
     dispatch({ type: 'state/changed', lastSyncAt: payload.lastSyncAt })
