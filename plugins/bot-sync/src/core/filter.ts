@@ -3,7 +3,7 @@
 // home. Everything else is hashed by streaming so a 24 MB corpus file never lands in memory whole.
 import { createHash } from 'node:crypto'
 import { createReadStream, lstatSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 import { validatePortableRelPath } from './identity.ts'
 import {
   isIgnoredPath,
@@ -83,7 +83,33 @@ const BINARY_SNIFF_BYTES = 8 * 1024
 /** Text above this is reported as a large file instead of a line diff. */
 export const LARGE_TEXT_THRESHOLD = 512 * 1024
 /** A 528-file Bot must never open 528 descriptors at once (macOS defaults to 256). */
-const HASH_CONCURRENCY = 8
+export const HASH_CONCURRENCY = 8
+const HASH_CACHE_LIMIT = 8_192
+
+interface CachedFileDigest {
+  dev: number
+  ino: number
+  size: number
+  mtimeMs: number
+  ctimeMs: number
+  digest: FileDigest
+}
+
+/** Process-local digest cache; every hit is still verified by lstat and never follows a symlink. */
+const hashCache = new Map<string, CachedFileDigest>()
+
+function cacheKeyOf(filePath: string): string {
+  const resolved = resolve(filePath)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+export function invalidateHashCacheForPrefix(dirPath: string): void {
+  const root = cacheKeyOf(dirPath)
+  const prefix = root.endsWith(sep) ? root : `${root}${sep}`
+  for (const key of hashCache.keys()) {
+    if (key === root || key.startsWith(prefix)) hashCache.delete(key)
+  }
+}
 
 export function isExcludedPath(relPath: string): boolean {
   if (typeof relPath !== 'string' || relPath.length === 0) return true
@@ -138,6 +164,24 @@ function sniffBinary(head: Buffer): boolean {
 export function hashFile(filePath: string): Promise<FileDigest> {
   return new Promise((resolvePromise, reject) => {
     const stat = lstatSync(filePath)
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new Error(`refusing to hash non-regular file or symbolic link: ${filePath}`)
+    }
+    const key = cacheKeyOf(filePath)
+    const cached = hashCache.get(key)
+    if (
+      cached &&
+      cached.dev === stat.dev &&
+      cached.ino === stat.ino &&
+      cached.size === stat.size &&
+      cached.mtimeMs === stat.mtimeMs &&
+      cached.ctimeMs === stat.ctimeMs
+    ) {
+      hashCache.delete(key)
+      hashCache.set(key, cached)
+      resolvePromise(cached.digest)
+      return
+    }
     const hash = createHash('sha256')
     // Line endings are a property of the editing machine, not of the text: the same document saved
     // with CRLF, or with one more trailing newline, reads identically and must not count as a change.
@@ -197,12 +241,45 @@ export function hashFile(filePath: string): Promise<FileDigest> {
       if (textHash && carry.length > 0 && carry[0] !== 0x0a) textHash.update(carry)
       const isBinary = sniffBinary(head)
       const normalizedTextSha256 = textHash && !isBinary ? textHash.digest('hex') : undefined
-      resolvePromise({
+      const digest: FileDigest = {
         size: size || stat.size,
         sha256: hash.digest('hex'),
         isBinary,
         ...(normalizedTextSha256 ? { normalizedTextSha256 } : {}),
-      })
+      }
+      let cacheable = size === stat.size
+      if (cacheable) {
+        try {
+          const current = lstatSync(filePath)
+          cacheable =
+            !current.isSymbolicLink() &&
+            current.isFile() &&
+            current.dev === stat.dev &&
+            current.ino === stat.ino &&
+            current.size === stat.size &&
+            current.mtimeMs === stat.mtimeMs &&
+            current.ctimeMs === stat.ctimeMs
+        } catch {
+          cacheable = false
+        }
+      }
+      if (cacheable) {
+        hashCache.delete(key)
+        hashCache.set(key, {
+          dev: stat.dev,
+          ino: stat.ino,
+          size: stat.size,
+          mtimeMs: stat.mtimeMs,
+          ctimeMs: stat.ctimeMs,
+          digest,
+        })
+        while (hashCache.size > HASH_CACHE_LIMIT) {
+          const oldest = hashCache.keys().next().value
+          if (oldest === undefined) break
+          hashCache.delete(oldest)
+        }
+      }
+      resolvePromise(digest)
     })
   })
 }

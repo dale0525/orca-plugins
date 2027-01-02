@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import fs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import { PassThrough } from 'node:stream'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { test } from 'node:test'
+import { mock, test } from 'node:test'
 import { createGitEngine, type GitEngine } from '../src/core/git-engine.ts'
 import { computeBotIdentity, deriveRemoteSlug } from '../src/core/identity.ts'
-import { LARGE_TEXT_THRESHOLD } from '../src/core/filter.ts'
+import { LARGE_TEXT_THRESHOLD, hashFile } from '../src/core/filter.ts'
 import { computeContentHash } from '../src/core/local-store.ts'
 import { readScopeEntry } from '../src/core/scope-store.ts'
 import { parseCleanupLog, readCleanupAck } from '../src/core/cleanup-store.ts'
@@ -4482,6 +4484,418 @@ test('cleanup.cleanLocal refuses a parent folder that still contains an included
     assert.equal(cleaned.ok, true)
     assert.equal(cleaned.removed, true)
     assert.equal(existsSync(join(fixture.botsRoot, 'scoped', 'reports')), false)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('concurrent getState calls share one in-flight load', async () => {
+  const fixture = makeFixture([
+    {
+      id: 'bot-singleflight',
+      name: 'Singleflight',
+      folder: 'singleflight',
+      agent: 'pi',
+      soul: '# Singleflight\n',
+      avatar: null,
+      files: { 'skills/a/SKILL.md': 'single flight body\n' },
+    },
+  ])
+  try {
+    const planner = makePlanner(fixture)
+    const localFile = join(fixture.botsRoot, 'singleflight', 'skills', 'a', 'SKILL.md')
+    let opens = 0
+    const original = fs.createReadStream
+    mock.method(fs, 'createReadStream', (...args: Parameters<typeof fs.createReadStream>) => {
+      if (String(args[0]) === localFile) opens += 1
+      return original(...args)
+    })
+    syncBuiltinESMExports()
+    try {
+      const [a, b, c] = await Promise.all([
+        planner.getState(),
+        planner.getState(),
+        planner.getState(),
+      ])
+      assert.equal(a, b)
+      assert.equal(b, c)
+      assert.equal(opens, 1, 'the local skill must be streamed once across three concurrent callers')
+    } finally {
+      mock.restoreAll()
+      syncBuiltinESMExports()
+    }
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('an older loadState finishing after invalidate never overwrites the newer cachedState', async () => {
+  const fixture = makeFixture([
+    {
+      id: 'bot-epoch',
+      name: 'Epoch',
+      folder: 'epoch',
+      agent: 'pi',
+      soul: '# Epoch\n',
+      avatar: null,
+      files: { 'skills/a/SKILL.md': 'version one\n' },
+    },
+  ])
+  let held: PassThrough | null = null
+  let blockNext = true
+  try {
+    const seed = seedEngine(fixture)
+    await seed.ensureClone()
+    seed.writeFile('seed.txt', 'seed\n')
+    await seed.commitAndPush('seed')
+    const planner = makePlanner(fixture)
+    const localFile = join(fixture.botsRoot, 'epoch', 'skills', 'a', 'SKILL.md')
+    let signalStarted!: () => void
+    const started = new Promise<void>((resolve) => { signalStarted = resolve })
+    const original = fs.createReadStream
+    mock.method(fs, 'createReadStream', (...args: Parameters<typeof fs.createReadStream>) => {
+      if (blockNext && String(args[0]) === localFile) {
+        blockNext = false
+        const stream = new PassThrough()
+        held = stream
+        signalStarted()
+        return stream as unknown as ReturnType<typeof fs.createReadStream>
+      }
+      return original(...args)
+    })
+    syncBuiltinESMExports()
+    try {
+      const internal = planner as unknown as {
+        getState(clone?: boolean): Promise<Awaited<ReturnType<SyncPlanner['getState']>>>
+      }
+      const oldLoad = internal.getState(false)
+      await started
+      writeFileSync(localFile, 'version two\n')
+      const refreshed = await planner.refresh(false)
+      assert.equal(refreshed.status, 'done', JSON.stringify(refreshed.error))
+      held?.end(Buffer.from('version one\n'))
+      await oldLoad
+
+      const expectedSha = createHash('sha256').update('version two\n').digest('hex')
+      const after = await internal.getState(false)
+      const skill = after.pairs
+        .flatMap((pair) => pair.local?.files ?? [])
+        .find((file) => file.relPath === 'skills/a/SKILL.md')
+      assert.equal(skill?.sha256, expectedSha, 'stale in-flight state must not repopulate cachedState')
+    } finally {
+      held?.destroy()
+      mock.restoreAll()
+      syncBuiltinESMExports()
+    }
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('read-only diff queries still clone on first open when no repo cache exists', async () => {
+  const fixture = makeFixture(baseLocalBots())
+  try {
+    await seedRemote(fixture)
+    const planner = makePlanner(fixture, 'http://127.0.0.1:5555')
+    const writerKey = computeBotIdentity('Writer', baseLocalBots()[1].soul).identityKey
+    const overview = await planner.getDiffOverview({ identityKey: writerKey })
+    assert.equal(overview.name, 'Writer')
+    assert.ok(overview.soul.totalHunks > 0, 'an uncloned read-only diff must clone before scanning remote state')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('readRemoteBots rejects symlinked Bot directories as well as symlinked files', async () => {
+  const fixture = makeFixture([
+    {
+      id: 'bot-symlink',
+      name: 'Solo',
+      folder: 'solo',
+      agent: 'pi',
+      soul: '# Solo\n',
+      avatar: null,
+      files: { 'skills/solo/SKILL.md': 'local skill\n' },
+    },
+  ])
+  try {
+    const engine = seedEngine(fixture)
+    await engine.ensureClone()
+    const slug = await seedRemoteBot(engine, {
+      name: 'Solo',
+      soul: '# Solo\n',
+      files: { 'skills/solo/SKILL.md': 'remote skill\n' },
+    })
+    await engine.commitAndPush('seed solo')
+    symlinkSync(slug, join(engine.cacheDir, 'bots', 'linked-solo'))
+    await engine.commitAndPush('add symlinked bot dir')
+
+    const planner = makePlanner(fixture)
+    const refreshed = await planner.refresh(false)
+    assert.equal(refreshed.status, 'done')
+    assert.equal(refreshed.result?.bots.length, 1, 'a symlinked remote Bot directory must not be listed')
+    assert.notEqual(refreshed.result?.bots[0]?.status, 'duplicate')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('uncloned getState(false) in flight does not let getState(true) skip ensureClone', async () => {
+  const fixture = makeFixture(baseLocalBots())
+  let held: PassThrough | null = null
+  try {
+    await seedRemote(fixture)
+    const planner = makePlanner(fixture)
+    const localFile = join(fixture.botsRoot, 'writer', 'skills', 'writing', 'SKILL.md')
+    let signalStarted!: () => void
+    const started = new Promise<void>((resolve) => { signalStarted = resolve })
+    let blockNext = true
+    const original = fs.createReadStream
+    mock.method(fs, 'createReadStream', (...args: Parameters<typeof fs.createReadStream>) => {
+      if (blockNext && String(args[0]) === localFile) {
+        blockNext = false
+        const stream = new PassThrough()
+        held = stream
+        signalStarted()
+        return stream as unknown as ReturnType<typeof fs.createReadStream>
+      }
+      return original(...args)
+    })
+    syncBuiltinESMExports()
+    try {
+      const internal = planner as unknown as {
+        getState(clone?: boolean): Promise<Awaited<ReturnType<SyncPlanner['getState']>>>
+      }
+      const oldLoad = internal.getState(false)
+      await started
+      const cloned = await planner.getState()
+      const writerKey = computeBotIdentity('Writer', WRITER_LOCAL_SOUL).identityKey
+      assert.ok(
+        cloned.pairs.find((pair) => pair.identityKey === writerKey)?.remote,
+        'the concurrent clone-required caller must rebuild with remote state',
+      )
+      const probe = createGitEngine({
+        owner: 'example',
+        repo: 'bots',
+        branch: 'main',
+        pat: null,
+        cacheRoot: join(fixture.root, 'planner-cache'),
+        remoteUrl: fixture.remoteDir,
+      })
+      assert.equal(existsSync(join(probe.cacheDir, '.git')), true)
+
+      held?.end(Buffer.from('# writing\n\nLocal skill text.\n'))
+      await oldLoad
+      const after = await internal.getState(false)
+      assert.ok(
+        after.pairs.find((pair) => pair.identityKey === writerKey)?.remote,
+        'the stale non-clone load must not overwrite the cloned cache',
+      )
+    } finally {
+      held?.destroy()
+      mock.restoreAll()
+      syncBuiltinESMExports()
+    }
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('uncloned getState(false) in flight does not let getDiffOverview skip ensureClone', async () => {
+  const fixture = makeFixture(baseLocalBots())
+  let held: PassThrough | null = null
+  try {
+    await seedRemote(fixture)
+    const planner = makePlanner(fixture, 'http://127.0.0.1:5555')
+    const localFile = join(fixture.botsRoot, 'writer', 'skills', 'writing', 'SKILL.md')
+    let signalStarted!: () => void
+    const started = new Promise<void>((resolve) => { signalStarted = resolve })
+    let blockNext = true
+    const original = fs.createReadStream
+    mock.method(fs, 'createReadStream', (...args: Parameters<typeof fs.createReadStream>) => {
+      if (blockNext && String(args[0]) === localFile) {
+        blockNext = false
+        const stream = new PassThrough()
+        held = stream
+        signalStarted()
+        return stream as unknown as ReturnType<typeof fs.createReadStream>
+      }
+      return original(...args)
+    })
+    syncBuiltinESMExports()
+    try {
+      const internal = planner as unknown as {
+        getState(clone?: boolean): Promise<Awaited<ReturnType<SyncPlanner['getState']>>>
+      }
+      const oldLoad = internal.getState(false)
+      await started
+      const writerKey = computeBotIdentity('Writer', WRITER_LOCAL_SOUL).identityKey
+      const overview = await planner.getDiffOverview({ identityKey: writerKey })
+      assert.ok(overview.soul.totalHunks > 0, 'getDiffOverview must clone rather than reuse an uncloned in-flight load')
+      const probe = createGitEngine({
+        owner: 'example',
+        repo: 'bots',
+        branch: 'main',
+        pat: null,
+        cacheRoot: join(fixture.root, 'planner-cache'),
+        remoteUrl: fixture.remoteDir,
+      })
+      assert.equal(existsSync(join(probe.cacheDir, '.git')), true)
+      held?.end(Buffer.from('# writing\n\nLocal skill text.\n'))
+      await oldLoad
+    } finally {
+      held?.destroy()
+      mock.restoreAll()
+      syncBuiltinESMExports()
+    }
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a rejected getState load clears inFlightLoad so the next call retries', async () => {
+  const fixture = makeFixture([
+    {
+      id: 'bot-retry',
+      name: 'Retry',
+      folder: 'retry',
+      agent: 'pi',
+      soul: '# Retry\n',
+      avatar: null,
+    },
+  ])
+  try {
+    let failPat = true
+    const planner = createSyncPlanner({
+      botsRoot: fixture.botsRoot,
+      dbPath: fixture.dbPath,
+      profileDir: fixture.profileDir,
+      pluginDataDir: fixture.pluginDataDir,
+      cacheRoot: join(fixture.root, 'planner-cache'),
+      readConfig: () => CONFIG,
+      getPat: async () => {
+        if (failPat) {
+          failPat = false
+          throw new Error('pat store unavailable')
+        }
+        return null
+      },
+      remoteUrl: fixture.remoteDir,
+      magpie: async () => ({ found: false, baseUrl: null, source: 'none' as const }),
+      platform: 'linux',
+      skipRelaunch: true,
+    })
+    await assert.rejects(() => planner.getState(), /pat store unavailable/)
+    const state = await planner.getState()
+    assert.equal(state.pairs.length, 1)
+    assert.equal(state.pairs[0]?.local?.name, 'Retry')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('read-only getDiffOverview with an existing .git never re-runs ensureClone', async () => {
+  const fixture = makeFixture(baseLocalBots())
+  try {
+    await seedRemote(fixture)
+    const plannerCacheRoot = join(fixture.root, 'planner-cache')
+    const seed = createGitEngine({
+      owner: 'example',
+      repo: 'bots',
+      branch: 'main',
+      pat: null,
+      cacheRoot: plannerCacheRoot,
+      remoteUrl: fixture.remoteDir,
+    })
+    await seed.ensureClone()
+    await seedRemoteBot(seed, {
+      name: 'Writer',
+      soul: WRITER_REMOTE_SOUL,
+      avatar: { kind: 'mascot', value: 'mascot:A1', color: null, outfit: null, revision: 1 },
+    })
+    await seed.commitAndPush('seed writer')
+    rmSync(join(seed.cacheDir, '.gitignore'), { force: true })
+    rmSync(join(seed.cacheDir, '.gitattributes'), { force: true })
+
+    const planner = makePlanner(fixture, 'http://127.0.0.1:5555')
+    const writerKey = computeBotIdentity('Writer', WRITER_LOCAL_SOUL).identityKey
+    const overview = await planner.getDiffOverview({ identityKey: writerKey })
+    assert.ok(overview.soul.totalHunks > 0)
+    assert.equal(existsSync(join(seed.cacheDir, '.gitignore')), false, 'read-only overview must not call ensureClone')
+    assert.equal(existsSync(join(seed.cacheDir, '.gitattributes')), false, 'read-only overview must not call ensureClone')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('single-file remote-to-local pull keeps untouched local hash cache entries and refreshes the changed one', async () => {
+  const fixture = makeFixture([
+    {
+      id: 'bot-cache-pull',
+      name: 'CachePull',
+      folder: 'cachepull',
+      agent: 'pi',
+      soul: '# CachePull\n',
+      avatar: null,
+      files: {
+        'skills/changed/SKILL.md': 'local skill v1\n',
+        'skills/stable/SKILL.md': 'stable skill body\n',
+      },
+    },
+  ])
+  try {
+    const seed = seedEngine(fixture)
+    await seed.ensureClone()
+    await seedRemoteBot(seed, {
+      name: 'CachePull',
+      soul: '# CachePull\n',
+      files: {
+        'skills/changed/SKILL.md': 'remote skill v2\n',
+        'skills/stable/SKILL.md': 'stable skill body\n',
+      },
+    })
+    await seed.commitAndPush('seed cache pull')
+
+    const changedLocal = join(fixture.botsRoot, 'cachepull', 'skills', 'changed', 'SKILL.md')
+    const stableLocal = join(fixture.botsRoot, 'cachepull', 'skills', 'stable', 'SKILL.md')
+    await hashFile(changedLocal)
+    await hashFile(stableLocal)
+
+    let stableStreams = 0
+    let changedStreams = 0
+    const original = fs.createReadStream
+    mock.method(fs, 'createReadStream', (...args: Parameters<typeof fs.createReadStream>) => {
+      const target = String(args[0])
+      if (target === stableLocal) stableStreams += 1
+      if (target === changedLocal) changedStreams += 1
+      return original(...args)
+    })
+    syncBuiltinESMExports()
+    try {
+      const planner = makePlanner(fixture)
+      const bot = { identityKey: computeBotIdentity('CachePull', '# CachePull\n').identityKey }
+      const pulled = await planner.applySelection({
+        identityKey: bot.identityKey,
+        soulChoices: {},
+        fileChoices: { 'skills/changed/SKILL.md': 'remote-to-local' },
+        metaChoices: SKIP_META,
+        avatarChoice: 'skip',
+        mcpChoices: {},
+      })
+      assert.equal(pulled.status, 'done', JSON.stringify(pulled.error))
+      assert.equal(readFileSync(changedLocal, 'utf8'), 'remote skill v2\n')
+      await hashFile(stableLocal)
+      assert.equal(stableStreams, 0, 'an untouched local file must keep its cached digest')
+
+      const changedDigest = await hashFile(changedLocal)
+      assert.equal(changedDigest.sha256, createHash('sha256').update('remote skill v2\n').digest('hex'))
+      const changedAfterRefresh = changedStreams
+      await hashFile(changedLocal)
+      assert.equal(changedStreams, changedAfterRefresh, 'the refreshed digest for the changed file is cached')
+    } finally {
+      mock.restoreAll()
+      syncBuiltinESMExports()
+    }
   } finally {
     fixture.cleanup()
   }

@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import fs, { mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { PassThrough } from 'node:stream'
+import { mock, test } from 'node:test'
 import {
   DEDICATED_CHANNEL_PATHS,
   LARGE_TEXT_THRESHOLD,
   categoryOf,
   hashFile,
+  invalidateHashCacheForPrefix,
   isExcludedPath,
   listUnsyncedFiles,
   scanSyncableFiles,
@@ -473,5 +476,133 @@ test('a root .gitignore keeps filtering inside included folders and symlinks are
     assert.equal(unsynced.groups[0].totalBytes, Buffer.byteLength('real\n'))
   } finally {
     rmSync(botDir, { recursive: true, force: true })
+  }
+})
+
+test('hashFile reuses the stat-verified digest cache without reopening file content', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bot-sync-hash-cache-'))
+  const file = join(dir, 'cached.md')
+  writeFileSync(file, 'cached body\n')
+  let streams = 0
+  const original = fs.createReadStream
+  mock.method(fs, 'createReadStream', (...args: Parameters<typeof fs.createReadStream>) => {
+    streams += 1
+    return original(...args)
+  })
+  syncBuiltinESMExports()
+  try {
+    const first = await hashFile(file)
+    const second = await hashFile(file)
+    assert.equal(streams, 1, 'the second hash must come from the stat cache')
+    assert.equal(second.sha256, first.sha256)
+  } finally {
+    mock.restoreAll()
+    syncBuiltinESMExports()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('hashFile invalidates cached digests when content or mtime changes and rejects symlinks', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bot-sync-hash-cache-invalidate-'))
+  const file = join(dir, 'skills', 'review', 'SKILL.md')
+  const outside = join(dir, 'outside.md')
+  mkdirSync(join(dir, 'skills', 'review'), { recursive: true })
+  writeFileSync(file, 'alpha\n')
+  writeFileSync(outside, 'outside\n')
+  try {
+    const first = await hashFile(file)
+    writeFileSync(file, 'bravo\n')
+    const later = new Date(Date.now() + 10_000)
+    utimesSync(file, later, later)
+    const second = await hashFile(file)
+    assert.notEqual(second.sha256, first.sha256)
+    assert.equal(second.sha256, createHash('sha256').update('bravo\n').digest('hex'))
+
+    unlinkSync(file)
+    symlinkSync(outside, file)
+    await assert.rejects(() => hashFile(file), /symbolic link|non-regular file/i)
+    const scanned = await scanSyncableFiles(dir)
+    assert.equal(scanned.some((entry) => entry.relPath === 'skills/review/SKILL.md'), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('invalidateHashCacheForPrefix clears exact path boundaries without evicting sibling prefixes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bot-sync-hash-prefix-'))
+  const fooDir = join(dir, 'foo')
+  const siblingDir = join(dir, 'foobar')
+  mkdirSync(fooDir)
+  mkdirSync(siblingDir)
+  const inside = join(fooDir, 'a.md')
+  const sibling = join(siblingDir, 'b.md')
+  writeFileSync(inside, 'inside\n')
+  writeFileSync(sibling, 'sibling\n')
+  let streams = 0
+  const original = fs.createReadStream
+  try {
+    await hashFile(inside)
+    await hashFile(sibling)
+    mock.method(fs, 'createReadStream', (...args: Parameters<typeof fs.createReadStream>) => {
+      streams += 1
+      return original(...args)
+    })
+    syncBuiltinESMExports()
+    invalidateHashCacheForPrefix(fooDir)
+    await hashFile(sibling)
+    assert.equal(streams, 0, 'foobar must not be evicted by invalidating foo')
+    await hashFile(inside)
+    assert.equal(streams, 1, 'foo itself must be evicted')
+  } finally {
+    mock.restoreAll()
+    syncBuiltinESMExports()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('hashFile skips writing back a digest when the file changes while streaming', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bot-sync-hash-stream-race-'))
+  const file = join(dir, 'race.md')
+  writeFileSync(file, 'version one\n')
+  let held: PassThrough | null = null
+  let blockNext = true
+  let signalStarted!: () => void
+  const started = new Promise<void>((resolve) => { signalStarted = resolve })
+  const original = fs.createReadStream
+  mock.method(fs, 'createReadStream', (...args: Parameters<typeof fs.createReadStream>) => {
+    if (blockNext && String(args[0]) === file) {
+      blockNext = false
+      const stream = new PassThrough()
+      held = stream
+      signalStarted()
+      return stream as unknown as ReturnType<typeof fs.createReadStream>
+    }
+    return original(...args)
+  })
+  syncBuiltinESMExports()
+  try {
+    const staleRead = hashFile(file)
+    await started
+    writeFileSync(file, 'version two\n')
+    const fresh = await hashFile(file)
+    held?.end(Buffer.from('version one\n'))
+    const stale = await staleRead
+    assert.equal(stale.sha256, createHash('sha256').update('version one\n').digest('hex'))
+    assert.equal(fresh.sha256, createHash('sha256').update('version two\n').digest('hex'))
+
+    let extraStreams = 0
+    mock.method(fs, 'createReadStream', (...args: Parameters<typeof fs.createReadStream>) => {
+      extraStreams += 1
+      return original(...args)
+    })
+    syncBuiltinESMExports()
+    const cached = await hashFile(file)
+    assert.equal(cached.sha256, fresh.sha256)
+    assert.equal(extraStreams, 0, 'the late stale stream must not evict the fresh cache entry')
+  } finally {
+    held?.destroy()
+    mock.restoreAll()
+    syncBuiltinESMExports()
+    rmSync(dir, { recursive: true, force: true })
   }
 })

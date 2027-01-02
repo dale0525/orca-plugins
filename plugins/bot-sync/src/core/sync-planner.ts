@@ -48,9 +48,11 @@ import {
   validateSyncConfig,
 } from './identity.ts'
 import {
+  HASH_CONCURRENCY,
   LARGE_TEXT_THRESHOLD,
   categoryOf,
   hashFile,
+  invalidateHashCacheForPrefix,
   isExcludedPath,
   listUnsyncedFiles,
   scanSyncableFiles,
@@ -670,6 +672,7 @@ export interface SyncPlanner {
   probeMagpie(): Promise<MagpieProbeResult>
   getState(): Promise<PlannerState>
   getBootstrapExtras(): Promise<{
+    magpie: MagpieProbeResult
     bots: BotListItem[]
     repoHeadSha: string | null
     pendingOps: PendingOp[]
@@ -855,7 +858,9 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
   const cleanupAckFile = join(options.pluginDataDir, 'cleanup-acks.json')
   const jobs = new Map<string, SyncJobEnvelope>()
   let activeJob: SyncJobEnvelope | null = null
-  let cachedState: PlannerState | null = null
+  let cachedState: { state: PlannerState; hasClone: boolean } | null = null
+  let stateEpoch = 0
+  let inFlightLoad: { epoch: number; promise: Promise<PlannerState>; hasClone: boolean } | null = null
   let lastSyncAt: number | null = null
   let engine: GitEngine | null = null
   let engineKey = ''
@@ -897,7 +902,9 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
   }
 
   const invalidate = (): void => {
+    stateEpoch += 1
     cachedState = null
+    inFlightLoad = null
   }
 
   /**
@@ -1260,12 +1267,32 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
     const root = syncRootOf(value)
     const botsPrefix = root ? `${root}/bots` : 'bots'
     const views: RemoteBotView[] = []
-    for (const file of git.listFiles(botsPrefix)) {
-      if (!file.endsWith('/manifest.json')) continue
-      if (!validatePortableRelPath(file).ok) continue
-      const dir = file.slice(0, file.length - '/manifest.json'.length)
-      const slug = dir.split('/').pop() ?? ''
-      const manifestFile = resolveContainedPath(git.cacheDir, file)
+    const botsDir = resolveContainedPath(git.cacheDir, botsPrefix)
+    if (!botsDir) return views
+    let botEntries
+    try {
+      botEntries = readdirSync(botsDir, { withFileTypes: true })
+    } catch {
+      return views
+    }
+    botEntries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+
+    // The repository's own `.gitignore` is the one both machines share, so it also governs the
+    // remote scan; each Bot's `.gitignore` files stack on top in the same order as before.
+    const baseLayers: GitignoreLayer[] = []
+    const rootGitignore = git.readGitignore()
+    if (rootGitignore) {
+      const parsedRoot = parseGitignore(rootGitignore, '')
+      if (parsedRoot.rules.length > 0) baseLayers.push(parsedRoot)
+    }
+
+    for (const entry of botEntries) {
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue
+      const slug = entry.name
+      const dir = `${botsPrefix}/${slug}`
+      const manifestRel = `${dir}/manifest.json`
+      if (!validatePortableRelPath(manifestRel).ok) continue
+      const manifestFile = resolveContainedPath(git.cacheDir, manifestRel)
       if (!manifestFile) continue
       const manifest = readJsonFile(manifestFile)
       if (!isObject(manifest)) continue
@@ -1280,7 +1307,6 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
       const mcp: SyncMcpConfig = mcpRaw
         ? normalizeSyncMcpConfig(parseJsonText(mcpRaw))
         : { schemaVersion: 1, servers: [] }
-      const files: RemoteFileMeta[] = []
       // The manifest keeps the remote's own rule set (so `scopeDiffOf` can see a two-sided change),
       // but classification uses the reconciled local-effective scope: a local exclude not yet pushed
       // must surface remote files as residue, and a local include not yet pushed must surface them as
@@ -1290,40 +1316,59 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
       const residueGroups = new Map<string, ResidueGroup>()
       let residueTotal = 0
       const filesDir = `${dir}/files`
-      const listed = git.listFiles(filesDir)
-      // A history that once committed `__pycache__/*.pyc` must stop polluting the diff. The very same
-      // rule stack the local scan uses is applied here, and both sides are evaluated in the same
-      // frame — a path relative to the Bot's file root — so `/draft.txt` or `corpus/tmp/` in the
-      // repository `.gitignore` means the same thing on the two machines.
-      const layers: GitignoreLayer[] = []
-      const rootGitignore = git.readGitignore()
-      if (rootGitignore) {
-        const root = parseGitignore(rootGitignore, '')
-        if (root.rules.length > 0) layers.push(root)
+      const filesRootAbs = resolveContainedPath(git.cacheDir, filesDir)
+
+      // Walk with one lstat per entry and never cross a symlink, avoiding per-file ancestor realpath.
+      const walked: { relative: string; absolute: string; size: number }[] = []
+      const gitignoreFiles: { relative: string; absolute: string }[] = []
+      const walkFiles = (currentDir: string, prefix: string): void => {
+        let children
+        try {
+          children = readdirSync(currentDir, { withFileTypes: true })
+        } catch {
+          return
+        }
+        for (const child of children) {
+          if (child.name === '.git') continue
+          const relative = prefix ? `${prefix}/${child.name}` : child.name
+          const absolute = join(currentDir, child.name)
+          let stat
+          try {
+            stat = lstatSync(absolute)
+          } catch {
+            continue
+          }
+          if (stat.isSymbolicLink()) continue
+          if (stat.isDirectory()) {
+            walkFiles(absolute, relative)
+            continue
+          }
+          if (!stat.isFile()) continue
+          if (child.name === '.gitignore') gitignoreFiles.push({ relative, absolute })
+          walked.push({ relative, absolute, size: stat.size })
+        }
       }
-      for (const entry of listed) {
-        if (!entry.endsWith('/.gitignore')) continue
-        const absolute = resolveContainedPath(git.cacheDir, entry)
-        const text = absolute ? readSafeGitignoreFile(absolute) : null
+      if (filesRootAbs) walkFiles(filesRootAbs, '')
+
+      const layers = [...baseLayers]
+      gitignoreFiles.sort((a, b) => (a.relative < b.relative ? -1 : a.relative > b.relative ? 1 : 0))
+      for (const item of gitignoreFiles) {
+        const text = readSafeGitignoreFile(item.absolute)
         if (!text) continue
-        const base = entry.slice(filesDir.length + 1, entry.length - '/.gitignore'.length)
+        const base = item.relative === '.gitignore'
+          ? ''
+          : item.relative.slice(0, item.relative.length - '/.gitignore'.length)
         const layer = parseGitignore(text, base)
         if (layer.rules.length > 0) layers.push(layer)
       }
-      for (const relPath of listed) {
-        const relative = relPath.slice(`${filesDir}/`.length)
+
+      walked.sort((a, b) => (a.relative < b.relative ? -1 : a.relative > b.relative ? 1 : 0))
+      const hashTargets: { relative: string; absolute: string }[] = []
+      for (const item of walked) {
+        const { relative, absolute, size } = item
         if (!validatePortableRelPath(relative).ok) continue
         // Red lines and dedicated-channel names are never listed nor offered as residue.
         if (isExcludedPath(relative)) continue
-        const absolute = resolveContainedPath(git.cacheDir, relPath)
-        if (!absolute) continue
-        let stat
-        try {
-          stat = lstatSync(absolute)
-        } catch {
-          continue
-        }
-        if (stat.isSymbolicLink() || !stat.isFile()) continue
         if (!isPathInScope(relative, effectiveScope)) {
           residueTotal += 1
           const top = topLevelOf(relative)
@@ -1331,27 +1376,42 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
           const existing = residueGroups.get(top)
           if (existing) {
             existing.fileCount += 1
-            existing.totalBytes += stat.size
+            existing.totalBytes += size
           } else {
-            residueGroups.set(top, { path: top, kind, fileCount: 1, totalBytes: stat.size })
+            residueGroups.set(top, { path: top, kind, fileCount: 1, totalBytes: size })
           }
           continue
         }
         if (isIgnoredPath(layers, relative, false)) continue
-        let digest
-        try {
-          digest = await hashFile(absolute)
-        } catch {
-          continue
-        }
-        files.push({
-          relPath: relative,
-          size: digest.size,
-          sha256: digest.sha256,
-          isBinary: digest.isBinary,
-          ...(digest.normalizedTextSha256 ? { normalizedTextSha256: digest.normalizedTextSha256 } : {}),
-        })
+        hashTargets.push({ relative, absolute })
       }
+
+      const hashed: (RemoteFileMeta | null)[] = new Array(hashTargets.length).fill(null)
+      let cursor = 0
+      const workers = Array.from(
+        { length: Math.min(HASH_CONCURRENCY, hashTargets.length) },
+        async () => {
+          while (cursor < hashTargets.length) {
+            const index = cursor
+            cursor += 1
+            const target = hashTargets[index]
+            try {
+              const digest = await hashFile(target.absolute)
+              hashed[index] = {
+                relPath: target.relative,
+                size: digest.size,
+                sha256: digest.sha256,
+                isBinary: digest.isBinary,
+                ...(digest.normalizedTextSha256 ? { normalizedTextSha256: digest.normalizedTextSha256 } : {}),
+              }
+            } catch {
+              hashed[index] = null
+            }
+          }
+        },
+      )
+      await Promise.all(workers)
+      const files = hashed.filter((file): file is RemoteFileMeta => file !== null)
       const cleanupLog = parseCleanupLog(git.readFile(`${dir}/cleanup.json`))
       views.push({
         identityKey: identity.identityKey,
@@ -1450,14 +1510,44 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
     }
   }
 
-  const getState = async (clone = true): Promise<PlannerState> => {
-    if (cachedState) return cachedState
-    const value = config()
-    const git = await getEngine(value)
-    if (git && clone) await git.ensureClone()
-    const state = await loadState(git, value)
-    cachedState = state
-    return state
+  const getState = (clone = true, cloneIfMissing = false): Promise<PlannerState> => {
+    const wantsClone = clone || cloneIfMissing
+    if (cachedState && (!wantsClone || cachedState.hasClone)) return Promise.resolve(cachedState.state)
+    const current = inFlightLoad && inFlightLoad.epoch === stateEpoch ? inFlightLoad : null
+    if (current && (!wantsClone || current.hasClone)) return current.promise
+    // A non-clone load cannot satisfy a caller that needs remote state: drop it from the cache path
+    // and let the epoch guard keep its late result from overwriting the rebuilt clone-aware state.
+    if (wantsClone && (cachedState || current)) invalidate()
+    const epoch = stateEpoch
+    const entry: { epoch: number; promise: Promise<PlannerState>; hasClone: boolean } = {
+      epoch,
+      promise: Promise.resolve() as unknown as Promise<PlannerState>,
+      hasClone: wantsClone,
+    }
+    const load = (async () => {
+      const value = config()
+      const git = await getEngine(value)
+      if (!git) {
+        entry.hasClone = true
+      } else {
+        const gitExists = existsSync(join(git.cacheDir, '.git'))
+        const mustClone = clone || (cloneIfMissing && !gitExists)
+        if (mustClone) await git.ensureClone()
+        entry.hasClone = gitExists || mustClone
+      }
+      return loadState(git, value)
+    })()
+    const tracked = load.then((state) => {
+      if (epoch === stateEpoch) cachedState = { state, hasClone: entry.hasClone }
+      return state
+    })
+    entry.promise = tracked
+    inFlightLoad = entry
+    const clear = (): void => {
+      if (inFlightLoad?.promise === tracked) inFlightLoad = null
+    }
+    void tracked.then(clear, clear)
+    return tracked
   }
 
   const queue = (): PendingQueue => loadQueue(queuePath)
@@ -1690,9 +1780,9 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
 
   const findPair = async (
     identityKey: string,
-    options: { clone?: boolean; allowDuplicate?: boolean } = {},
+    options: { clone?: boolean; cloneIfMissing?: boolean; allowDuplicate?: boolean } = {},
   ): Promise<BotPair> => {
-    const state = await getState(options.clone ?? true)
+    const state = await getState(options.clone ?? true, options.cloneIfMissing ?? false)
     const pair = state.pairs.find((entry) => entry.identityKey === identityKey)
     if (!pair) throw plannerError('invalid_params', `unknown Bot ${identityKey}`)
     if (!options.allowDuplicate) assertNoDuplicate(pair)
@@ -1917,6 +2007,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
       const bots = await buildList(magpie, false)
       const state = await getState(false)
       return {
+        magpie,
         bots,
         repoHeadSha: state.repoHeadSha,
         pendingOps: queue().ops,
@@ -1972,7 +2063,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
     },
 
     async getDiffOverview(input) {
-      const pair = await findPair(input.identityKey)
+      const pair = await findPair(input.identityKey, { clone: false, cloneIfMissing: true })
       const magpie = await probeMagpie()
       const offset = Math.max(0, input.soulHunkOffset ?? 0)
       const limit = Math.min(MAX_SOUL_HUNK_LIMIT, Math.max(1, input.soulHunkLimit ?? DEFAULT_SOUL_HUNK_LIMIT))
@@ -2068,7 +2159,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
     },
 
     async getFilePage(input) {
-      const pair = await findPair(input.identityKey)
+      const pair = await findPair(input.identityKey, { clone: false, cloneIfMissing: true })
       const offset = Math.max(0, input.offset ?? 0)
       const limit = Math.min(MAX_FILE_LIMIT, Math.max(1, input.limit ?? DEFAULT_FILE_LIMIT))
       let items = fileDiffItems(pair)
@@ -2091,7 +2182,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
     },
 
     async getFilePreview(input) {
-      const pair = await findPair(input.identityKey)
+      const pair = await findPair(input.identityKey, { clone: false, cloneIfMissing: true })
       if (!isSafeRelPath(input.relPath)) {
         throw plannerError('invalid_params', `${input.relPath} is not a portable relative path`)
       }
@@ -2265,7 +2356,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
     async getDuplicateOverview(input) {
       const identityKey = typeof input?.identityKey === 'string' ? input.identityKey : ''
       if (!identityKey) throw plannerError('invalid_params', '缺少 Bot 标识，无法读取重名冲突')
-      const pair = await findPair(identityKey, { allowDuplicate: true })
+      const pair = await findPair(identityKey, { clone: false, cloneIfMissing: true, allowDuplicate: true })
       if (!pair.duplicate) {
         throw plannerError('invalid_params', `「${duplicateNameOf(pair)}」没有重名冲突，无需处理`)
       }
@@ -2287,7 +2378,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
       if (!identityKey || !leftCopyId || !rightCopyId) {
         throw plannerError('invalid_params', '缺少 Bot 标识或对比副本')
       }
-      const pair = await findPair(identityKey, { allowDuplicate: true })
+      const pair = await findPair(identityKey, { clone: false, cloneIfMissing: true, allowDuplicate: true })
       if (!pair.duplicate) {
         throw plannerError('invalid_params', `「${duplicateNameOf(pair)}」没有重名冲突，无需对比`)
       }
@@ -2696,13 +2787,25 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
               localHeaderRemovals.push(...removals)
             }
           }
-          if (Object.keys(hotFiles).length > 0) writeHotLayer(pair.local.botDir, hotFiles)
-          // The file write above is the one that can fail, so the store follows it.
-          applyHeaderOps(pair.local.folder, localHeaderOps, localHeaderRemovals)
-          for (const copy of hotCopies) copyIntoBotDir(pair.local.botDir, copy.relPath, copy.sourcePath)
-          for (const relPath of hotRemovals) {
-            const target = resolveContainedPath(pair.local.botDir, relPath)
-            if (target) rmSync(target, { force: true })
+          try {
+            if (Object.keys(hotFiles).length > 0) writeHotLayer(pair.local.botDir, hotFiles)
+            // The file write above is the one that can fail, so the store follows it.
+            applyHeaderOps(pair.local.folder, localHeaderOps, localHeaderRemovals)
+            for (const copy of hotCopies) copyIntoBotDir(pair.local.botDir, copy.relPath, copy.sourcePath)
+            for (const relPath of hotRemovals) {
+              const target = resolveContainedPath(pair.local.botDir, relPath)
+              if (target) rmSync(target, { force: true })
+            }
+          } finally {
+            const touchedRelPaths = new Set([
+              ...Object.keys(hotFiles),
+              ...hotCopies.map((copy) => copy.relPath),
+              ...hotRemovals,
+            ])
+            for (const relPath of touchedRelPaths) {
+              const target = resolveContainedPath(pair.local.botDir, relPath)
+              if (target) invalidateHashCacheForPrefix(target)
+            }
           }
         }
 
@@ -2887,22 +2990,26 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
           warnings.push(...restored.warnings.map((warning) => `${warning.serverName}: ${warning.detail}`))
           restoredServers.push(...restored.config.servers)
         }
-        writeHotLayer(botDir, hotFiles)
-        // The new folder starts with exactly the headers this restore wrote — a same-named folder from
-        // an earlier life must not leave stale headers behind — and only after the file exists.
-        const createdHeaders = emptyKeyedObject<Record<string, string>>()
-        for (const server of restoredServers) {
-          const headers = copyHeaders(
-            pair.remote.mcp.servers.find((entry) => entry.name === server.name)?.headers,
-          )
-          if (Object.keys(headers).length > 0) setOwnKey(createdHeaders, server.name, headers)
+        try {
+          writeHotLayer(botDir, hotFiles)
+          // The new folder starts with exactly the headers this restore wrote — a same-named folder from
+          // an earlier life must not leave stale headers behind — and only after the file exists.
+          const createdHeaders = emptyKeyedObject<Record<string, string>>()
+          for (const server of restoredServers) {
+            const headers = copyHeaders(
+              pair.remote.mcp.servers.find((entry) => entry.name === server.name)?.headers,
+            )
+            if (Object.keys(headers).length > 0) setOwnKey(createdHeaders, server.name, headers)
+          }
+          replaceSyncHeadersForFolder(syncHeadersFile, folder, createdHeaders)
+          writeScopeEntry(scopeStoreFile, pair.identityKey, {
+            local: pair.remote.scope,
+            baseline: pair.remote.scope,
+          })
+          for (const copy of copies) copyIntoBotDir(botDir, copy.relPath, copy.sourcePath)
+        } finally {
+          invalidateHashCacheForPrefix(botDir)
         }
-        replaceSyncHeadersForFolder(syncHeadersFile, folder, createdHeaders)
-        writeScopeEntry(scopeStoreFile, pair.identityKey, {
-          local: pair.remote.scope,
-          baseline: pair.remote.scope,
-        })
-        for (const copy of copies) copyIntoBotDir(botDir, copy.relPath, copy.sourcePath)
         stagePendingCreate(botDir, pair.remote.name)
         const op: PendingOp = {
           id: globalThis.crypto.randomUUID(),
@@ -3285,6 +3392,7 @@ export function createSyncPlanner(options: SyncPlannerOptions): SyncPlanner {
           `清理本机旧副本失败：${error instanceof Error ? error.message : String(error)}`,
         )
       }
+      invalidateHashCacheForPrefix(target)
       const event = pair.remote ? ownEvent(pair.remote.cleanupLog, relPath) : null
       if (event) writeCleanupAck(cleanupAckFile, identityKey, relPath, event.cleanupId)
       invalidate()

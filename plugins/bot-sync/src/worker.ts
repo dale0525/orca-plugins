@@ -289,11 +289,10 @@ function activate(orca: OrcaWorkerApi, dependencies?: WorkerDependencies): () =>
 
   orca.panels.handle('sync.getBootstrap', async () => {
     await refreshSettings()
-    const [protection, git, extras, magpie] = await Promise.all([
+    const [protection, git, extras] = await Promise.all([
       secretProtection(),
       planner.checkGit(),
       planner.getBootstrapExtras(),
-      planner.probeMagpie(),
     ])
     const token = await orca.secrets.get(SECRET_KEY)
     await updateStatusBar()
@@ -303,7 +302,7 @@ function activate(orca: OrcaWorkerApi, dependencies?: WorkerDependencies): () =>
       tokenConfigured: typeof token === 'string' && token.length > 0,
       secretProtection: protection,
       git,
-      magpie,
+      magpie: extras.magpie,
       lastSyncAt,
       repoHeadSha: extras.repoHeadSha,
       bots: extras.bots,

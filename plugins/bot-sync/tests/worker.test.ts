@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { test } from 'node:test'
 import { mountWorker, type TestWorker } from 'orca/testing'
 import * as workerModule from '../src/worker.ts'
@@ -13,7 +15,7 @@ const RESPONSE_BUDGET = 512 * 1024
  * Points the worker at a throwaway user-data folder and home so no test ever reads the real Orca
  * profile or the real magpie runtime file.
  */
-async function mount(): Promise<{ worker: TestWorker; cleanup: () => void }> {
+async function mount(): Promise<{ worker: TestWorker; root: string; cleanup: () => void }> {
   const root = mkdtempSync(join(tmpdir(), 'bot-sync-worker-'))
   const previousUserData = process.env.ORCA_USER_DATA_PATH
   const previousHome = process.env.HOME
@@ -22,6 +24,7 @@ async function mount(): Promise<{ worker: TestWorker; cleanup: () => void }> {
   const worker = await mountWorker(workerModule, { commands: COMMANDS })
   return {
     worker,
+    root,
     cleanup: () => {
       if (previousUserData === undefined) delete process.env.ORCA_USER_DATA_PATH
       else process.env.ORCA_USER_DATA_PATH = previousUserData
@@ -399,5 +402,29 @@ test('the sync-header requests refuse bad input with a readable error instead of
   } finally {
     await worker.deactivate()
     cleanup()
+  }
+})
+
+test('sync.getBootstrap probes the local magpie gateway only once', async () => {
+  let fingerprints = 0
+  const server = createServer((_req, res) => {
+    fingerprints += 1
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ name: 'magpie', mcp_hub: true }))
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { worker, root, cleanup } = await mount()
+  try {
+    const port = (server.address() as AddressInfo).port
+    const magpieDir = join(root, 'home', '.config', 'magpie')
+    mkdirSync(magpieDir, { recursive: true })
+    writeFileSync(join(magpieDir, 'gateway.json'), JSON.stringify({ addr: `127.0.0.1:${port}` }))
+    const bootstrap = await worker.request('sync.getBootstrap')
+    assert.equal(bootstrap.magpie.found, true)
+    assert.equal(fingerprints, 1, 'planner extras and worker bootstrap must share one magpie probe')
+  } finally {
+    await worker.deactivate()
+    cleanup()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
   }
 })
